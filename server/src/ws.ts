@@ -30,6 +30,7 @@ function parseMessage(value: unknown): WsClientMessage {
 }
 
 function allowedOrigin(req: IncomingMessage): boolean {
+  if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) return false;
   const origin = req.headers.origin;
   if (origin === undefined) return true;
   try {

@@ -8,6 +8,7 @@ export type AgentBrandId =
   | "kilo" | "junie" | "kimi" | "kiro" | "pi" | "demo";
 
 export type AgentTier = "primary" | "extra";
+export type AgentAuthMethod = "chatgpt-oauth" | "claude-oauth" | "google-code" | "cli";
 
 export interface AgentCatalogEntry {
   id: string;
@@ -21,6 +22,7 @@ export interface AgentCatalogEntry {
   canTerminalInstall: boolean;
   /** Executable followed by arguments. An empty list means no login is required. */
   loginCommand: string[];
+  authMethod?: AgentAuthMethod;
   authHint: string;
   accent: string;
   brand: AgentBrandId;
@@ -31,7 +33,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "acp:claude-code", name: "Claude Code", tier: "primary",
     command: "claude-agent-acp", fallbackCommands: ["claude-code-acp"],
     installCommand: "npm install -g @anthropic-ai/claude-code @agentclientprotocol/claude-agent-acp",
-    canTerminalInstall: true, loginCommand: ["claude", "auth", "login"],
+    canTerminalInstall: true, loginCommand: ["claude", "auth", "login"], authMethod: "claude-oauth",
     authHint: "Logg inn med Claude Code på denne maskinen.",
     accent: "#d58e73", brand: "claude",
   },
@@ -39,7 +41,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "acp:codex", name: "Codex", tier: "primary",
     command: "codex-acp",
     installCommand: "npm install -g @openai/codex @agentclientprotocol/codex-acp",
-    canTerminalInstall: true, loginCommand: ["codex", "login"],
+    canTerminalInstall: true, loginCommand: ["codex", "login"], authMethod: "chatgpt-oauth",
     authHint: "Logg inn med Codex på denne maskinen.",
     accent: "#799bbb", brand: "codex",
   },
@@ -47,7 +49,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "acp:gemini", name: "Gemini CLI", tier: "primary",
     command: "gemini", args: ["--acp"],
     installCommand: "npm install -g @google/gemini-cli",
-    canTerminalInstall: true, loginCommand: ["gemini"],
+    canTerminalInstall: true, loginCommand: ["gemini"], authMethod: "google-code",
     authHint: "Logg inn med Gemini CLI på denne maskinen.",
     accent: "#8d9bfa", brand: "gemini",
   },
@@ -79,7 +81,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     id: "acp:antigravity", name: "Antigravity", tier: "extra",
     command: "agy", args: ["acp"],
     installCommand: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    canTerminalInstall: false, loginCommand: ["agy"],
+    canTerminalInstall: false, loginCommand: ["agy"], authMethod: "google-code",
     authHint: "Logg inn med Antigravity CLI på denne maskinen.",
     accent: "#75aaff", brand: "antigravity",
   },

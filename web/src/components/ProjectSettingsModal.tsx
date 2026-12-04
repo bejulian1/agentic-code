@@ -3,7 +3,7 @@ import type { FormEvent } from "react";
 import { Folder, Plus, Trash2 } from "lucide-react";
 import type { AgentStatus, Project, ProjectAction, UpdateProject } from "../../../shared/protocol.ts";
 import {
-  BrandBadge, ModalFrame, actionError, buttonClass, cardClass, detailClass, errorClass, inputClass,
+  BrandBadge, ModalFrame, actionError, buttonClass, cardClass, dangerButtonClass, detailClass, errorClass, inputClass,
   outlineButtonClass, primaryButtonClass, selectClass,
 } from "./SettingsModal.tsx";
 import type { ActionResult, RenderAgentIcon } from "./SettingsModal.tsx";
@@ -202,7 +202,7 @@ function ProjectSettingsForm({
             </p>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={outlineButtonClass} disabled={saving} onClick={() => setConfirmation(null)}>Avbryt</button>
-              <button type="button" className={confirmation === "delete" ? `${buttonClass} bg-red-700 text-white hover:bg-red-800` : primaryButtonClass}
+              <button type="button" className={confirmation === "delete" ? dangerButtonClass : primaryButtonClass}
                 disabled={saving} onClick={() => void perform(confirmation === "delete"
                   ? onDeleteProject
                   : () => onUpdateProject({ archived: !project.archived }))}>

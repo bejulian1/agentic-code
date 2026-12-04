@@ -6,7 +6,9 @@
 
 ## AI-assisted development
 
-Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Commits that a model helped write carry a matching `Co-authored-by` trailer in the development history. The public repository starts from a single squashed import commit.
+Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Commits that a model helped write carry a matching `Co-authored-by` trailer in the development history. The public repository is published as clean import commits without test suites.
+
+### 0.1.0: first public release
 
 | Model | Contribution |
 |---|---|
@@ -14,6 +16,15 @@ Agentic Code was built with AI coding agents working under the author's directio
 | **GPT 6.2 Sol** (OpenAI Codex) | SQLite persistence and project Git routes, the core web shell, the ACP agent runner, MCP thread bridge and WebSocket events, secondary views and the Electron preview, and the server and web fixes from both review rounds. |
 | **Claude Opus 5.5** (Anthropic) | Two independent hands-on UX and code reviews in a headless browser (Wave 4 and the Wave 6 re-review), the final polish (one-line sidebar footer, auto-enabling newly detected agents, plan step state, short action timings), the screenshots, this documentation and the public release. |
 | **Gemini 4 Neon** (Google) | Planning and coordination of the build waves, the Wave 3 integration of server, web shell and overlays, merging, and verification between waves. |
+
+### Inbox, model picker, native CLIs and complete settings
+
+| Model | Contribution |
+|---|---|
+| **GPT 6.2 Sol** (OpenAI Codex) | The redesigned usage, settings and Git panels. The hybrid runtime: native `codex` and `claude` CLI drivers, ChatGPT, Claude and Google sign-in sessions with code paste, `CODEX_HOME` and shadow home, per-provider binary path, start arguments and environment variables, custom local ACP commands stored in SQLite, and the storage stats and export API. |
+| **Claude Opus 5.5** (Anthropic) | The inbox sidebar with the *Arbeider* and *Ferdig* docks, the two-column model picker and the calm dark and light theme. The Wave 2 polish: rolling 5-hour to 90-day usage windows, the thread context menu and the floating workspace card. The grouped, searchable 11-section settings, the three-step setup wizard with in-app sign-in and live preferences. The demo setup and the four screenshots, this documentation and the public update. |
+| **Claude Fable 5.2** (Anthropic) | Final Playwright QA before the public update: 204 settings checks across all 11 sections, the setup wizard and both themes in headless Chrome. Found the prompt idle timer that did not reset while an ACP or Pi agent was streaming, and the missing remove action for custom ACP agents. |
+| **Gemini 4 Neon** (Google) | Planning and coordination of the waves, merging the parallel branches, verification between waves, and the fixes from the final QA (idle timer reset on agent updates, removing custom agents and the `!` prefix for merge requests). |
 
 ## Upstream
 

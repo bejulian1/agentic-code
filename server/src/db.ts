@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
+import { statSync } from "node:fs";
 import { basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
+import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, USAGE_PERIOD_MS, USAGE_PERIODS } from "../../shared/protocol.ts";
 import type {
-  AppSettings, CreateProject, CreateThread, LinkedReview, Project, Thread, TimelineItem,
-  TurnReceipt, UpdateProject, UpdateThread, UsageSummary, UsageWindow,
+  AppSettings, ReasoningEffort, CreateProject, CreateThread, LinkedReview, Project, Thread, TimelineItem,
+  AgentUsageWindow, StorageStats, TurnReceipt, UpdateProject, UpdateThread, UsagePeriod, UsageSummary, UsageWindow,
 } from "../../shared/protocol.ts";
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -16,6 +18,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
   enabledAgents: ["demo"],
   autoEnabledAgents: [],
   customGitHosts: [],
+  sidebarGroupByProject: false,
+  sidebarSeparateWorking: true,
+  density: "comfortable",
+  fontSize: "md",
+  defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
+  defaultPermissionMode: "ask",
+  autoFoldWork: true,
+  enterToSend: true,
+  notifyOnComplete: false,
+  autoSettleOnMerge: false,
+  defaultEditor: "vscode",
+  worktreePrefix: "ac/",
+  agentConfigs: {},
+  customAgents: [],
 };
 
 const FIVE_HOURS = 5 * 60 * 60 * 1000;
@@ -28,7 +44,8 @@ const PROJECT_FIELDS = `
   actions_json AS actions, created_at AS createdAt, updated_at AS updatedAt`;
 const THREAD_FIELDS = `
   id, project_id AS projectId, title, agent_id AS agentId, model_id AS modelId,
-  permission_mode AS permissionMode, plan_mode AS planMode, worktree_path AS worktreePath,
+  permission_mode AS permissionMode, plan_mode AS planMode, reasoning_effort AS reasoningEffort,
+  worktree_path AS worktreePath,
   branch, pinned, archived, unread, snoozed_until AS snoozedUntil, running,
   awaiting_approval AS awaitingApproval, last_status AS lastStatus,
   linked_review_json AS linkedReview, parent_thread_id AS parentThreadId,
@@ -39,7 +56,8 @@ type ProjectRow = Omit<Project, "pinned" | "archived" | "actions"> & {
   archived: number;
   actions: string;
 };
-type ThreadRow = Omit<Thread, "planMode" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus"> & {
+type ThreadRow = Omit<Thread, "planMode" | "reasoningEffort" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus"> & {
+  reasoningEffort: string | null;
   planMode: number;
   pinned: number;
   archived: number;
@@ -59,9 +77,11 @@ function toProject(row: ProjectRow): Project {
 }
 
 function toThread(row: ThreadRow): Thread {
-  const { lastStatus, ...fields } = row;
+  const { lastStatus, reasoningEffort, ...fields } = row;
   return {
     ...fields,
+    reasoningEffort: REASONING_EFFORTS.includes(reasoningEffort as ReasoningEffort)
+      ? reasoningEffort as ReasoningEffort : DEFAULT_REASONING_EFFORT,
     planMode: !!fields.planMode,
     pinned: !!fields.pinned,
     archived: !!fields.archived,
@@ -80,7 +100,10 @@ function flag(value: boolean | undefined): number | undefined {
 export class AppStore {
   private readonly db: DatabaseSync;
 
+  private readonly dbPath: string;
+
   constructor(dbPath: string) {
+    this.dbPath = dbPath;
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec(`
@@ -100,7 +123,7 @@ export class AppStore {
         CREATE TABLE IF NOT EXISTS threads (
           id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
           title TEXT NOT NULL, agent_id TEXT NOT NULL, model_id TEXT, permission_mode TEXT NOT NULL,
-          plan_mode INTEGER NOT NULL, worktree_path TEXT, branch TEXT, pinned INTEGER NOT NULL,
+          plan_mode INTEGER NOT NULL, reasoning_effort TEXT, worktree_path TEXT, branch TEXT, pinned INTEGER NOT NULL,
           archived INTEGER NOT NULL, unread INTEGER NOT NULL, snoozed_until INTEGER,
           running INTEGER NOT NULL DEFAULT 0, awaiting_approval INTEGER NOT NULL DEFAULT 0,
           last_status TEXT, linked_review_json TEXT, parent_thread_id TEXT,
@@ -122,6 +145,10 @@ export class AppStore {
         CREATE UNIQUE INDEX IF NOT EXISTS timeline_by_thread ON timeline_items(thread_id, seq);
         CREATE INDEX IF NOT EXISTS usage_by_time ON usage_events(created_at);
       `);
+      const threadColumns = this.db.prepare("PRAGMA table_info(threads)").all() as { name: string }[];
+      if (!threadColumns.some(({ name }) => name === "reasoning_effort")) {
+        this.db.exec("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT");
+      }
     } catch (error) {
       this.db.close();
       throw error;
@@ -157,6 +184,39 @@ export class AppStore {
     }
   }
 
+  getStorageStats(appVersion: string): StorageStats {
+    const counts = this.db.prepare(`
+      SELECT (SELECT COUNT(*) FROM projects) AS projectCount,
+        COUNT(*) AS threadCount, COUNT(*) FILTER (WHERE archived = 0) AS activeThreadCount,
+        COUNT(*) FILTER (WHERE archived = 1) AS archivedThreadCount,
+        (SELECT COUNT(*) FROM timeline_items WHERE json_extract(item_json, '$.type') IN ('user', 'assistant')) AS messageCount
+      FROM threads
+    `).get() as Pick<StorageStats, "projectCount" | "threadCount" | "activeThreadCount" | "archivedThreadCount" | "messageCount">;
+    return {
+      ...counts, appVersion, customAgentCount: this.getSettings().customAgents?.length ?? 0,
+      dbSizeBytes: this.dbPath === ":memory:" ? 0 : statSync(this.dbPath).size,
+    };
+  }
+
+  purgeArchivedThreads(isRunning: (id: string) => boolean): string[] {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = this.db.prepare("SELECT id FROM threads WHERE archived = 1").all() as { id: string }[];
+      const remove = this.db.prepare("DELETE FROM threads WHERE id = ?");
+      const clearReceipts = this.db.prepare("DELETE FROM turn_receipts WHERE thread_id = ?");
+      const deleted = rows.map(({ id }) => id).filter(id => !isRunning(id));
+      for (const id of deleted) {
+        remove.run(id);
+        clearReceipts.run(id);
+      }
+      this.db.exec("COMMIT");
+      return deleted;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   listProjects(): Project[] {
     return (this.db.prepare(`SELECT ${PROJECT_FIELDS} FROM projects ORDER BY pinned DESC, updated_at DESC, rowid DESC`)
       .all() as ProjectRow[]).map(toProject);
@@ -181,7 +241,7 @@ export class AppStore {
       RETURNING ${PROJECT_FIELDS}
     `).get(
       randomUUID(), input.name ?? (basename(input.path) || input.path), input.path, input.color ?? null,
-      Number(input.pinned ?? false), Number(input.archived ?? false), input.permissionMode ?? "ask",
+      Number(input.pinned ?? false), Number(input.archived ?? false), input.permissionMode ?? this.getSettings().defaultPermissionMode ?? "ask",
       input.defaultAgentId ?? null, input.defaultModelId ?? null, input.fallbackAgentId ?? null,
       input.defaultWorkspaceMode ?? "local", JSON.stringify(input.actions ?? []), now, now,
     ) as ProjectRow;
@@ -225,14 +285,15 @@ export class AppStore {
   createThread(input: NewThread): Thread {
     const now = Date.now();
     const row = this.db.prepare(`
-      INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, plan_mode,
+      INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, plan_mode, reasoning_effort,
         worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, created_at, updated_at)
-      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM projects WHERE id = ?
       RETURNING ${THREAD_FIELDS}
     `).get(
       input.id ?? randomUUID(), input.title ?? "Ny tråd", input.agentId, input.modelId ?? null,
-      input.permissionMode ?? null, Number(input.planMode ?? false), input.worktreePath ?? null,
+      input.permissionMode ?? null, Number(input.planMode ?? false),
+      input.reasoningEffort ?? this.getSettings().defaultReasoningEffort ?? DEFAULT_REASONING_EFFORT, input.worktreePath ?? null,
       input.branch ?? null, Number(input.pinned ?? false), Number(input.archived ?? false),
       Number(input.unread ?? false), input.snoozedUntil ?? null, input.parentThreadId ?? null,
       now, now, input.projectId,
@@ -248,6 +309,7 @@ export class AppStore {
       model_id: patch.modelId,
       permission_mode: patch.permissionMode,
       plan_mode: flag(patch.planMode),
+      reasoning_effort: patch.reasoningEffort,
       pinned: flag(patch.pinned),
       archived: flag(patch.archived),
       unread: flag(patch.unread),
@@ -323,7 +385,27 @@ export class AppStore {
         };
         return { agentId: row.agentId, fiveHours, sevenDays };
       }),
+      windows: this.getUsageWindows(asOf),
     };
+  }
+
+  /** Per-agent totals for every rolling usage window, read from the same events as `agents`. */
+  private getUsageWindows(asOf: number): Record<UsagePeriod, AgentUsageWindow[]> {
+    const query = this.db.prepare(`
+      SELECT agent_id AS agentId, SUM(input_tokens) AS inputTokens, SUM(output_tokens) AS outputTokens,
+        COUNT(*) AS turns, MIN(created_at) AS oldest
+      FROM usage_events WHERE created_at > ? AND created_at <= ?
+      GROUP BY agent_id ORDER BY agent_id
+    `);
+    const windows = {} as Record<UsagePeriod, AgentUsageWindow[]>;
+    for (const period of USAGE_PERIODS) {
+      const length = USAGE_PERIOD_MS[period];
+      const rows = query.all(asOf - length, asOf) as {
+        agentId: string; inputTokens: number; outputTokens: number; turns: number; oldest: number;
+      }[];
+      windows[period] = rows.map(({ oldest, ...row }) => ({ ...row, resetAt: oldest + length }));
+    }
+    return windows;
   }
 
   getTurnReceipt(threadId: string, requestId: string): TurnReceipt | null {

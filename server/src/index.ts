@@ -7,10 +7,12 @@ import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
 import type { ApiError, Project } from "../../shared/protocol.ts";
+import { AuthSessions } from "./agents/auth-sessions.ts";
 import { AgentRegistry } from "./agents.ts";
 import { AppStore } from "./db.ts";
 import { createGitWorktree, GitConflictError, GitInputError } from "./git.ts";
 import { handleProjectsAndGitRoute } from "./http/projects-git-routes.ts";
+import { handleStorageRoute } from "./http/storage-routes.ts";
 import { handleThreadsAndAgentsRoute } from "./http/threads-agents-routes.ts";
 import { McpBridge } from "./mcp-bridge.ts";
 import { TurnRunner } from "./runner.ts";
@@ -97,7 +99,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
   const dbPath = options.dbPath ?? join(process.env.AGENTIC_CODE_DATA_DIR || testDir || join(homedir(), ".local/share/agentic-code"), "agentic-code.db");
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const store = new AppStore(dbPath);
-  const agents = new AgentRegistry();
+  const agents = new AgentRegistry(() => store.getSettings());
   const server = createServer();
   const runner: TurnRunner = new TurnRunner(store, {
     agents, broadcastGlobal: event => hub.broadcastGlobal(event),
@@ -111,12 +113,13 @@ export function createAppServer(options: ServerOptions | string = {}) {
   });
   const mcpBridge = new McpBridge(store, runner);
   const hub = new WebSocketHub(server, store, runner);
+  const auth = new AuthSessions(agents, () => store.getSettings().enabledAgents, agent => hub.broadcastGlobal({ type: "agent.updated", agent }));
   const creatingWorktrees = new Map<string, number>();
   async function createThread(input: NewThread, project: Project) {
     if (input.workspaceMode !== "worktree") return store.createThread(input);
     creatingWorktrees.set(project.id, (creatingWorktrees.get(project.id) ?? 0) + 1);
     try {
-      const { path, branch } = await createGitWorktree(project.path, input.branch ?? `agentic/${randomUUID()}`);
+      const { path, branch } = await createGitWorktree(project.path, input.branch ?? (store.getSettings().worktreePrefix ?? "ac/") + randomUUID());
       const thread = store.createThread({ ...input, branch, worktreePath: path });
       hub.broadcastGlobal({ type: "git.changed", projectId: project.id });
       return thread;
@@ -173,13 +176,16 @@ export function createAppServer(options: ServerOptions | string = {}) {
       if (/^\/api(?:\/|$)/.test(path)) {
         const authority = req.headers.host ?? "";
         const localHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(authority);
-        if (!localHost || (req.headers.origin !== undefined && req.headers.origin !== `http://${authority}`)) {
+        const localPeer = ["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "");
+        if (!localPeer || !localHost || (req.headers.origin !== undefined && req.headers.origin !== `http://${authority}`)) {
           throw new AppError(403, "invalid_origin", "API-et krever lokal opprinnelse.");
         }
         if (path === "/api/health" && (req.method === "GET" || req.method === "HEAD")) return sendJson(res, 200, { ok: true, version: metadata.version });
         const ctx = { req, res, url: new URL(raw, "http://localhost"), store, readJson, sendJson, sendError, broadcast: hub.broadcastGlobal };
         if (await handleProjectsAndGitRoute({ ...ctx, projectBusy: id => creatingWorktrees.has(id) || store.listThreads(id).some(t => runner.isRunning(t.id)) })) return;
-        if (await handleThreadsAndAgentsRoute({ ...ctx, agents, runner, mcpBridge, createThread, version: metadata.version })) return;
+        const version = metadata.version;
+        if (handleStorageRoute({ ...ctx, version, isRunning: id => runner.isRunning(id), revokeToken: id => mcpBridge.revokeToken(id) })) return;
+        if (await handleThreadsAndAgentsRoute({ ...ctx, agents, auth, runner, mcpBridge, createThread, version })) return;
       } else if (!/^\/ws(?:\/|$)/.test(path)) {
         return await serveWeb(req, res, root, path);
       }
@@ -196,7 +202,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
       hub.close();
       const drained = new Promise<void>((resolve, reject) => closeHttp(error =>
         error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));
-      closing = Promise.all([runner.close(), agents.close(), drained]).then(() => {
+      closing = Promise.all([runner.close(), auth.close(), agents.close(), drained]).then(() => {
         store.close();
         if (testDir) rmSync(testDir, { recursive: true, force: true });
       });

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, Check, CircleAlert, X } from "lucide-react";
+import { Check, CircleAlert, X } from "lucide-react";
 import { AddProjectModal } from "./components/AddProjectModal.tsx";
 import { AgentBrandIcon, GitHostBrandIcon } from "./components/BrandIcons.tsx";
 import { CommandPalette, type PaletteActionId } from "./components/CommandPalette.tsx";
@@ -7,13 +7,14 @@ import { Composer } from "./components/Composer.tsx";
 import { DraftHero } from "./components/DraftHero.tsx";
 import { LinkReviewModal } from "./components/LinkReviewModal.tsx";
 import { ProjectSettingsModal } from "./components/ProjectSettingsModal.tsx";
-import { buttonClass, ModalFrame, outlineButtonClass, SettingsModal, type RenderAgentIcon, type RenderGitHostIcon } from "./components/SettingsModal.tsx";
+import { dangerButtonClass, ModalFrame, outlineButtonClass, SettingsModal, type RenderAgentIcon, type RenderGitHostIcon } from "./components/SettingsModal.tsx";
 import { SetupWizard } from "./components/SetupWizard.tsx";
 import { Sidebar, useNarrowSidebar } from "./components/Sidebar.tsx";
 import { Timeline } from "./components/Timeline.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import { UsageView } from "./components/UsageView.tsx";
 import { WorkspaceGit } from "./components/WorkspaceGit.tsx";
+import { useCompletionNotifier } from "./lib/notify.ts";
 import { useAppStore } from "./state/store.tsx";
 
 type Overlay = { kind: "settings" | "palette" | "add" }
@@ -43,6 +44,7 @@ export function App() {
   const settingsProject = overlay?.kind === "project" ? projects.find(p => p.id === overlay.id) : null;
   const targetThread = overlay?.kind === "delete" || overlay?.kind === "review" ? threads.find(t => t.id === overlay.id) : null;
   const notify = (message: string) => setToast({ message });
+  useCompletionNotifier(threads, store.threadId, store.preferences.notifyOnComplete);
 
   useEffect(() => {
     if (!toast) return;
@@ -114,7 +116,13 @@ export function App() {
 
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey || event.ctrlKey || event.metaKey) return;
+      if (event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey) return;
+      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ",") {
+        event.preventDefault();
+        if (overlay?.kind !== "settings" && !document.querySelector("dialog[open]")) show({ kind: "settings" });
+        return;
+      }
+      if (event.ctrlKey || event.metaKey) return;
       if (event.altKey && event.key.toLowerCase() === "n" && !overlay && !document.querySelector("dialog[open]")) {
         event.preventDefault();
         newDraft();
@@ -173,7 +181,7 @@ export function App() {
     onLinkReview={() => { if (thread) show({ kind: "review", id: thread.id }); }} />;
 
   const notification = <div role="status" aria-live="polite" className="pointer-events-none fixed top-14 right-4 z-50 max-w-[min(26rem,calc(100%-2rem))]">
-    {toast && <div className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm shadow-lg">
+    {toast && <div className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm shadow-popover">
       {toast.failed ? <CircleAlert size={15} className="mt-0.5 shrink-0 text-[var(--danger)]" />
         : <Check size={15} className="mt-0.5 shrink-0 text-accent" />}
       <div className="min-w-0 [overflow-wrap:anywhere]">
@@ -188,29 +196,31 @@ export function App() {
     <Sidebar open={sidebarOpen} onClose={() => narrow ? setDrawer(false) : setDesktopSidebar(false)}
       onNavigate={navigateWorkspace} onOpenUsage={openUsage} onAddProject={() => show({ kind: "add" })}
       onOpenSettings={() => show({ kind: "settings" })} onOpenSetup={() => show({ kind: "setup" })}
-      onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })} />
+      onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })}
+      onToggleGitPanel={() => project ? setGitOpen(!gitOpen) : show({ kind: "add" })} gitPanelOpen={gitOpen} usageOpen={usage}
+      onDeleteThread={t => show({ kind: "delete", id: t.id })} />
     <div className="flex min-w-0 flex-1 flex-col">
       <TopBar sidebarOpen={sidebarOpen} usageOpen={usage} onToggleSidebar={() => narrow ? setDrawer(!drawer) : setDesktopSidebar(!desktopSidebar)}
         gitPanelOpen={gitOpen} onToggleGitPanel={() => setGitOpen(!gitOpen)}
         onRunProjectAction={runProjectAction} runningActionId={runningActionId}
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
-        onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }} />
+        onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
+        onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined} />
       <div className="flex min-h-0 flex-1">
         <main ref={main} tabIndex={-1} className="@container flex min-w-0 flex-1 flex-col">
           {usage ? <div className="min-h-0 flex-1 overflow-auto">
-            <div className="mx-auto max-w-4xl px-5 pt-5"><button className={buttonClass} onClick={navigateWorkspace}>
-              <ArrowLeft size={15} /> Tilbake</button></div>
-            <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} />
+            <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} onBack={navigateWorkspace} />
           </div> : <div className={thread ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
             <div className={thread ? "contents" : "my-auto w-full py-8"}>
-              {thread ? <Timeline /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
+              {thread ? <Timeline onOpenDiff={project ? () => setGitOpen(true) : undefined} /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
                 onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
-              {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-4" : ""}
-                onAddProject={() => show({ kind: "add" })} />}
+              {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
+                onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
+                onOpenGitPanel={project ? () => setGitOpen(true) : undefined} />}
             </div>
           </div>}
         </main>
-        {gitOpen && !narrow && <div className="w-[min(30%,23rem)] min-w-64">{git}</div>}
+        {gitOpen && !narrow && <div className="w-[min(34%,26rem)] min-w-64">{git}</div>}
       </div>
     </div>
     {gitOpen && narrow && <ModalFrame title="Git-panel" onClose={closeGit} widthClass="max-w-lg">
@@ -231,10 +241,14 @@ export function App() {
       notify(`Prosjekt lagt til · ${created.name}`);
     }} />}
     {overlay?.kind === "settings" && <SettingsModal settings={settings} agents={agents} gitHosts={store.data?.gitHosts}
+      projects={projects} threads={threads} appVersion={store.data?.version}
       renderAgentIcon={renderAgentIcon} renderGitHostIcon={renderGitHostIcon} onClose={closeOverlay}
       onUpdateSettings={store.updateSettings} onProbeAgent={store.probeAgent} onAutoDetect={store.autoDetectAgents}
-      onOpenSetupWizard={agentId => show({ kind: "setup", agentId })} />}
-    {overlay?.kind === "setup" && <SetupWizard agents={agents} focusedAgentId={overlay.agentId} enabledAgentIds={settings.enabledAgents}
+      onOpenSetupWizard={agentId => show({ kind: "setup", agentId })}
+      onOpenProjectSettings={id => show({ kind: "project", id })}
+      onUpdateProject={(id, patch) => store.updateProject(id, patch)} onDataChanged={store.refresh} />}
+    {overlay?.kind === "setup" && <SetupWizard agents={agents} settings={settings} focusedAgentId={overlay.agentId} enabledAgentIds={settings.enabledAgents}
+      fallbackAgentId={settings.fallbackAgentId} onUpdateSettings={store.updateSettings}
       renderAgentIcon={renderAgentIcon} onClose={closeOverlay} onProbeAgent={store.probeAgent} onAutoDetect={store.autoDetectAgents}
       onToggleAgent={(id, enabled) => store.updateSettings({ enabledAgents: enabled ? [...new Set([...settings.enabledAgents, id])] : settings.enabledAgents.filter(item => item !== id) })}
       onStart={() => newDraft()} />}
@@ -247,7 +261,7 @@ export function App() {
     {overlay?.kind === "delete" && targetThread && <ModalFrame title="Slett tråden?" onClose={closeOverlay} widthClass="max-w-md">
       <div className="grid gap-4 p-5"><p className="text-sm">Tråden «{targetThread.title}» og meldingene slettes permanent.</p>
         <div className="flex justify-end gap-2"><button className={outlineButtonClass} onClick={closeOverlay}>Avbryt</button>
-          <button disabled={deleting || !!targetThread.running} className={`${buttonClass} bg-red-700 text-white hover:bg-red-800`} onClick={async () => {
+          <button disabled={deleting || !!targetThread.running} className={dangerButtonClass} onClick={async () => {
             setDeleting(true);
             try { await store.deleteThread(targetThread.id); closeOverlay(); notify("Tråden er slettet"); }
             catch (error) { reportError(error); closeOverlay(); }

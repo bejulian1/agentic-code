@@ -1,12 +1,15 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { GIT_HOST_CATALOG, normalizeGitHostSshHost, normalizeGitHostWebBase, parseGitReviewUrl } from "../../../shared/git-hosts.ts";
+import { GIT_HOST_CATALOG, parseGitReviewUrl } from "../../../shared/git-hosts.ts";
 import type {
-  AppSettings, BootstrapPayload, CustomGitHostConfig, Project, Thread, UpdateThread, WsServerEvent,
+  BootstrapPayload, Project, Thread, UpdateThread, WsServerEvent,
 } from "../../../shared/protocol.ts";
-import { defaultAgentRegistry, isAgentId, type AgentRegistry } from "../agents.ts";
+import { defaultAgentRegistry, type AgentRegistry } from "../agents.ts";
+import type { AuthSessions } from "../agents/auth-sessions.ts";
 import type { McpBridge } from "../mcp-bridge.ts";
 import type { TurnRunner } from "../runner.ts";
-import { AppError, asRecord, getProject, getThread, type AppStoreLike, type NewThread, type ThreadPatch } from "../store-types.ts";
+import { AppError, getProject, getThread, type AppStoreLike, type NewThread, type ThreadPatch } from "../store-types.ts";
+
+import { agentId, fields, invalid, reasoningEffort, settingsPatch, string } from "./settings-patch.ts";
 
 export interface ThreadsAgentsContext {
   req: IncomingMessage;
@@ -16,6 +19,7 @@ export interface ThreadsAgentsContext {
   runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "isRunning">;
   mcpBridge: Pick<McpBridge, "assertAuthorized" | "handleMcpCall" | "revokeToken">;
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "autoDetectAgents">;
+  auth?: AuthSessions;
   version: string;
   readJson: (req: IncomingMessage) => unknown;
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
@@ -24,79 +28,9 @@ export interface ThreadsAgentsContext {
   createThread?: (input: NewThread, project: Project) => Thread | Promise<Thread>;
 }
 
-const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "pinned", "archived", "unread", "snoozedUntil"]);
+const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil"]);
 const createFields = new Set([...threadFields, "projectId", "workspaceMode", "branch", "parentThreadId"]);
-const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts"]);
-const hostFields = new Set(["id", "hostId", "name", "webBaseUrl", "sshHost", "iconVariant"]);
-
-function invalid(message: string): never {
-  throw new AppError(400, "invalid_input", message);
-}
-
-function fields(value: unknown, allowed?: ReadonlySet<string>): Record<string, unknown> {
-  const record = asRecord(value);
-  if (!record) invalid("Forventet et JSON-objekt.");
-  if (allowed && Object.keys(record).some((key) => !allowed.has(key))) invalid("Ukjent felt i forespørselen.");
-  return record;
-}
-
-function string(value: unknown, name: string, max = 256): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0")) invalid(`Ugyldig verdi for ${name}.`);
-  return value;
-}
-
-function agentId(value: unknown): string {
-  const id = string(value, "agent-ID");
-  if (!isAgentId(id)) invalid("Ukjent agent-ID.");
-  return id;
-}
-
-function array<T>(value: unknown, name: string, parse: (item: unknown) => T): T[] {
-  if (!Array.isArray(value) || value.length > 512) invalid(`Ugyldig verdi for ${name}.`);
-  return value.map(parse);
-}
-
-function hostConfig(value: unknown): CustomGitHostConfig {
-  const { id, hostId, name, webBaseUrl, sshHost, iconVariant } = fields(value, hostFields);
-  if (hostId !== "gitea" && hostId !== "github-enterprise" && hostId !== "gitlab-self-managed" && hostId !== "gerrit") {
-    invalid("Ugyldig type for egendefinert Git-vert.");
-  }
-  if (iconVariant !== undefined && iconVariant !== "gitea" && iconVariant !== "forgejo") invalid("Ugyldig ikon for Git-verten.");
-  const base = normalizeGitHostWebBase(string(webBaseUrl, "nettadresse for Git-verten", 2048));
-  const ssh = sshHost === undefined ? undefined : normalizeGitHostSshHost(string(sshHost, "SSH-navn for Git-verten"));
-  if (!base || ssh === null) invalid("Ugyldig nettadresse eller SSH-vertsnavn.");
-  return {
-    id: string(id, "Git-vertens ID"), hostId, webBaseUrl: base,
-    ...(name !== undefined && { name: string(name, "Git-vertens navn").trim() }),
-    ...(ssh !== undefined && { sshHost: ssh }), ...(iconVariant !== undefined && { iconVariant }),
-  };
-}
-
-function settingsPatch(value: unknown): Partial<AppSettings> {
-  const { theme, composerStyle, defaultAgentId, fallbackAgentId, enabledAgents, favoriteModels, customGitHosts } = fields(value, settingsFields);
-  if (theme !== undefined && theme !== "system" && theme !== "dark" && theme !== "light") invalid("Ugyldig tema.");
-  if (composerStyle !== undefined && composerStyle !== "roomy" && composerStyle !== "compact") invalid("Ugyldig stil for skrivefeltet.");
-  const favorite = (item: unknown) => {
-    const key = string(item, "favorittmodell", 1024);
-    const separator = key.indexOf("/");
-    if (separator < 1 || !key.slice(separator + 1).trim()) invalid("Favorittmodeller krever en agent-ID og en modell-ID.");
-    agentId(key.slice(0, separator));
-    return key;
-  };
-  const hosts = customGitHosts === undefined ? undefined : array(customGitHosts, "egendefinerte Git-verter", hostConfig);
-  if (hosts && new Set(hosts.map(({ id }) => id)).size !== hosts.length) invalid("Hver egendefinerte Git-vert må ha en unik ID.");
-  return {
-    ...(theme !== undefined && { theme }),
-    ...(composerStyle !== undefined && { composerStyle }),
-    ...(defaultAgentId !== undefined && { defaultAgentId: agentId(defaultAgentId) }),
-    ...(fallbackAgentId !== undefined && { fallbackAgentId: fallbackAgentId === null ? null : agentId(fallbackAgentId) }),
-    ...(enabledAgents !== undefined && { enabledAgents: [...new Set(array(enabledAgents, "aktiverte agenter", agentId))] }),
-    ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorite models", favorite))] }),
-    ...(hosts !== undefined && { customGitHosts: hosts }),
-  };
-}
-
-function threadPatch(record: Record<string, unknown>): UpdateThread {
+function threadPatch(record: Record<string, unknown>, customAgents: ReturnType<AppStoreLike["getSettings"]>["customAgents"]): UpdateThread {
   const { title, modelId, permissionMode, snoozedUntil } = record;
   if (permissionMode !== undefined && permissionMode !== "ask" && permissionMode !== "auto" && permissionMode !== "full") {
     invalid("Ugyldig tilgangsmodus.");
@@ -105,10 +39,11 @@ function threadPatch(record: Record<string, unknown>): UpdateThread {
       (typeof snoozedUntil !== "number" || !Number.isSafeInteger(snoozedUntil) || snoozedUntil < 0)) invalid("Ugyldig tidspunkt for utsettelse.");
   const patch: UpdateThread = {
     ...(title !== undefined && { title: string(title, "trådtittel", 512).trim() }),
-    ...(record.agentId !== undefined && { agentId: agentId(record.agentId) }),
+    ...(record.agentId !== undefined && { agentId: agentId(record.agentId, customAgents) }),
     ...(modelId !== undefined && { modelId: modelId === null ? null : string(modelId, "modell-ID", 768) }),
     ...(permissionMode !== undefined && { permissionMode }),
     ...(snoozedUntil !== undefined && { snoozedUntil }),
+    ...(record.reasoningEffort !== undefined && { reasoningEffort: reasoningEffort(record.reasoningEffort) }),
   };
   for (const key of ["planMode", "pinned", "archived", "unread"] as const) {
     const value = record[key];
@@ -142,6 +77,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
   const registry = ctx.agents ?? defaultAgentRegistry;
   const path = url.pathname;
   const method = req.method;
+  const auth = /^\/api\/agents\/([^/]+)\/auth\/(start|code|status|cancel)$/.exec(path);
   const json = (body: unknown, status = 200) => sendJson(res, status, body);
   const noContent = () => res.writeHead(204).end();
   const body = () => ctx.readJson(req);
@@ -164,11 +100,11 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
     } else if (path === "/api/settings" && method === "GET") {
       json(store.getSettings());
     } else if (path === "/api/settings" && method === "PATCH") {
-      const patch = settingsPatch(await body());
+      const patch = settingsPatch(await body(), store.getSettings());
       const settings = store.patchSettings(patch);
       json(settings);
       broadcast({ type: "settings.updated", settings });
-      if (patch.enabledAgents) {
+      if (patch.enabledAgents || patch.agentConfigs || patch.customAgents) {
         for (const agent of registry.listAgents(settings.enabledAgents)) broadcast({ type: "agent.updated", agent });
       }
     } else if (path === "/api/agents" && method === "GET") {
@@ -181,6 +117,20 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       const agent = await registry.probeAgent(segment(path.split("/")[3]), store.getSettings().enabledAgents);
       json(agent);
       broadcast({ type: "agent.updated", agent });
+    } else if (auth && ctx.auth && method === (auth[2] === "status" ? "GET" : "POST")) {
+      const id = segment(auth[1]);
+      if (auth[2] === "start") {
+        json(await ctx.auth.start(id));
+      } else if (auth[2] === "status") {
+        json(await ctx.auth.status(id, string(url.searchParams.get("sessionId"), "innloggingsøkt")));
+      } else if (auth[2] === "code") {
+        const { sessionId, code } = fields(await body(), new Set(["sessionId", "code"]));
+        json(await ctx.auth.submit(id, string(sessionId, "innloggingsøkt"), string(code, "autorisasjonskode", 4096).trim()));
+      } else {
+        const { sessionId } = fields(await body(), new Set(["sessionId"]));
+        await ctx.auth.cancel(id, string(sessionId, "innloggingsøkt"));
+        noContent();
+      }
     } else if (path === "/api/usage" && method === "GET") {
       json(store.getUsageSummary());
     } else if (path === "/api/threads" && method === "GET") {
@@ -188,16 +138,18 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
     } else if (path === "/api/threads" && method === "POST") {
       const record = fields(await body(), createFields);
       const project = getProject(store, string(record.projectId, "prosjekt-ID"));
-      const patch = threadPatch(record);
+      const settings = store.getSettings();
+      const patch = threadPatch(record, settings.customAgents);
       const workspaceMode = record.workspaceMode === undefined ? project.defaultWorkspaceMode : record.workspaceMode;
       if (workspaceMode !== "local" && workspaceMode !== "worktree") invalid("Ugyldig modus for arbeidsområdet.");
       const parentThreadId = record.parentThreadId === undefined ? undefined : string(record.parentThreadId, "ID for den overordnede tråden");
       if (parentThreadId && getThread(store, parentThreadId).projectId !== project.id) invalid("Den overordnede tråden tilhører et annet prosjekt.");
       const input: NewThread = {
         ...patch, projectId: project.id, workspaceMode, parentThreadId,
-        agentId: patch.agentId ?? project.defaultAgentId ?? store.getSettings().defaultAgentId,
+        agentId: patch.agentId ?? project.defaultAgentId ?? settings.defaultAgentId,
         modelId: patch.modelId === undefined ? project.defaultModelId : patch.modelId,
         permissionMode: patch.permissionMode ?? project.permissionMode,
+        reasoningEffort: patch.reasoningEffort ?? settings.defaultReasoningEffort,
         branch: record.branch === undefined ? undefined : string(record.branch, "gren"),
       };
       if (!ctx.createThread && workspaceMode === "worktree") throw new AppError(503, "worktree_unavailable", "Kan ikke opprette arbeidstrær her.");
@@ -215,7 +167,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       const [, rawId, action, rawApprovalId] = resource;
       const threadId = segment(rawId);
       if (!action && method === "PATCH") {
-        patchThread(threadId, threadPatch(fields(await body(), threadFields)));
+        patchThread(threadId, threadPatch(fields(await body(), threadFields), store.getSettings().customAgents));
       } else if (!action && method === "DELETE") {
         getThread(store, threadId);
         if (runner.isRunning(threadId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
@@ -234,8 +186,16 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
         getThread(store, threadId);
         json(store.getTimeline(threadId));
       } else if (action === "turns" && method === "POST") {
-        const { requestId, text } = fields(await body(), new Set(["requestId", "text"]));
-        json(runner.startTurn(threadId, { requestId: string(requestId, "forespørsels-ID"), text: string(text, "melding", 256_000) }), 202);
+        const { requestId, text, reasoningEffort: effort } = fields(await body(), new Set(["requestId", "text", "reasoningEffort"]));
+        const request = { requestId: string(requestId, "forespørsels-ID"), text: string(text, "melding", 256_000) };
+        if (effort !== undefined) {
+          const level = reasoningEffort(effort);
+          if (getThread(store, threadId).reasoningEffort !== level && !runner.isRunning(threadId)) {
+            const updated = store.updateThread(threadId, { reasoningEffort: level });
+            if (updated) broadcast({ type: "thread.updated", thread: updated });
+          }
+        }
+        json(runner.startTurn(threadId, request), 202);
       } else if (action === "cancel" && method === "POST") {
         const { turnId } = fields(await body(), new Set(["turnId"]));
         runner.cancel(threadId, string(turnId, "tur-ID"));

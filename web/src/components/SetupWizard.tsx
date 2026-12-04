@@ -1,183 +1,440 @@
-import { useId, useRef, useState } from "react";
-import { ArrowLeft, ArrowRight, Check, Copy, ScanSearch, Terminal } from "lucide-react";
-import type { AgentStatus } from "../../../shared/protocol.ts";
+import { useEffect, useId, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { ArrowLeft, ArrowRight, Check, ExternalLink, RefreshCw, ScanSearch, Search, Terminal } from "lucide-react";
+import { AGENT_CATALOG } from "../../../shared/agents.ts";
+import type { AgentStatus, AppSettings, Project } from "../../../shared/protocol.ts";
+import { api } from "../lib/api.ts";
 import {
-  AgentState, BrandBadge, Disclosure, ModalFrame, actionError, buttonClass, cardClass, errorClass,
-  groupSetupAgents, outlineButtonClass, primaryButtonClass,
-} from "./SettingsModal.tsx";
-import type { ActionResult, RenderAgentIcon } from "./SettingsModal.tsx";
+  agentConfigFor, formatLaunchArgs, parseLaunchArgs, patchAgentConfig,
+} from "../lib/settings-compat.ts";
+import type { AgentConfig, CustomAgent, ExtendedSettings, SettingsPatch } from "../lib/settings-compat.ts";
+import { AgentLoginPanel, catalogBinary, customAgentId, EnvVarEditor, findCustomStatus, isCodex } from "./ProviderSettings.tsx";
+import {
+  AgentState, BrandBadge, CopyCommand, ModalFrame, PanelSwitch, actionError, buttonClass, inputClass, orderProviderModels,
+  outlineButtonClass, primaryButtonClass, readProviderProfiles, selectClass,
+} from "./SettingsPrimitives.tsx";
+import type { ActionResult, RenderAgentIcon } from "./SettingsPrimitives.tsx";
 
-const steps = ["Oppdag og installer CLI", "Logg inn og verifiser", "Aktiver og start"] as const;
+if (import.meta.env) void import("../styles/t3-panels.css");
+
+const steps = ["Leverandør", "Identitet", "Oppsett og innlogging"] as const;
+const registryUrl = "https://agentclientprotocol.com/registry";
+export const FEATURED_AGENTS = [
+  ["acp:codex", "Codex"], ["acp:claude-code", "Claude"], ["acp:antigravity", "Antigravity"], ["acp:gemini", "Gemini CLI"],
+  ["acp:opencode", "OpenCode"], ["acp:cursor", "Cursor"], ["pi", "Pi"],
+] as const;
 type Step = 0 | 1 | 2;
+type Selection = { kind: "agent"; id: string } | { kind: "custom"; id: string };
 
 export interface SetupWizardProps {
   open?: boolean;
   agents: readonly AgentStatus[];
+  settings?: AppSettings | ExtendedSettings;
   enabledAgentIds?: readonly string[];
   focusedAgentId?: string;
+  fallbackAgentId?: string | null;
   onClose: () => void;
   onAutoDetect: () => ActionResult;
   onProbeAgent: (agentId: string) => ActionResult;
   onToggleAgent: (agentId: string, enabled: boolean) => ActionResult;
   onTerminalInstall?: (agentId: string) => ActionResult;
-  onStart: () => ActionResult;
+  onUpdateSettings?: (patch: SettingsPatch) => ActionResult;
+  onStart: (agentId: string) => ActionResult;
   renderAgentIcon?: RenderAgentIcon;
+}
+
+export function filterRegistryAgents(agents: readonly AgentStatus[], query: string) {
+  const terms = query.trim().toLocaleLowerCase("nb-NO").split(/\s+/).filter(Boolean);
+  const highlighted = new Set<string>(FEATURED_AGENTS.map(([id]) => id));
+  return agents.filter((agent) => {
+    if ((!terms.length && highlighted.has(agent.id)) || agent.id === "demo") return false;
+    const description = AGENT_CATALOG.find(({ id }) => id === agent.id)?.authHint ?? "";
+    const searchable = `${agent.name} ${agent.id} ${description}`.toLocaleLowerCase("nb-NO");
+    return terms.every((term) => searchable.includes(term));
+  });
 }
 
 export function SetupWizard({ open = true, ...props }: SetupWizardProps) {
   return (
-    <ModalFrame open={open} title="Sett opp agenter" onClose={props.onClose}
-      layoutClass="max-h-[84vh] flex-col overflow-hidden open:flex">
+    <ModalFrame open={open} title="Legg til leverandør" onClose={props.onClose} className="t3-modal t3-wizard"
+      layoutClass="max-h-[88dvh] flex-col overflow-hidden open:flex">
       <SetupSteps {...props} />
     </ModalFrame>
   );
 }
 
+interface Draft {
+  name: string;
+  homePath: string;
+  shadowHomePath: string;
+  binaryPath: string;
+  args: string;
+  envVars: Record<string, string> | null;
+}
+
+function draftFor(settings: ExtendedSettings | undefined, selection: Selection | null, custom?: CustomAgent): Draft {
+  if (selection?.kind === "custom" && custom) {
+    return { name: custom.name, homePath: "", shadowHomePath: "", binaryPath: custom.command,
+      args: formatLaunchArgs(custom.args), envVars: custom.envVars ?? {} };
+  }
+  const config: AgentConfig = selection && settings ? agentConfigFor(settings, selection.id) : {};
+  const legacy = selection ? readProviderProfiles()[selection.id]?.name : undefined;
+  return {
+    name: config.displayName ?? legacy ?? "", homePath: config.homePath ?? "", shadowHomePath: config.shadowHomePath ?? "",
+    binaryPath: config.binaryPath ?? "", args: formatLaunchArgs(config.launchArgs), envVars: config.envVars ?? {},
+  };
+}
+
 function SetupSteps({
-  agents, enabledAgentIds, focusedAgentId, onAutoDetect, onProbeAgent, onToggleAgent, onTerminalInstall, onStart, renderAgentIcon,
-}: Omit<SetupWizardProps, "open" | "onClose">) {
+  agents, settings: rawSettings, enabledAgentIds, focusedAgentId, fallbackAgentId, onClose, onAutoDetect, onProbeAgent,
+  onToggleAgent, onTerminalInstall, onUpdateSettings = api.updateSettings, onStart, renderAgentIcon,
+}: Omit<SetupWizardProps, "open">) {
+  const settings = rawSettings as ExtendedSettings | undefined;
   const [step, setStep] = useState<Step>(0);
-  const { primary, extra } = groupSetupAgents(agents);
-  const [showExtra, setShowExtra] = useState(() => extra.some(({ id }) => id === focusedAgentId));
+  const [selection, setSelection] = useState<Selection | null>(() => focusedAgentId ? { kind: "agent", id: focusedAgentId } : null);
+  const [customAgents, setCustomAgents] = useState<CustomAgent[]>(() => settings?.customAgents ?? []);
+  const [filter, setFilter] = useState("");
+  const [localOpen, setLocalOpen] = useState(false);
+  const [draft, setDraft] = useState<Draft>(() => draftFor(settings, selection));
+  const [makeDefault, setMakeDefault] = useState(false);
+  const [fallback, setFallback] = useState<string | undefined>();
+  const [model, setModel] = useState("");
+  const [projectId, setProjectId] = useState("");
+  const [projects, setProjects] = useState<Project[] | null>(null);
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const id = useId();
+  const [testStatus, setTestStatus] = useState("");
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const scrollArea = useRef<HTMLDivElement>(null);
-  const ready = agents.filter((agent) => agent.ready);
-  const forLogin = agents.filter((agent) => agent.installed || agent.ready || agent.id === focusedAgentId);
-  const isEnabled = (agent: AgentStatus) => enabledAgentIds?.includes(agent.id) ?? agent.enabled;
-  const canStart = ready.some(isEnabled);
+  const id = useId();
+  const custom = selection?.kind === "custom" ? customAgents.find(({ id }) => id === selection.id) : undefined;
+  const selected = selection?.kind === "agent" ? agents.find(({ id }) => id === selection.id)
+    : custom ? findCustomStatus(agents, custom) : undefined;
+  const selectedId = custom ? selected?.id ?? custom.id : selected?.id;
+  const selectedName = custom?.name ?? selected?.name ?? "";
+  const matches = filterRegistryAgents(agents, filter);
+  const demo = agents.find((agent) => agent.id === "demo");
+  const models = selected && !custom ? orderProviderModels(selected.models, agentConfigFor(settings ?? {}, selected.id).modelOrder) : [];
+  const canContinue = !!(custom || selected);
+
+  useEffect(() => {
+    if (step === 0 || projects !== null) return;
+    let active = true;
+    void api.listProjects().then(
+      (items) => { if (active) setProjects(items.filter(({ archived }) => !archived)); },
+      () => { if (active) setProjects([]); },
+    );
+    return () => { active = false; };
+  }, [step, projects]);
+
+  useEffect(() => {
+    if (step !== 0) titleRef.current?.focus({ preventScroll: true });
+    if (scrollArea.current) scrollArea.current.scrollTop = 0;
+  }, [step]);
 
   async function run(key: string, action: () => ActionResult) {
     setPending(key);
     setError("");
-    try { await action(); }
-    catch (failure) { setError(actionError(failure)); }
+    try { await action(); return true; }
+    catch (failure) { setError(actionError(failure)); return false; }
     finally { setPending(null); }
   }
 
-  function goTo(next: Step) {
+  function select(next: Selection, customEntry?: CustomAgent) {
+    if (next.kind !== selection?.kind || next.id !== selection.id) {
+      setSelection(next);
+      setDraft(draftFor(settings, next, customEntry ?? customAgents.find(({ id }) => id === next.id)));
+      setModel("");
+      setTestStatus("");
+      if (fallback === next.id) setFallback(undefined);
+    }
     setError("");
-    setStep(next);
-    if (scrollArea.current) scrollArea.current.scrollTop = 0;
-    document.getElementById(`${id}-step`)?.focus({ preventScroll: true });
   }
 
-  function renderAgent(agent: AgentStatus) {
-    const install = step === 0 && !agent.installed && !agent.ready && agent.installCommand;
-    const login = step === 1 && agent.loginCommand.join(" ");
-    const agentError = step !== 2 && agent.error && (agent.installed || step === 1);
+  function addLocalAgent(entry: Omit<CustomAgent, "id">) {
+    const created: CustomAgent = { id: customAgentId(entry.name, customAgents), ...entry };
+    const next = [...customAgents, created];
+    return run("local", async () => {
+      await onUpdateSettings({ customAgents: next });
+      setCustomAgents(next);
+      setLocalOpen(false);
+      select({ kind: "custom", id: created.id }, created);
+    });
+  }
+
+  function configPatch(): SettingsPatch {
+    if (!selectedId) return {};
+    if (custom) {
+      return {
+        customAgents: customAgents.map((entry) => entry.id === custom.id ? {
+          ...entry, name: draft.name.trim() || entry.name, command: draft.binaryPath.trim() || entry.command,
+          args: parseLaunchArgs(draft.args), envVars: draft.envVars ?? entry.envVars,
+        } : entry),
+      };
+    }
+    return patchAgentConfig(settings ?? {}, selectedId, {
+      displayName: draft.name, binaryPath: draft.binaryPath,
+      homePath: selected && isCodex(selected) ? draft.homePath : undefined,
+      shadowHomePath: selected && isCodex(selected) ? draft.shadowHomePath : undefined,
+      launchArgs: parseLaunchArgs(draft.args), envVars: draft.envVars ?? undefined,
+    });
+  }
+
+  async function saveAndTest() {
+    if (!selectedId) return;
+    if (draft.envVars === null) return setError("Rett opp miljøvariablene før du tester.");
+    await run("test", async () => {
+      await onUpdateSettings(configPatch());
+      try {
+        await onProbeAgent(selectedId);
+        setTestStatus("tested");
+      } catch (failure) {
+        if (!custom) throw failure;
+        setTestStatus("Serveren har ikke startet agenten ennå. Fullfør, og start serveren på nytt hvis den ikke dukker opp.");
+      }
+    });
+  }
+
+  function finish() {
+    if (!selectedId) return;
+    if (draft.envVars === null) return setError("Rett opp miljøvariablene før du fullfører.");
+    const agentId = selectedId;
+    void run("finish", async () => {
+      const enabled = enabledAgentIds?.includes(agentId) ?? settings?.enabledAgents.includes(agentId) ?? selected?.enabled ?? false;
+      await onUpdateSettings({
+        ...configPatch(),
+        ...(makeDefault && { defaultAgentId: agentId }),
+        ...(fallback !== undefined && { fallbackAgentId: fallback || null }),
+      });
+      if (projectId && model && models.some(({ id }) => id === model)) {
+        await api.updateProject(projectId, { defaultAgentId: agentId, defaultModelId: model });
+      }
+      if (!enabled) await onToggleAgent(agentId, true);
+      await onStart(agentId);
+    });
+  }
+
+  function featuredCard(agentId: string, label: string, agent = agents.find(({ id }) => id === agentId)) {
+    const checked = selection?.kind === "agent" && selection.id === agentId;
     return (
-      <li key={agent.id} className={`${cardClass} grid content-start gap-2.5 p-3`}>
-        <div className="flex flex-wrap items-center gap-2">
-          <BrandBadge name={agent.name} accent={agent.accent}>{renderAgentIcon?.(agent.brand, 17)}</BrandBadge>
-          <div className="min-w-0 flex-1">
-            <h4 className="break-words text-sm font-semibold">{agent.name}</h4>
-            <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
-              <AgentState agent={agent} />
-              {(agent.installed || agent.ready) && agent.version && <span className="text-xs text-muted">{agent.version}</span>}
-            </div>
-          </div>
-          {step === 2 && (
-            <label className={`${buttonClass} cursor-pointer`}>
-              <input type="checkbox" aria-label={`Aktiver ${agent.name}`} className="size-4 accent-accent" checked={isEnabled(agent)}
-                disabled={pending !== null}
-                onChange={(event) => {
-                  const enabled = event.target.checked;
-                  void run(agent.id, () => onToggleAgent(agent.id, enabled));
-                }} />
-              Aktiv
-            </label>
-          )}
-        </div>
-        {install && (
-          <>
-            <CopyCommand command={install} label={`Kopier installasjonskommando for ${agent.name}`} />
-            {onTerminalInstall && agent.canTerminalInstall && agent.brand !== "mistral" && (
-              <button type="button" className={`${outlineButtonClass} justify-self-start`} disabled={pending !== null}
-                onClick={() => void run(agent.id, () => onTerminalInstall(agent.id))}>
-                <Terminal size={14} aria-hidden="true" /> {pending === agent.id ? "Installerer…" : "Installer i terminal"}
-              </button>
-            )}
-          </>
-        )}
-        {step === 1 && (
-          <>
-            {login ? <CopyCommand command={login} label={`Kopier innloggingskommando for ${agent.name}`} />
-              : <p className="text-sm text-muted">Ingen innlogging kreves.</p>}
-            <button type="button" className={`${outlineButtonClass} justify-self-start`} disabled={pending !== null}
-              aria-label={`Verifiser ${agent.name} på nytt`} onClick={() => void run(agent.id, () => onProbeAgent(agent.id))}>
-              {pending === agent.id ? "Verifiserer…" : "Verifiser på nytt"}
-            </button>
-          </>
-        )}
-        {agentError && <p className="break-words text-xs text-muted">{agent.error}</p>}
+      <li key={agentId}>
+        <button type="button" className="t3-agent-choice" aria-pressed={checked} disabled={!agent || pending !== null}
+          onClick={() => { if (agent) select({ kind: "agent", id: agent.id }); }}>
+          <BrandBadge name={label} accent={agent?.accent}>{agent && renderAgentIcon?.(agent.brand, 17)}</BrandBadge>
+          <span><strong>{label}</strong><small>{!agent ? "Ikke tilgjengelig" : agent.ready ? "Klar" :
+            agent.installed ? "Innlogging kreves" : "Installeres separat"}</small></span>
+          {checked && <span className="t3-choice-check"><Check size={13} aria-hidden="true" /></span>}
+        </button>
       </li>
     );
   }
 
-  const grid = "grid grid-cols-1 gap-2.5 sm:grid-cols-2";
+  const field = (label: string, key: keyof Omit<Draft, "envVars">, options: { placeholder?: string; detail?: string; mono?: boolean } = {}) => (
+    <label className="t3-field">{label}
+      <input className={`${inputClass}${options.mono ? " t3-number" : ""}`} value={draft[key]} placeholder={options.placeholder}
+        spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
+      {options.detail && <span className="t3-muted t3-field-detail">{options.detail}</span>}
+    </label>
+  );
 
   return (
     <>
-      <div ref={scrollArea} className="min-h-0 space-y-4 overflow-y-auto px-5 py-5 sm:px-6">
-        <ol aria-label="Oppsettets trinn" className="grid grid-cols-3 gap-2 border-b border-border pb-3 text-xs">
-          {steps.map((label, index) => (
-            <li key={label} aria-current={step === index ? "step" : undefined}
-              className={`flex items-center gap-1.5 ${step === index ? "font-semibold text-foreground" : "text-muted"}`}>
-              <span className={`inline-grid size-5 shrink-0 place-items-center rounded-full ${step === index ? "bg-accent text-on-accent" : "bg-raised"}`}>
-                {index < step ? <><Check size={12} aria-hidden="true" /><span className="sr-only">{index + 1}, fullført</span></> : index + 1}
-              </span>
-              <span>{label}</span>
-            </li>
-          ))}
-        </ol>
+      <ol aria-label="Oppsettets trinn" className="t3-stepper">
+        {steps.map((label, index) => (
+          <li key={label} aria-current={step === index ? "step" : undefined} data-done={step > index || undefined}>
+            <span>{step > index ? <Check size={12} aria-hidden="true" /> : index + 1}</span>{label}
+          </li>
+        ))}
+      </ol>
 
-        <section aria-labelledby={`${id}-step`} className="grid gap-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 id={`${id}-step`} tabIndex={-1} className="text-base font-semibold">{steps[step]}</h3>
-            {step === 0 && (
-              <button type="button" className={outlineButtonClass} disabled={pending !== null}
-                onClick={() => void run("detect", onAutoDetect)}>
-                <ScanSearch size={15} aria-hidden="true" /> {pending === "detect" ? "Søker…" : "Finn installerte agenter"}
-              </button>
-            )}
+      <div ref={scrollArea} className="t3-wizard-body">
+        <section className="t3-settings-stack" aria-labelledby={`${id}-step`}>
+          <div className="t3-section-heading">
+            <h3 ref={titleRef} id={`${id}-step`} tabIndex={-1}>{step === 0 ? "Velg leverandør" : steps[step]}</h3>
+            {step === 0 && <button type="button" className={outlineButtonClass} disabled={pending !== null}
+              onClick={() => void run("detect", onAutoDetect)}>
+              <ScanSearch size={15} aria-hidden="true" /> {pending === "detect" ? "Søker…" : "Finn installerte agenter"}
+            </button>}
+            {step > 0 && <span className="t3-muted">{draft.name.trim() || selectedName}</span>}
           </div>
-          {error && <p role="alert" className={errorClass}>{error}</p>}
+          {error && <p role="alert" className="t3-panel-error">{error}</p>}
 
           {step === 0 && (
             <>
-              <ul className={grid}>{primary.map(renderAgent)}</ul>
-              {extra.length > 0 && (
-                <>
-                  <Disclosure open={showExtra} controls={`${id}-extra`} onToggle={() => setShowExtra(!showExtra)}
-                    label={showExtra ? "Skjul ekstra agenter" : `Flere agenter (${extra.length})`} />
-                  <ul id={`${id}-extra`} className={grid} hidden={!showExtra}>{showExtra && extra.map(renderAgent)}</ul>
-                </>
+              <ul className="t3-agent-grid">{FEATURED_AGENTS.filter(([agentId]) => agents.some(({ id }) => id === agentId))
+                .map(([agentId, label]) => featuredCard(agentId, label))}</ul>
+              {demo && <ul className="t3-agent-grid t3-demo-choice">{featuredCard(demo.id, demo.name, demo)}</ul>}
+
+              <div className="t3-divider">Eller velg fra ACP-registeret</div>
+              <div className="t3-registry-toolbar">
+                <label className="t3-registry-search">
+                  <Search size={16} aria-hidden="true" />
+                  <input className={inputClass} type="search" aria-label="Søk etter agenter"
+                    placeholder="Søk etter agenter…" value={filter} onChange={(event) => setFilter(event.target.value)} />
+                </label>
+                <button type="button" className={outlineButtonClass} aria-expanded={localOpen} aria-controls={`${id}-local`}
+                  onClick={() => setLocalOpen(!localOpen)}><Terminal size={15} aria-hidden="true" /> Lokal ACP-kommando</button>
+              </div>
+              {localOpen && <LocalAgentForm id={`${id}-local`} busy={pending !== null} onCancel={() => setLocalOpen(false)}
+                onAdd={(entry) => void addLocalAgent(entry)} />}
+              {customAgents.length > 0 && (
+                <ul className="t3-registry-list" aria-label="Egendefinerte agenter">
+                  {customAgents.map((entry) => {
+                    const checked = selection?.kind === "custom" && selection.id === entry.id;
+                    return (
+                      <li key={entry.id} data-selected={checked}>
+                        <BrandBadge name={entry.name} />
+                        <span><strong>{entry.name}</strong><small className="t3-number">{[entry.command, ...entry.args ?? []].join(" ")}</small></span>
+                        <button type="button" className={outlineButtonClass} aria-label={`Velg ${entry.name}`} aria-pressed={checked}
+                          disabled={pending !== null} onClick={() => select({ kind: "custom", id: entry.id })}>
+                          {checked ? <><Check size={14} aria-hidden="true" /> Valgt</> : "Velg"}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
               )}
+              <ul className="t3-registry-list" aria-label="ACP-registeret">
+                {matches.map((agent) => {
+                  const catalog = AGENT_CATALOG.find(({ id }) => id === agent.id);
+                  const checked = selection?.kind === "agent" && agent.id === selection.id;
+                  return (
+                    <li key={agent.id} data-selected={checked}>
+                      <BrandBadge name={agent.name} accent={agent.accent}>{renderAgentIcon?.(agent.brand, 16)}</BrandBadge>
+                      <span><strong>{agent.name}</strong><small>{catalog?.authHint || agent.models[0]?.description || "ACP-agent"}</small></span>
+                      <button type="button" className={outlineButtonClass} aria-label={`Legg til ${agent.name}`}
+                        aria-pressed={checked} disabled={pending !== null} onClick={() => select({ kind: "agent", id: agent.id })}>
+                        {checked ? <><Check size={14} aria-hidden="true" /> Valgt</> : "Legg til"}
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+              {!matches.length && <p className="t3-muted" role="status">Ingen agenter samsvarer med søket.</p>}
+              <div className="t3-section-heading">
+                <span className="t3-muted">Flere agenter i ACP-registeret</span>
+                <a className={outlineButtonClass} href={registryUrl} target="_blank" rel="noopener noreferrer">
+                  Bla gjennom <ExternalLink size={13} aria-hidden="true" />
+                </a>
+              </div>
             </>
           )}
-          {step === 1 && (forLogin.length > 0 ? <ul className={grid}>{forLogin.map(renderAgent)}</ul>
-            : <p className="text-sm text-muted">Ingen agenter ble funnet. Gå tilbake for å installere eller søke på nytt.</p>)}
-          {step === 2 && (ready.length > 0 ? <ul className={grid}>{ready.map(renderAgent)}</ul>
-            : <p className="text-sm text-muted">Ingen agenter er klare. Gå tilbake for å kontrollere installasjon og innlogging.</p>)}
+
+          {step === 1 && canContinue && (
+            <div className="t3-settings-card">
+              <div className="t3-form-grid">
+                {field("Visningsnavn", "name", { placeholder: selectedName })}
+                {selected && !custom && isCodex(selected) && (
+                  <>
+                    {field("CODEX_HOME (valgfritt)", "homePath", { placeholder: "~/.codex", mono: true,
+                      detail: "Egen Codex-mappe for konfigurasjon." })}
+                    {field("Skyggemappe (Shadow home)", "shadowHomePath", { placeholder: "~/.codex-ac/personlig", mono: true,
+                      detail: "Holder auth.json for denne kontoen atskilt." })}
+                  </>
+                )}
+                {models.length > 0 && (
+                  <>
+                    <label className="t3-field">Prosjekt for standardmodell
+                      <select className={selectClass} value={projectId} disabled={!projects?.length}
+                        onChange={(event) => { setProjectId(event.target.value); setModel(""); }}>
+                        <option value="">Ingen endring</option>
+                        {projects?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                      </select>
+                    </label>
+                    <label className="t3-field">Standardmodell (valgfritt)
+                      <select className={selectClass} value={model} disabled={!projectId}
+                        onChange={(event) => setModel(event.target.value)}>
+                        <option value="">Ingen endring</option>
+                        {models.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                      </select>
+                    </label>
+                  </>
+                )}
+                <label className="t3-field">Reserveagent for appen (valgfritt)
+                  <select className={selectClass} value={fallback ?? "unchanged"}
+                    onChange={(event) => setFallback(event.target.value === "unchanged" ? undefined : event.target.value)}>
+                    <option value="unchanged">{fallbackAgentId
+                      ? `Behold ${agents.find(({ id }) => id === fallbackAgentId)?.name ?? fallbackAgentId}` : "Ingen endring"}</option>
+                    <option value="">Ingen</option>
+                    {agents.filter(({ id, ready }) => id !== selectedId && ready)
+                      .map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                  </select>
+                </label>
+              </div>
+              <div className="t3-switch-row">
+                <div><strong>Bruk som standardagent</strong>
+                  <p className="t3-muted">Nye tråder starter med {draft.name.trim() || selectedName} når prosjektet ikke har valgt en annen.</p></div>
+                <PanelSwitch label="Bruk som standardagent" checked={makeDefault} onChange={setMakeDefault} />
+              </div>
+            </div>
+          )}
+
+          {step === 2 && canContinue && (
+            <div className="t3-settings-stack">
+              <section className="t3-settings-card">
+                <div className="t3-section-heading"><h4>Kjøretid</h4>{selected && <AgentState agent={selected} />}</div>
+                <div className="t3-form-grid">
+                  {field(custom ? "Kommando" : "Binærsti", "binaryPath", {
+                    mono: true, placeholder: custom ? "min-agent" : catalogBinary(selectedId ?? "") || "kommando",
+                    detail: custom ? undefined : "La stå tomt for å finne kommandoen i PATH.",
+                  })}
+                  {field("Startargumenter", "args", { mono: true,
+                    placeholder: AGENT_CATALOG.find(({ id }) => id === selectedId)?.args?.join(" ") ?? "--acp" })}
+                </div>
+                {selected && !selected.installed && selected.installCommand && !custom && (
+                  <>
+                    <CopyCommand command={selected.installCommand} label="Kopier installasjonskommando" />
+                    {onTerminalInstall && selected.canTerminalInstall && selected.brand !== "mistral" && (
+                      <button type="button" className={outlineButtonClass} disabled={pending !== null}
+                        onClick={() => void run("install", () => onTerminalInstall(selected.id))}>Installer i terminal</button>
+                    )}
+                  </>
+                )}
+                <div className="t3-panel-actions">
+                  <button type="button" className={outlineButtonClass} disabled={pending !== null} onClick={() => void saveAndTest()}>
+                    <RefreshCw size={14} aria-hidden="true" /> {pending === "test" ? "Tester…" : "Lagre og test tilkobling"}
+                  </button>
+                  {testStatus && <p className="t3-muted" role="status">{testStatus !== "tested" ? testStatus
+                    : selected?.ready ? "Tilkoblingen er bekreftet." : selected?.error || "Agenten er ikke klar ennå. Kontroller installasjon og innlogging."}</p>}
+                </div>
+              </section>
+              {selected && !custom && (
+                <section className="t3-settings-card" aria-label="Innlogging">
+                  <h4>Innlogging</h4>
+                  {selected.authenticated
+                    ? <p className="t3-muted">{(selected as { accountLabel?: string }).accountLabel
+                      ? `Innlogget som ${(selected as { accountLabel?: string }).accountLabel}.` : "Du er allerede innlogget."}</p>
+                    : <p className="t3-muted">Logg inn for å bruke {selectedName}. Innloggingen lagres av agentens eget verktøy på denne maskinen.</p>}
+                  <AgentLoginPanel agent={selected} onProbe={onProbeAgent} showProbe={false} />
+                </section>
+              )}
+              <section className="t3-settings-card" aria-label="Miljø">
+                <h4>Miljø</h4>
+                <EnvVarEditor value={draft.envVars ?? undefined} onChange={(envVars) => setDraft((current) => ({ ...current, envVars }))} />
+              </section>
+            </div>
+          )}
         </section>
       </div>
 
-      <footer className="sticky bottom-0 flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-border bg-surface px-5 py-3 sm:px-6">
-        <button type="button" className={buttonClass} disabled={step === 0 || pending !== null} onClick={() => goTo(step === 2 ? 1 : 0)}>
-          <ArrowLeft size={15} aria-hidden="true" /> Tilbake
+      <footer className="t3-wizard-footer">
+        <button type="button" className={buttonClass} disabled={pending !== null}
+          onClick={() => step === 0 ? onClose() : setStep(step === 2 ? 1 : 0)}>
+          {step > 0 && <ArrowLeft size={15} aria-hidden="true" />}{step === 0 ? "Avbryt" : "Tilbake"}
         </button>
-        <div className="flex flex-wrap items-center justify-end gap-2">
-          {step === 2 && !canStart && <p id={`${id}-hint`} className="text-xs text-muted">Aktiver minst én klar agent for å fortsette.</p>}
+        <div className="t3-panel-actions">
+          {step === 2 && selected && !selected.ready && (
+            <p id={`${id}-hint`} className="t3-muted">Agenten lagres og aktiveres, men er ikke klar før innloggingen er fullført.</p>
+          )}
           {step < 2 ? (
-            <button type="button" className={primaryButtonClass} disabled={pending !== null} onClick={() => goTo(step === 0 ? 1 : 2)}>
+            <button type="button" className={primaryButtonClass} disabled={!canContinue || pending !== null}
+              onClick={() => setStep(step === 0 ? 1 : 2)}>
               Neste <ArrowRight size={15} aria-hidden="true" />
             </button>
           ) : (
-            <button type="button" className={primaryButtonClass} disabled={!canStart || pending !== null}
-              aria-describedby={!canStart ? `${id}-hint` : undefined} onClick={() => void run("start", onStart)}>
-              {pending === "start" ? "Starter…" : "Start koding"}
+            <button type="button" className={primaryButtonClass} disabled={!canContinue || pending !== null}
+              aria-describedby={selected && !selected.ready ? `${id}-hint` : undefined} onClick={finish}>
+              {pending === "finish" ? "Lagrer…" : "Fullfør"}
             </button>
           )}
         </div>
@@ -186,27 +443,56 @@ function SetupSteps({
   );
 }
 
-function CopyCommand({ command, label }: { command: string; label: string }) {
-  const [status, setStatus] = useState("");
-  async function copy() {
-    try {
-      await navigator.clipboard.writeText(command);
-      setStatus("Kopiert");
-    } catch {
-      setStatus("Kunne ikke kopiere. Marker kommandoen og kopier den manuelt.");
+function LocalAgentForm({ id, busy, onAdd, onCancel }: {
+  id: string;
+  busy: boolean;
+  onAdd: (entry: Omit<CustomAgent, "id">) => void;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [command, setCommand] = useState("");
+  const [args, setArgs] = useState("");
+  const [description, setDescription] = useState("");
+  const [error, setError] = useState("");
+
+  function submit(event: FormEvent) {
+    event.preventDefault();
+    if (!name.trim()) return setError("Gi agenten et navn.");
+    if (!command.trim() || /\s/.test(command.trim())) {
+      return setError("Skriv inn én kommando uten mellomrom, for eksempel min-agent. Argumenter skrives i feltet under.");
     }
+    setError("");
+    onAdd({
+      name: name.trim(), command: command.trim(), args: parseLaunchArgs(args),
+      ...(description.trim() && { description: description.trim() }),
+    });
   }
 
   return (
-    <div className="min-w-0">
-      <div className="flex items-start gap-2 rounded-md bg-raised p-1.5">
-        <code className="min-w-0 flex-1 break-words px-1 py-1 font-mono text-xs">{command}</code>
-        <button type="button" className={buttonClass} aria-label={label} title={label} onClick={() => void copy()}>
-          {status === "Kopiert" ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-        </button>
+    <form id={id} className="t3-settings-card" onSubmit={submit} noValidate>
+      <p className="t3-muted">Start en hvilken som helst agent som snakker Agent Client Protocol over stdio. Kommandoen lagres i innstillingene.</p>
+      <div className="t3-form-grid">
+        <label className="t3-field">Navn
+          <input className={inputClass} value={name} placeholder="Min agent" onChange={(event) => setName(event.target.value)} />
+        </label>
+        <label className="t3-field">Kommando
+          <input className={`${inputClass} t3-number`} value={command} placeholder="min-agent" spellCheck={false}
+            onChange={(event) => setCommand(event.target.value)} />
+        </label>
+        <label className="t3-field">Argumenter (valgfritt)
+          <input className={`${inputClass} t3-number`} value={args} placeholder="--acp" spellCheck={false}
+            onChange={(event) => setArgs(event.target.value)} />
+        </label>
+        <label className="t3-field">Beskrivelse (valgfritt)
+          <input className={inputClass} value={description} onChange={(event) => setDescription(event.target.value)} />
+        </label>
       </div>
-      {status && <p role="status" className="mt-1 text-xs text-muted">{status}</p>}
-    </div>
+      {error && <p role="alert" className="t3-panel-error">{error}</p>}
+      <div className="t3-panel-actions">
+        <button type="button" className={buttonClass} onClick={onCancel}>Avbryt</button>
+        <button type="submit" className={primaryButtonClass} disabled={busy}>{busy ? "Lagrer…" : "Legg til kommando"}</button>
+      </div>
+    </form>
   );
 }
 

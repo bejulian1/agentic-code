@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight, Brain, Check, ChevronRight, Circle, CircleAlert, FileDiff, ListChecks, LoaderCircle,
   ShieldAlert, Terminal, X,
@@ -66,7 +66,7 @@ export function Markdown({ text }: { text: string }) {
       if (i < lines.length) i++;
       output.push(
         <figure key={start} className="overflow-hidden rounded-lg border border-border bg-surface">
-          {code[2] && <figcaption className="border-b border-border px-3 py-1 text-[11px] text-muted">{code[2]}</figcaption>}
+          {code[2] && <figcaption className="border-b border-border px-3 py-1 text-[0.6875rem] text-muted">{code[2]}</figcaption>}
           <pre className="overflow-x-auto px-3 py-3 font-mono text-xs leading-relaxed"><code>{contents}</code></pre>
         </figure>,
       );
@@ -141,17 +141,17 @@ function StepGroup({ steps }: { steps: Step[] }) {
   const failed = steps.some((step) => step.type === "tool" && step.status === "error");
   const Icon = thinking ? Brain : Terminal;
   return (
-    <details open={active} className="group rounded-lg border border-border bg-surface">
-      <summary className="flex cursor-pointer list-none items-center gap-2 rounded-lg px-3 py-2 text-xs font-medium text-muted hover:bg-raised [&::-webkit-details-marker]:hidden">
-        <ChevronRight size={13} className="shrink-0 group-open:rotate-90" aria-hidden="true" />
-        <Icon size={14} className="shrink-0" aria-hidden="true" />
-        <span className="min-w-0 flex-1 truncate">
+    <details open={active} className="group">
+      <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+        <Icon size={13} className="shrink-0" aria-hidden="true" />
+        <span className="min-w-0 truncate">
           {thinking ? "Tankegang" : steps.length === 1 && steps[0].type === "tool" ? steps[0].name : `${steps.length} verktøytrinn`}
         </span>
-        {active && <LoaderCircle size={13} aria-label="Pågår" className="shrink-0 motion-safe:animate-spin" />}
-        {failed && <CircleAlert size={13} aria-label="Et trinn feilet" className="shrink-0 text-[light-dark(#991b1b,#fca5a5)]" />}
+        {active && <LoaderCircle size={12} aria-label="Pågår" className="shrink-0 motion-safe:animate-spin" />}
+        {failed && <CircleAlert size={12} aria-label="Et trinn feilet" className="shrink-0 text-danger" />}
+        <ChevronRight size={12} className="shrink-0 opacity-70 group-open:rotate-90" aria-hidden="true" />
       </summary>
-      <div className="space-y-2.5 border-t border-border px-3 py-2.5 text-xs leading-relaxed text-muted">
+      <div className="mt-1 mb-1 ml-1.5 space-y-2.5 border-l border-border pl-3.5 text-xs leading-relaxed text-muted">
         {steps.map((step) => step.type === "thinking" ? <Markdown key={step.id} text={step.text} /> : (
           <div key={step.id} className="min-w-0 space-y-1.5">
             <div className="flex justify-between gap-2">
@@ -184,6 +184,58 @@ function rowsFor(items: readonly TimelineItem[]): Row[] {
   return rows;
 }
 
+type DiffItem = Extract<TimelineItem, { type: "diff" }>;
+
+/** Consecutive items that share a turn. Items outside a turn form their own segments. */
+export function splitTurns(items: readonly TimelineItem[]): Array<{ turnId: string | null; items: TimelineItem[] }> {
+  const turns: Array<{ turnId: string | null; items: TimelineItem[] }> = [];
+  for (const item of items) {
+    const last = turns.at(-1);
+    if (last && item.turnId !== null && last.turnId === item.turnId) last.items.push(item);
+    else turns.push({ turnId: item.turnId, items: [item] });
+  }
+  return turns;
+}
+
+/**
+ * Splits a finished turn into what stays visible and what folds under «Jobbet i …»:
+ * thoughts, tools and every assistant message except the last one. Diffs move to the summary strip.
+ */
+export function foldTurn(items: readonly TimelineItem[], live: boolean) {
+  const diffs = items.filter((item): item is DiffItem => item.type === "diff");
+  const final = items.findLast((item) => item.type === "assistant");
+  const folded = live ? [] : items.filter((item) =>
+    item.type === "thinking" || item.type === "tool" || (item.type === "assistant" && item !== final));
+  const hidden = new Set<TimelineItem>([...folded, ...diffs]);
+  const first = items[0]?.createdAt ?? 0;
+  const last = items.reduce((latest, item) => Math.max(latest, item.createdAt), first);
+  return { visible: items.filter((item) => !hidden.has(item)), folded, diffs, durationMs: last - first };
+}
+
+/** «Jobbet i 20 s», «Jobbet i 3 min 43 s», «Jobbet i 1 t 5 min». */
+export function formatWorkedFor(ms: number): string {
+  const total = Math.max(1, Math.round(ms / 1000));
+  if (total < 60) return `Jobbet i ${total} s`;
+  const minutes = Math.floor(total / 60);
+  if (minutes < 60) return `Jobbet i ${minutes} min${total % 60 ? ` ${total % 60} s` : ""}`;
+  return `Jobbet i ${Math.floor(minutes / 60)} t${minutes % 60 ? ` ${minutes % 60} min` : ""}`;
+}
+
+/** The latest patch per path, with added and removed line counts. */
+export function summarizeDiffs(diffs: readonly Pick<DiffItem, "path" | "patch">[]) {
+  const latest = new Map<string, string>();
+  for (const { path, patch } of diffs) latest.set(path, patch);
+  let added = 0;
+  let removed = 0;
+  for (const patch of latest.values()) {
+    for (const line of patch.split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++ ")) added++;
+      else if (line.startsWith("-") && !line.startsWith("--- ")) removed++;
+    }
+  }
+  return { files: [...latest].map(([path, patch]) => ({ path, patch })), added, removed };
+}
+
 function Diff({ path, patch }: { path: string; patch: string }) {
   return (
     <figure className="min-w-0 overflow-hidden rounded-lg border border-border bg-surface">
@@ -205,16 +257,66 @@ function Diff({ path, patch }: { path: string; patch: string }) {
   );
 }
 
+export function DiffSummary({ diffs, onOpenDiff }: { diffs: readonly DiffItem[]; onOpenDiff?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+  const { files, added, removed } = summarizeDiffs(diffs);
+  return (
+    <section aria-label="Endrede filer" className="rounded-xl border border-border bg-surface">
+      <div className="flex min-w-0 items-center gap-2 py-1.5 pr-1.5 pl-2">
+        <button type="button" aria-expanded={open} aria-controls={listId} onClick={() => setOpen(!open)}
+          className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-1 py-1 text-left text-[0.8125rem]">
+          <ChevronRight size={14} aria-hidden="true" className={`shrink-0 text-muted transition-transform ${open ? "rotate-90" : ""}`} />
+          <span className="shrink-0 font-medium">{files.length === 1 ? "1 endret fil" : `${files.length} endrede filer`}</span>
+          <span className="shrink-0 font-mono text-[0.75rem] tabular-nums text-success" aria-label={`${added} linjer lagt til`}>+{added}</span>
+          <span className="shrink-0 font-mono text-[0.75rem] tabular-nums text-danger" aria-label={`${removed} linjer fjernet`}>−{removed}</span>
+          <span className="truncate text-[0.78125rem] text-muted">{open ? "Skjul filer" : "Vis filer"}</span>
+        </button>
+        {onOpenDiff && <button type="button" onClick={onOpenDiff}
+          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-[0.78125rem] hover:bg-hover">
+          <FileDiff size={13} aria-hidden="true" /> Åpne diff
+        </button>}
+      </div>
+      <div id={listId} hidden={!open} className="space-y-2 border-t border-border p-2">
+        {open && files.map(({ path, patch }) => <Diff key={path} path={path} patch={patch} />)}
+      </div>
+    </section>
+  );
+}
+
+function FoldedWork({ items, durationMs, defaultOpen = false, children }: {
+  items: readonly TimelineItem[]; durationMs: number; defaultOpen?: boolean; children: ReactNode;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  const listId = useId();
+  const tools = items.filter((item) => item.type === "tool").length;
+  return (
+    <div>
+      <button type="button" aria-expanded={open} aria-controls={listId} onClick={() => setOpen(!open)}
+        title={tools ? `${tools} verktøytrinn` : undefined}
+        className="flex w-full items-center gap-1.5 border-b border-border pb-2 text-left text-[0.8125rem] text-muted hover:text-foreground">
+        <span>{formatWorkedFor(durationMs)}</span>
+        <ChevronRight size={13} aria-hidden="true" className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
+      </button>
+      <div id={listId} hidden={!open} className="mt-2 space-y-2 opacity-90">{open && children}</div>
+    </div>
+  );
+}
+
 function modelName(agents: AgentStatus[], agentId: string, modelId: string | null) {
   const agent = agents.find(({ id }) => id === agentId);
   const model = agent?.models.find(({ id }) => id === modelId);
   return modelId ? `${agent?.name ?? agentId} · ${model?.name ?? modelId}` : agent?.name ?? agentId;
 }
 
-interface TimelineProps { className?: string }
+interface TimelineProps {
+  className?: string;
+  /** Opens the diff in the Git panel. */
+  onOpenDiff?: () => void;
+}
 
-export function Timeline({ className = "" }: TimelineProps) {
-  const { timeline, threadId, draftText, agents, running, respondingToApproval, respondToApproval, reportError } = useAppStore();
+export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
+  const { timeline, threadId, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences } = useAppStore();
   const latestTurn = timeline.findLast(({ turnId }) => turnId !== null)?.turnId ?? null;
   const approval = getPendingApproval(timeline);
   const scroller = useRef<HTMLDivElement>(null);
@@ -245,6 +347,63 @@ export function Timeline({ className = "" }: TimelineProps) {
     return () => document.removeEventListener("keydown", shortcuts);
   }, [approval, draftText, reportError, respondToApproval, respondingToApproval]);
 
+  function renderRow(row: Row, muted = false): ReactNode {
+    if ("steps" in row) return <StepGroup key={row.steps[0].id} steps={row.steps} />;
+    const { item } = row;
+    switch (item.type) {
+      case "user":
+        return <div key={item.id} className="ml-auto w-fit max-w-[88%] rounded-2xl border border-border bg-surface px-4 py-2.5" aria-label="Du">
+          <Markdown text={item.text} />
+        </div>;
+      case "assistant":
+        return <article key={item.id} aria-label="Agent" aria-busy={item.streaming} className={muted ? "text-[0.8125rem] text-muted" : ""}>
+          <Markdown text={item.text} />
+          {item.streaming && <span role="status" className="mt-1 inline-block size-2 rounded-full bg-accent motion-safe:animate-pulse"
+            aria-label="Agenten skriver" />}
+        </article>;
+      case "diff":
+        return <Diff key={item.id} path={item.path} patch={item.patch} />;
+      case "approval":
+        return <ApprovalCard key={item.id} item={item} busy={respondingToApproval !== null}
+          onDecision={(decision) => { void respondToApproval(item.approvalId, decision).catch(reportError); }} />;
+      case "plan": {
+        const live = running && item.turnId === latestTurn;
+        return <section key={item.id} aria-label="Plan" className="rounded-xl border border-border bg-surface px-3.5 py-2.5">
+          <div className="mb-1.5 flex items-center gap-2 text-xs font-medium text-muted">
+            <ListChecks size={14} aria-hidden="true" /> Plan
+          </div>
+          <ul className="space-y-1">
+            {item.steps.map((step, index) => {
+              const inProgress = step.status === "in_progress" && live;
+              const Icon = step.status === "completed" ? Check : inProgress ? LoaderCircle : Circle;
+              const label = step.status === "completed" ? "Ferdig" : inProgress ? "Pågår" : step.status === "in_progress" ? "Avbrutt" : "Venter";
+              return <li key={index} className="flex items-start gap-2 text-sm [overflow-wrap:anywhere]">
+                <Icon size={14} aria-hidden="true" className={`mt-1 shrink-0 ${step.status === "completed" ? "text-success" : step.status === "pending" ? "text-faint" : "text-accent-fg"} ${inProgress ? "motion-safe:animate-spin" : ""}`} />
+                <span className={step.status === "completed" ? "text-muted" : ""}><span className="sr-only">{label}. </span>{inline(step.text)}</span>
+              </li>;
+            })}
+          </ul>
+        </section>;
+      }
+      case "model_switch":
+        return <div key={item.id} role="status" className="flex items-center gap-2 text-xs text-muted">
+          <span className="h-px flex-1 bg-border" />
+          <span className="flex min-w-0 items-center gap-1.5" aria-label="Byttet til reservemodell">
+            <span className="truncate">{modelName(agents, item.previousAgentId, item.previousModelId)}</span>
+            <ArrowRight size={13} aria-hidden="true" className="shrink-0" />
+            <span className="truncate">{modelName(agents, item.agentId, item.modelId)}</span>
+          </span>
+          <span className="h-px flex-1 bg-border" />
+        </div>;
+      case "notice":
+        return <div key={item.id} role={item.level === "error" ? "alert" : "status"}
+          className={`flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${item.level === "error" ? "bg-red-500/8 text-danger" : item.level === "warning" ? "bg-amber-500/8 text-warning" : "bg-hover text-muted"}`}>
+          <CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
+          <Markdown text={item.text} />
+        </div>;
+    }
+  }
+
   return (
     <div ref={scroller} aria-label="Tidslinje" className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${className}`}
       onScroll={(event) => {
@@ -252,62 +411,23 @@ export function Timeline({ className = "" }: TimelineProps) {
         follow.current = scrollHeight - scrollTop - clientHeight <= 80;
       }}>
       <div className="w-[100cqw]">
-        <div className="mx-auto max-w-3xl space-y-3.5 px-5 py-5 text-sm leading-relaxed">
-          {rowsFor(timeline).map((row) => {
-            if ("steps" in row) return <StepGroup key={row.steps[0].id} steps={row.steps} />;
-            const { item } = row;
-            switch (item.type) {
-              case "user":
-                return <div key={item.id} className="ml-auto w-fit max-w-[92%] rounded-2xl bg-raised px-4 py-2.5" aria-label="Du">
-                  <Markdown text={item.text} />
-                </div>;
-              case "assistant":
-                return <article key={item.id} aria-label="Agent" aria-busy={item.streaming}>
-                  <Markdown text={item.text} />
-                  {item.streaming && <span role="status" className="mt-1 inline-block size-2 rounded-full bg-accent motion-safe:animate-pulse"
-                    aria-label="Agenten skriver" />}
-                </article>;
-              case "diff":
-                return <Diff key={item.id} path={item.path} patch={item.patch} />;
-              case "approval":
-                return <ApprovalCard key={item.id} item={item} busy={respondingToApproval !== null}
-                  onDecision={(decision) => { void respondToApproval(item.approvalId, decision).catch(reportError); }} />;
-              case "plan": {
-                const live = running && item.turnId === latestTurn;
-                return <section key={item.id} aria-label="Plan" className="rounded-lg border border-border bg-surface px-3 py-2.5">
-                  <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold text-muted">
-                    <ListChecks size={15} aria-hidden="true" /> Plan
-                  </div>
-                  <ul className="space-y-1">
-                    {item.steps.map((step, index) => {
-                      const inProgress = step.status === "in_progress" && live;
-                      const Icon = step.status === "completed" ? Check : inProgress ? LoaderCircle : Circle;
-                      const label = step.status === "completed" ? "Ferdig" : inProgress ? "Pågår" : step.status === "in_progress" ? "Avbrutt" : "Venter";
-                      return <li key={index} className="flex items-start gap-2 text-sm [overflow-wrap:anywhere]">
-                        <Icon size={14} aria-hidden="true" className={`mt-1 shrink-0 ${step.status === "pending" ? "text-muted" : "text-accent"} ${inProgress ? "motion-safe:animate-spin" : ""}`} />
-                        <span><span className="sr-only">{label}. </span>{inline(step.text)}</span>
-                      </li>;
-                    })}
-                  </ul>
-                </section>;
-              }
-              case "model_switch":
-                return <div key={item.id} role="status" className="flex items-center gap-2 text-xs text-muted">
-                  <span className="h-px flex-1 bg-border" />
-                  <span className="flex min-w-0 items-center gap-1.5" aria-label="Byttet til reservemodell">
-                    <span className="truncate">{modelName(agents, item.previousAgentId, item.previousModelId)}</span>
-                    <ArrowRight size={13} aria-hidden="true" className="shrink-0" />
-                    <span className="truncate">{modelName(agents, item.agentId, item.modelId)}</span>
-                  </span>
-                  <span className="h-px flex-1 bg-border" />
-                </div>;
-              case "notice":
-                return <div key={item.id} role={item.level === "error" ? "alert" : "status"}
-                  className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs text-muted">
-                  <CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
-                  <Markdown text={item.text} />
-                </div>;
-            }
+        <div className="mx-auto max-w-[808px] space-y-5 px-6 pt-10 pb-8 text-[0.875rem] leading-relaxed">
+          {splitTurns(timeline).map(({ turnId, items }, index) => {
+            const live = running && turnId !== null && turnId === latestTurn;
+            const { visible, folded, diffs, durationMs } = foldTurn(items, live || turnId === null);
+            const rows = rowsFor(visible);
+            const foldAt = Math.max(0, rows.findIndex((row) => !("item" in row && row.item.type === "user")));
+            const fold = folded.length > 0 && (
+              <FoldedWork key={`folded-${preferences.autoFoldWork}`} items={folded} durationMs={durationMs} defaultOpen={!preferences.autoFoldWork}>
+                {rowsFor(folded).map((row) => renderRow(row, true))}
+              </FoldedWork>
+            );
+            const nodes = rows.map((row) => renderRow(row));
+            if (fold) nodes.splice(rows.some((row) => !("item" in row && row.item.type === "user")) ? foldAt : rows.length, 0, fold);
+            return <div key={turnId ?? `loose-${items[0].id}-${index}`} className="space-y-4">
+              {nodes}
+              {diffs.length > 0 && <DiffSummary diffs={diffs} onOpenDiff={onOpenDiff} />}
+            </div>;
           })}
         </div>
       </div>

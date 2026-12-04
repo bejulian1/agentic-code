@@ -1,0 +1,189 @@
+import { isAbsolute } from "node:path";
+import { normalizeGitHostSshHost, normalizeGitHostWebBase } from "../../../shared/git-hosts.ts";
+import { REASONING_EFFORTS } from "../../../shared/protocol.ts";
+import type { AgentRuntimeConfig, AppSettings, CustomAgentDefinition, CustomGitHostConfig, ReasoningEffort } from "../../../shared/protocol.ts";
+import { isAgentId } from "../agents.ts";
+import { AppError, asRecord } from "../store-types.ts";
+
+const booleanFields = ["sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "enterToSend",
+  "notifyOnComplete", "autoSettleOnMerge"] as const;
+const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
+  "density", "fontSize", "defaultReasoningEffort", "defaultPermissionMode", "defaultEditor", "worktreePrefix", "agentConfigs", "customAgents",
+  ...booleanFields]);
+const hostFields = new Set(["id", "hostId", "name", "webBaseUrl", "sshHost", "iconVariant"]);
+const configFields = new Set(["displayName", "binaryPath", "homePath", "shadowHomePath", "launchArgs", "envVars", "hiddenModels", "modelOrder"]);
+const customAgentFields = new Set(["id", "name", "command", "args", "envVars", "description"]);
+
+export function invalid(message: string): never {
+  throw new AppError(400, "invalid_input", message);
+}
+
+export function fields(value: unknown, allowed?: ReadonlySet<string>): Record<string, unknown> {
+  const record = asRecord(value);
+  if (!record) invalid("Forventet et JSON-objekt.");
+  if (allowed && Object.keys(record).some((key) => !allowed.has(key))) invalid("Ukjent felt i forespørselen.");
+  return record;
+}
+
+export function string(value: unknown, name: string, max = 256): string {
+  if (typeof value !== "string" || !value.trim() || value.length > max || value.includes("\0")) invalid(`Ugyldig verdi for ${name}.`);
+  return value;
+}
+
+export function agentId(value: unknown, custom?: readonly CustomAgentDefinition[]): string {
+  const id = string(value, "agent-ID");
+  if (!isAgentId(id, custom)) invalid("Ukjent agent-ID.");
+  return id;
+}
+
+function array<T>(value: unknown, name: string, parse: (item: unknown) => T): T[] {
+  if (!Array.isArray(value) || value.length > 512) invalid(`Ugyldig verdi for ${name}.`);
+  return value.map(parse);
+}
+
+function hostConfig(value: unknown): CustomGitHostConfig {
+  const { id, hostId, name, webBaseUrl, sshHost, iconVariant } = fields(value, hostFields);
+  if (hostId !== "gitea" && hostId !== "github-enterprise" && hostId !== "gitlab-self-managed" && hostId !== "gerrit") {
+    invalid("Ugyldig type for egendefinert Git-vert.");
+  }
+  if (iconVariant !== undefined && iconVariant !== "gitea" && iconVariant !== "forgejo") invalid("Ugyldig ikon for Git-verten.");
+  const base = normalizeGitHostWebBase(string(webBaseUrl, "nettadresse for Git-verten", 2048));
+  const ssh = sshHost === undefined ? undefined : normalizeGitHostSshHost(string(sshHost, "SSH-navn for Git-verten"));
+  if (!base || ssh === null) invalid("Ugyldig nettadresse eller SSH-vertsnavn.");
+  return {
+    id: string(id, "Git-vertens ID"), hostId, webBaseUrl: base,
+    ...(name !== undefined && { name: string(name, "Git-vertens navn").trim() }),
+    ...(ssh !== undefined && { sshHost: ssh }), ...(iconVariant !== undefined && { iconVariant }),
+  };
+}
+
+export function reasoningEffort(value: unknown): ReasoningEffort {
+  if (!REASONING_EFFORTS.includes(value as ReasoningEffort)) invalid("Ugyldig tenkeinnsats.");
+  return value as ReasoningEffort;
+}
+
+function choice<T extends string>(value: unknown, name: string, values: readonly T[]): T | undefined {
+  if (value === undefined) return;
+  if (!values.includes(value as T)) invalid("Ugyldig verdi for " + name + ".");
+  return value as T;
+}
+
+function runtimePath(value: unknown, name: string, command = false): string {
+  const path = string(value, name, 4_096);
+  if (command && /^[a-z0-9_][a-z0-9_.+-]*$/i.test(path)) return path;
+  if ((!isAbsolute(path) && (command || path !== "~") && !path.startsWith("~/")) || path !== path.trim() ||
+      /[\x00-\x1f\x7f]/.test(path) || path.split(/[\\/]/).some(part => part === ".." || part === ".") ||
+      (process.platform !== "win32" && path.includes("\\")) || path === "/") invalid("Ugyldig sti for " + name + ".");
+  return path;
+}
+
+function literal(value: unknown, max: number): string {
+  if (typeof value !== "string" || value.length > max || value.includes("\0")) invalid("Ugyldig verdi i agentoppsettet.");
+  return value;
+}
+
+function environment(value: unknown): Record<string, string> {
+  const entries = Object.entries(fields(value));
+  if (entries.length > 256) invalid("For mange miljøvariabler.");
+  return Object.fromEntries(entries.map(([key, entry]) => {
+    if (!/^[a-z_][a-z0-9_]{0,127}$/i.test(key) || key === "__proto__") invalid("Ugyldig navn på miljøvariabel.");
+    return [key, literal(entry, 32_768)];
+  }));
+}
+
+function args(value: unknown): string[] {
+  return array(value, "oppstartsargumenter", item => literal(item, 8_192));
+}
+
+function runtimeConfig(value: unknown): AgentRuntimeConfig {
+  const { displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, hiddenModels, modelOrder } = fields(value, configFields);
+  const models = (items: unknown) => [...new Set(array(items, "modell-ID-er", item => string(item, "modell-ID", 768)))];
+  return {
+    ...(displayName !== undefined && { displayName: string(displayName, "visningsnavn").trim() }),
+    ...(binaryPath !== undefined && { binaryPath: runtimePath(binaryPath, "binærfil", true) }),
+    ...(homePath !== undefined && { homePath: runtimePath(homePath, "hjemmemappe") }),
+    ...(shadowHomePath !== undefined && { shadowHomePath: runtimePath(shadowHomePath, "alternativ hjemmemappe") }),
+    ...(launchArgs !== undefined && { launchArgs: args(launchArgs) }),
+    ...(envVars !== undefined && { envVars: environment(envVars) }),
+    ...(hiddenModels !== undefined && { hiddenModels: models(hiddenModels) }),
+    ...(modelOrder !== undefined && { modelOrder: models(modelOrder) }),
+  };
+}
+
+function customAgent(value: unknown): CustomAgentDefinition {
+  const { id: inputId, name, command, args: launchArgs, envVars, description } = fields(value, customAgentFields);
+  const id = string(inputId, "agent-ID", 128);
+  if (!/^[a-z0-9][a-z0-9._:-]*$/i.test(id) || isAgentId(id) || Object.hasOwn(Object.prototype, id)) {
+    invalid("Ugyldig eller reservert ID for egendefinert agent.");
+  }
+  return {
+    id, name: string(name, "agentnavn").trim(), command: runtimePath(command, "agentkommando", true),
+    ...(launchArgs !== undefined && { args: args(launchArgs) }),
+    ...(envVars !== undefined && { envVars: environment(envVars) }),
+    ...(description !== undefined && { description: string(description, "agentbeskrivelse", 2_048).trim() }),
+  };
+}
+
+function prefix(value: unknown): string {
+  const input = string(value, "prefiks for arbeidstrær", 84);
+  if (!/^[a-z0-9][a-z0-9_./-]*$/i.test(input) || input.includes("..") || input.includes("//") ||
+      input.split("/").slice(0, -1).some(part => !/^[a-z0-9]/i.test(part) || part.endsWith(".") || part.endsWith(".lock")) ||
+      /^[._-]/.test(input.split("/").at(-1) ?? "")) invalid("Ugyldig prefiks for Git-grener.");
+  return input;
+}
+
+export function settingsPatch(value: unknown, current: AppSettings): Partial<AppSettings> {
+  const record = fields(value, settingsFields);
+  const { theme, composerStyle, defaultAgentId, fallbackAgentId, enabledAgents, favoriteModels, customGitHosts } = record;
+  const booleans: Partial<AppSettings> = {};
+  for (const key of booleanFields) {
+    const value = record[key];
+    if (value === undefined) continue;
+    if (typeof value !== "boolean") invalid(key + " må være true eller false.");
+    booleans[key] = value;
+  }
+  const custom = record.customAgents === undefined ? undefined : array(record.customAgents, "egendefinerte agenter", customAgent);
+  if (custom && new Set(custom.map(({ id }) => id)).size !== custom.length) invalid("Hver egendefinerte agent må ha en unik ID.");
+  const knownAgent = (value: unknown) => agentId(value, custom ?? current.customAgents);
+  const configs = record.agentConfigs === undefined ? undefined : Object.fromEntries(
+    Object.entries(fields(record.agentConfigs)).map(([id, config]) => [knownAgent(id), runtimeConfig(config)]),
+  );
+  const removed = new Set(custom ? current.customAgents?.filter(old => !custom.some(({ id }) => id === old.id)).map(({ id }) => id) : []);
+  if (theme !== undefined && theme !== "system" && theme !== "dark" && theme !== "light") invalid("Ugyldig tema.");
+  if (composerStyle !== undefined && composerStyle !== "roomy" && composerStyle !== "compact") invalid("Ugyldig stil for skrivefeltet.");
+  const favorite = (item: unknown) => {
+    const key = string(item, "favorittmodell", 1024);
+    const separator = key.indexOf("/");
+    if (separator < 1 || !key.slice(separator + 1).trim()) invalid("Favorittmodeller krever en agent-ID og en modell-ID.");
+    knownAgent(key.slice(0, separator));
+    return key;
+  };
+  const hosts = customGitHosts === undefined ? undefined : array(customGitHosts, "egendefinerte Git-verter", hostConfig);
+  if (hosts && new Set(hosts.map(({ id }) => id)).size !== hosts.length) invalid("Hver egendefinerte Git-vert må ha en unik ID.");
+  return {
+    ...(theme !== undefined && { theme }),
+    ...(composerStyle !== undefined && { composerStyle }),
+    ...(removed.has(current.defaultAgentId) && { defaultAgentId: "demo" }),
+    ...(current.fallbackAgentId && removed.has(current.fallbackAgentId) && { fallbackAgentId: null }),
+    ...(removed.size && {
+      enabledAgents: current.enabledAgents.filter(id => !removed.has(id)),
+      autoEnabledAgents: current.autoEnabledAgents.filter(id => !removed.has(id)),
+      favoriteModels: current.favoriteModels.filter(key => !removed.has(key.split("/", 1)[0])),
+      agentConfigs: Object.fromEntries(Object.entries(current.agentConfigs ?? {}).filter(([id]) => !removed.has(id))),
+    }),
+    ...(defaultAgentId !== undefined && { defaultAgentId: knownAgent(defaultAgentId) }),
+    ...(fallbackAgentId !== undefined && { fallbackAgentId: fallbackAgentId === null ? null : knownAgent(fallbackAgentId) }),
+    ...(enabledAgents !== undefined && { enabledAgents: [...new Set(array(enabledAgents, "aktiverte agenter", knownAgent))] }),
+    ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorite models", favorite))] }),
+    ...(hosts !== undefined && { customGitHosts: hosts }),
+    ...booleans,
+    density: choice(record.density, "tetthet", ["compact", "comfortable"]),
+    fontSize: choice(record.fontSize, "skriftstørrelse", ["sm", "md", "lg"]),
+    defaultPermissionMode: choice(record.defaultPermissionMode, "standard tilgangsmodus", ["ask", "auto", "full"]),
+    defaultEditor: choice(record.defaultEditor, "standard redigeringsprogram", ["vscode", "cursor", "zed", "terminal"]),
+    ...(record.defaultReasoningEffort !== undefined && { defaultReasoningEffort: reasoningEffort(record.defaultReasoningEffort) }),
+    ...(record.worktreePrefix !== undefined && { worktreePrefix: prefix(record.worktreePrefix) }),
+    ...(configs !== undefined && { agentConfigs: configs }),
+    ...(custom !== undefined && { customAgents: custom }),
+  };
+}

@@ -4,7 +4,8 @@ import type {
   AgentStatus, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
 } from "../../shared/protocol.ts";
 import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, type AcpClientOptions, type AcpMcpServer } from "./acp-client.ts";
-import { defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
+import { canonicalAgentId, defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
+import { runNativeTurn } from "./agents/native-cli.ts";
 import { AppError, asRecord, getProject, getThread, type AppStoreLike, type ThreadPatch } from "./store-types.ts";
 
 type Store = Pick<AppStoreLike, "getThread" | "getProject" | "getSettings" | "updateThread" | "getTimeline" |
@@ -217,7 +218,7 @@ export class TurnRunner {
   private async readyAgent(agentId: string, signal: AbortSignal): Promise<AgentStatus> {
     signal.throwIfAborted();
     const { enabledAgents } = this.store.getSettings();
-    const cached = this.agents.listAgents(enabledAgents).find(({ id }) => id === agentId);
+    const cached = this.agents.listAgents(enabledAgents).find(({ id }) => id === canonicalAgentId(agentId));
     if (!cached) throw new AcpFailure("protocol", "Den valgte agenten er utilgjengelig.");
     if (cached.ready || cached.error) return cached;
     let onAbort = () => {};
@@ -240,6 +241,10 @@ export class TurnRunner {
     const command = this.agents.commandFor(agentId);
     if (!agent.installed || !command) throw new AcpFailure("crash", `${agent.name} er utilgjengelig på denne maskinen.`);
     if (!agent.ready) throw new AcpFailure(this.agents.failureFor?.(agentId) ?? "protocol", agent.error ?? `${agent.name} er ikke klar. Test agenten og prøv igjen.`);
+    if (command.native) {
+      return runNativeTurn(command, run.thread.worktreePath ?? run.project.path, run.thread, modelId,
+        this.turnPrompt(run, prompt), run.controller.signal, streams);
+    }
     return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
   }
 
@@ -286,8 +291,18 @@ export class TurnRunner {
     return { inputTokens: Math.ceil(prompt.length / 4), outputTokens: Math.ceil((answer.length + conclusion.length) / 4) };
   }
 
+  private turnPrompt(run: Run, prompt: string): string {
+    const { thread } = run;
+    const history = this.store.getTimeline(thread.id).filter((item) => item.turnId !== run.receipt.turnId &&
+      (item.type === "user" || (item.type === "assistant" && !item.streaming))).slice(-20);
+    const transcript = history.map((item) => item.type === "user" || item.type === "assistant"
+      ? `${item.type === "user" ? "Bruker" : "Assistent"}: ${item.text}` : "").join("\n").slice(-24_000);
+    const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
+    return `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
+  }
+
   private async externalTurn(
-    run: Run, pi: boolean, command: Pick<AcpClientOptions, "command" | "args">,
+    run: Run, pi: boolean, command: Pick<AcpClientOptions, "command" | "args" | "env">,
     modelId: string | null, prompt: string, streams: ItemStreams,
   ): Promise<Usage> {
     const { thread } = run;
@@ -352,12 +367,7 @@ export class TurnRunner {
       },
     }, pi ? "pi" : "acp");
     try {
-      const history = this.store.getTimeline(thread.id).filter((item) => item.turnId !== run.receipt.turnId &&
-        (item.type === "user" || (item.type === "assistant" && !item.streaming))).slice(-20);
-      const transcript = history.map((item) => item.type === "user" || item.type === "assistant"
-        ? `${item.type === "user" ? "Bruker" : "Assistent"}: ${item.text}` : "").join("\n").slice(-24_000);
-      const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
-      const message = `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
+      const message = this.turnPrompt(run, prompt);
       if (pi) {
         if (modelId) {
           const separator = modelId.indexOf("/");

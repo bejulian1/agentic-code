@@ -4,6 +4,9 @@ import type {
   HealthResponse, LinkReviewRequest, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt,
   UpdateProject, UpdateThread, UsageSummary, WsClientMessage, WsServerEvent,
 } from "../../../shared/protocol.ts";
+import type {
+  AuthCodeResponse, AuthStartResponse, AuthStatusResponse, ExtendedSettings, SettingsPatch, StorageStats,
+} from "./settings-compat.ts";
 
 export class ApiRequestError extends Error {
   readonly status: number;
@@ -16,6 +19,21 @@ export class ApiRequestError extends Error {
     this.code = error?.code ?? "request_failed";
   }
 }
+
+/** True when the server is older than the endpoint, so the UI can explain instead of failing. */
+export function isUnsupportedEndpoint(error: unknown) {
+  return error instanceof ApiRequestError && (error.status === 404 || error.status === 405 || error.status === 501) &&
+    !["agent_not_found", "thread_not_found", "project_not_found", "session_not_found"].includes(error.code);
+}
+
+export const UNSUPPORTED_ENDPOINT_MESSAGE =
+  "Serveren støtter ikke dette ennå. Oppdater Agentic Code-serveren og prøv igjen.";
+
+function safeDecode(value: string) {
+  try { return decodeURIComponent(value); } catch { return value; }
+}
+
+export type ThreadExportFormat = "json" | "markdown";
 
 const segment = encodeURIComponent;
 
@@ -50,11 +68,33 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
   return {
     health: () => request<HealthResponse>("/health"),
     bootstrap: (signal?: AbortSignal) => request<BootstrapPayload>("/bootstrap", "GET", undefined, signal),
-    getSettings: () => request<AppSettings>("/settings"),
-    updateSettings: (patch: Partial<AppSettings>) => request<AppSettings>("/settings", "PATCH", patch),
+    getSettings: () => request<AppSettings & ExtendedSettings>("/settings"),
+    updateSettings: (patch: SettingsPatch) => request<AppSettings & ExtendedSettings>("/settings", "PATCH", patch),
     listAgents: () => request<AgentStatus[]>("/agents"),
     probeAgent: (id: string) => request<AgentStatus>(`/agents/${segment(id)}/probe`, "POST"),
     autoDetectAgents: () => request<{ agents: AgentStatus[]; detectedIds: string[]; readyIds: string[] }>("/agents/auto-detect", "POST"),
+    startAgentAuth: (id: string) => request<AuthStartResponse>(`/agents/${segment(id)}/auth/start`, "POST", {}),
+    submitAgentAuthCode: (id: string, sessionId: string, code: string) =>
+      request<AuthCodeResponse>(`/agents/${segment(id)}/auth/code`, "POST", { sessionId, code }),
+    getAgentAuthStatus: (id: string, sessionId: string, signal?: AbortSignal) =>
+      request<AuthStatusResponse>(`/agents/${segment(id)}/auth/status${query("sessionId", sessionId)}`, "GET", undefined, signal),
+    cancelAgentAuth: (id: string, sessionId: string) =>
+      request<unknown>(`/agents/${segment(id)}/auth/cancel`, "POST", { sessionId }),
+    getStorageStats: (signal?: AbortSignal) => request<StorageStats>("/storage/stats", "GET", undefined, signal),
+    purgeArchivedThreads: () => request<{ deletedThreads: number }>("/storage/purge-archived", "POST", {}),
+    /** Downloads every thread as one file. The name comes from Content-Disposition when the server sends one. */
+    async exportThreads(format: ThreadExportFormat): Promise<{ blob: Blob; filename: string }> {
+      const response = await fetcher(`/api/export/threads${query("format", format)}`, { cache: "no-store" });
+      if (!response.ok) {
+        const failure = await response.json().catch(() => null) as ApiError | null;
+        throw new ApiRequestError(response.status, failure?.error);
+      }
+      const disposition = response.headers.get("Content-Disposition") ?? "";
+      const named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1];
+      const date = new Date().toISOString().slice(0, 10);
+      const filename = named ? safeDecode(named) : `agentic-code-trader-${date}.${format === "json" ? "json" : "md"}`;
+      return { blob: await response.blob(), filename };
+    },
     getUsage: () => request<UsageSummary>("/usage"),
     listProjects: () => request<Project[]>("/projects"),
     createProject: (input: CreateProject) => request<Project>("/projects", "POST", input),

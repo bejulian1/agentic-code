@@ -4,17 +4,20 @@ import {
 } from "react";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
 import type {
-  AgentStatus, AppSettings, ApprovalResponse, BootstrapPayload, CreateProject, CreateThread,
-  GitStatusSummary, Project, Thread, TimelineItem, UpdateProject, UpdateThread, UsageSummary,
+  AgentStatus, ApprovalResponse, BootstrapPayload, CreateProject, CreateThread,
+  GitStatusSummary, Project, ReasoningEffort, Thread, TimelineItem, UpdateProject, UpdateThread, UsageSummary,
   WorkspaceMode, WsServerEvent,
 } from "../../../shared/protocol.ts";
 import { api, ApiRequestError, openEventStream, type ConnectionStatus, type createApi } from "../lib/api.ts";
+import { useDefaultPlanMode } from "../lib/device-prefs.ts";
+import { resolvePreferences, worktreeBranchName, type ExtendedSettings, type SettingsPatch } from "../lib/settings-compat.ts";
 import { moveProjectDraft, readActiveProject, readActiveThread, readDrafts, writeActiveProject, writeActiveThread, writeDrafts } from "./workspace-session.ts";
 
 const THEME_KEY = "agentic-code.theme";
-const defaultSettings: AppSettings = {
+const defaultSettings: ExtendedSettings = {
   theme: "system", composerStyle: "roomy", defaultAgentId: "acp:codex",
   fallbackAgentId: null, favoriteModels: [], enabledAgents: [], autoEnabledAgents: [], customGitHosts: [],
+  sidebarGroupByProject: false, sidebarSeparateWorking: true,
 };
 const emptyTimeline: TimelineItem[] = [];
 
@@ -72,12 +75,14 @@ type DraftOptions = {
   agentId: string | null;
   modelId: string | null;
   permissionMode: Thread["permissionMode"] | null;
-  planMode: boolean;
+  /** null follows the device default for new threads. */
+  planMode: boolean | null;
+  reasoningEffort: ReasoningEffort | null;
   workspaceMode: WorkspaceMode | null;
   branch: string;
 };
 const initialDraft: DraftOptions = {
-  agentId: null, modelId: null, permissionMode: null, planMode: false, workspaceMode: null, branch: "",
+  agentId: null, modelId: null, permissionMode: null, planMode: null, reasoningEffort: null, workspaceMode: null, branch: "",
 };
 
 function useStore(client: Api, connect: typeof openEventStream) {
@@ -114,8 +119,9 @@ function useStore(client: Api, connect: typeof openEventStream) {
   const [threadPatches, setThreadPatches] = useState<Record<string, UpdateThread[]>>({});
   const settingsWrites = useRef<Promise<unknown>>(Promise.resolve());
   const settingsRef = useRef(defaultSettings);
-  const pendingSettings = useRef<Partial<AppSettings>[]>([]);
-  const [settingsOverlay, setSettingsOverlay] = useState<Partial<AppSettings>>({});
+  const pendingSettings = useRef<SettingsPatch[]>([]);
+  const [settingsOverlay, setSettingsOverlay] = useState<SettingsPatch>({});
+  const defaultPlanMode = useDefaultPlanMode();
 
   const reportError = useCallback((cause: unknown) => {
     setError(cause instanceof Error ? cause.message : "Noe gikk galt. Prøv igjen.");
@@ -224,8 +230,9 @@ function useStore(client: Api, connect: typeof openEventStream) {
     };
   }, [refresh, refreshTimeline, threadId]);
 
-  const settings = data ? { ...data.settings, ...settingsOverlay } : defaultSettings;
+  const settings: ExtendedSettings = data ? { ...data.settings, ...settingsOverlay } : defaultSettings;
   settingsRef.current = settings;
+  const preferences = resolvePreferences(settings);
   const agents = data?.agents ?? [];
   const readyAgents = agents.filter(({ ready, enabled }) => ready && enabled);
   const projects = data?.projects ?? [];
@@ -245,7 +252,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
   const modelId = thread ? thread.modelId : draftOptions.agentId
     ? draftOptions.modelId : agentId === project?.defaultAgentId ? project?.defaultModelId ?? null : null;
   const permissionMode = thread?.permissionMode ?? draftOptions.permissionMode ?? project?.permissionMode ?? "ask";
-  const planMode = thread?.planMode ?? draftOptions.planMode;
+  const planMode = thread?.planMode ?? draftOptions.planMode ?? defaultPlanMode;
+  const reasoningEffort: ReasoningEffort = thread?.reasoningEffort ?? draftOptions.reasoningEffort ?? preferences.defaultReasoningEffort;
   const workspaceMode = draftOptions.workspaceMode ?? project?.defaultWorkspaceMode ?? "local";
   const refreshGit = useCallback(() => setGitRevision(revision => revision + 1), []);
   const activeGitKey = JSON.stringify([project?.id, threadId]);
@@ -263,6 +271,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
     const mode = settings.theme;
     const html = document.documentElement;
     html.lang = "nb";
+    html.dataset.density = preferences.density;
+    html.dataset.fontSize = preferences.fontSize;
     if (mode === "system") delete html.dataset.theme;
     else html.dataset.theme = mode;
     try {
@@ -270,7 +280,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
     } catch {
       // The document still follows the selected theme when storage is unavailable.
     }
-  }, [data !== null, settings.theme]);
+  }, [data !== null, settings.theme, preferences.density, preferences.fontSize]);
 
   useEffect(() => {
     setGit(null);
@@ -323,7 +333,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
   }
 
   async function createProject(input: CreateProject) {
-    const entity = await client.createProject(input);
+    // New projects start from the app-wide permission default; the project settings can override it later.
+    const entity = await client.createProject({ permissionMode: preferences.defaultPermissionMode, ...input });
     applyEvent({ type: "project.updated", project: entity });
     newThread(entity.id);
     return entity;
@@ -394,7 +405,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
     return entity;
   }
 
-  function updateSettings(patch: Partial<AppSettings>) {
+  function updateSettings(patch: SettingsPatch) {
     settingsRef.current = { ...settingsRef.current, ...patch };
     pendingSettings.current.push(patch);
     setSettingsOverlay((current) => ({ ...current, ...patch }));
@@ -425,7 +436,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
     return updateThread(thread.id, { agentId, modelId });
   }
 
-  function changeTurnOptions(patch: Pick<UpdateThread, "permissionMode" | "planMode">) {
+  function changeTurnOptions(patch: Pick<UpdateThread, "permissionMode" | "planMode" | "reasoningEffort">) {
     if (!thread) {
       patchDraft(patch);
       return Promise.resolve();
@@ -445,8 +456,10 @@ function useStore(client: Api, connect: typeof openEventStream) {
       let id = thread?.id;
       if (!id) {
         const created = await createThread({
-          projectId: project.id, agentId, modelId, permissionMode, planMode, workspaceMode,
-          branch: workspaceMode === "worktree" ? draftOptions.branch.trim() || undefined : undefined,
+          projectId: project.id, agentId, modelId, permissionMode, planMode, reasoningEffort, workspaceMode,
+          branch: workspaceMode === "worktree"
+            ? draftOptions.branch.trim() || worktreeBranchName(preferences.worktreePrefix, text, crypto.randomUUID().slice(0, 6))
+            : undefined,
         });
         id = created.id;
         targetKey = `thread/${id}`;
@@ -555,9 +568,9 @@ function useStore(client: Api, connect: typeof openEventStream) {
 
   return {
     client, deleteThread, deleteProject, regenerateTitle, autoDetectAgents,
-    data, loading, error: actionError ?? (!data ? loadError : null), connection, settings, agents, readyAgents, projects, threads, project, thread,
+    data, loading, error: actionError ?? (!data ? loadError : null), connection, settings, preferences, agents, readyAgents, projects, threads, project, thread,
     projectId: project?.id ?? null, threadId, timeline, usage, gitStatus: git?.key === activeGitKey ? git.status : null,
-    draftText, setDraftText, draftOptions, patchDraft, agentId, modelId, permissionMode, planMode, workspaceMode,
+    draftText, setDraftText, draftOptions, patchDraft, agentId, modelId, permissionMode, planMode, reasoningEffort, workspaceMode,
     submitting, running, stopping, canStop: !!activeTurnId && running, pendingApproval, respondingToApproval,
     reportError, clearError: () => setError(null), refresh, selectThread, newThread,
     createProject, updateProject, createThread, openWorktreeThread, updateThread, linkReview, updateSettings, toggleFavorite,

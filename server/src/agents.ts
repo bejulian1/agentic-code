@@ -1,87 +1,82 @@
-import { execFile } from "node:child_process";
-import { constants } from "node:fs";
-import { access, mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
-import { promisify } from "node:util";
-import { AGENT_CATALOG, type AgentCatalogEntry } from "../../shared/agents.ts";
-import type { AgentModelOption, AgentStatus } from "../../shared/protocol.ts";
-import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, scrubbedAgentEnvironment, type AcpFailureKind } from "./acp-client.ts";
+import { join } from "node:path";
+import { AGENT_CATALOG, type AgentAuthMethod, type AgentCatalogEntry } from "../../shared/agents.ts";
+import type { AgentModelOption, AgentRuntimeConfig, AgentStatus, AppSettings, CustomAgentDefinition } from "../../shared/protocol.ts";
+import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, type AcpFailureKind } from "./acp-client.ts";
+import { findCommands, nativeAccount, nativeProviders, runtimeEnvironment, versionOf, type AgentCommand } from "./agents/runtime.ts";
 import { AppError } from "./store-types.ts";
 
-const catalog = new Map(AGENT_CATALOG.map((agent) => [agent.id, agent]));
-const runFile = promisify(execFile);
+const catalog = new Map(AGENT_CATALOG.map(agent => [agent.id, agent]));
 const demoModels: readonly AgentModelOption[] = [
   { id: "demo-fast", name: "Rask demo", description: "Rask lokal simulering" },
   { id: "demo-pro", name: "Detaljert demo", description: "Detaljert lokal simulering" },
   { id: "demo-rate-limit", name: "Demo med bruksgrense", description: "Simulerer en bruksgrense hos leverandøren" },
 ];
 
-interface Probe {
-  command?: string;
-  installed: boolean;
-  authenticated: boolean;
-  ready: boolean;
-  models: AgentModelOption[];
-  version?: string | null;
-  error?: string | null;
+interface Probe extends Pick<AgentStatus, "installed" | "authenticated" | "ready" | "models" | "version" | "error" | "accountLabel" | "driverMode"> {
+  runtime?: AgentCommand;
   failure?: AcpFailureKind;
 }
 
+interface Entry {
+  agent: AgentCatalogEntry;
+  config: AgentRuntimeConfig;
+  custom?: CustomAgentDefinition;
+}
+
+interface ProbeState {
+  key: string;
+  result?: Probe;
+  pending?: Promise<void>;
+}
+
 const unprobed: Probe = { installed: false, authenticated: false, ready: false, models: [] };
-const demo: Probe = { installed: true, authenticated: true, ready: true, models: [...demoModels] };
+const demo: Probe = { installed: true, authenticated: true, ready: true, models: [...demoModels], driverMode: "demo" };
 
-export function isAgentId(id: string): boolean {
-  return catalog.has(id);
+export function canonicalAgentId(id: string): string {
+  return id === "acp:claude" ? "acp:claude-code" : id;
 }
 
-async function availableCommands(agent: AgentCatalogEntry): Promise<string[]> {
-  const directories = (process.env.PATH ?? "").split(delimiter).filter(isAbsolute);
-  const commands = [agent.command, ...agent.fallbackCommands ?? []];
-  const found: string[] = [];
-  for (const command of commands) {
-    const names = process.platform === "win32" ? [command, command + ".exe"] : [command];
-    for (const directory of directories) {
-      for (const name of names) {
-        const path = join(directory, name);
-        try {
-          await access(path, constants.X_OK);
-          if ((await stat(path)).isFile()) found.push(path);
-        } catch {
-          // Continue through PATH, then through the catalog's fallback command names.
-        }
-      }
-      if (found.some((path) => names.some((name) => path === join(directory, name)))) break;
-    }
-  }
-  return found;
+export function isAgentId(id: string, custom?: readonly CustomAgentDefinition[]): boolean {
+  return catalog.has(canonicalAgentId(id)) || custom?.some(agent => agent.id === id) === true;
 }
 
-async function checkAgent(agent: AgentCatalogEntry, commands: string[], signal: AbortSignal): Promise<Probe> {
-  let installed = { ...unprobed, installed: true, command: commands[0] };
-  const versionSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
-  for (const command of commands) {
-    if (versionSignal.aborted) break;
-    try {
-      const { stdout, stderr } = await runFile(command, ["--version"], {
-        env: scrubbedAgentEnvironment(), cwd: tmpdir(), signal: versionSignal, killSignal: "SIGKILL", maxBuffer: 32 * 1024,
-      });
-      const version = (stdout.trim() || stderr.trim()).split(/\r?\n/, 1)[0].slice(0, 160);
-      installed = { ...installed, command, version: version || null };
+function runtimeKey({ config, custom }: Entry): string {
+  return JSON.stringify([config.binaryPath, config.homePath, config.shadowHomePath, config.launchArgs, config.envVars,
+    custom?.command, custom?.args, custom?.envVars]);
+}
+
+function configuredModels(models: AgentModelOption[], { hiddenModels = [], modelOrder = [] }: AgentRuntimeConfig) {
+  const order = new Map(modelOrder.map((id, index) => [id, index]));
+  return models.filter(model => !hiddenModels.includes(model.id))
+    .sort((a, b) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity))
+    .map(model => ({ ...model }));
+}
+
+async function checkAdapter(entry: Entry, commands: string[], env: NodeJS.ProcessEnv, secrets: string[], signal: AbortSignal): Promise<Probe> {
+  const { agent, config, custom } = entry;
+  const runtime: AgentCommand = { command: commands[0], args: [...agent.args ?? [], ...config.launchArgs ?? []], env };
+  const installed: Probe = { ...unprobed, installed: true, runtime, driverMode: "acp" };
+  if (!custom) {
+    const versionSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+    for (const command of commands) {
+      const version = await versionOf(command, env, versionSignal, secrets).catch(() => undefined);
+      if (version === undefined) continue;
+      runtime.command = command;
+      installed.version = version;
       break;
-    } catch {
-      // An installed command may be broken while an older adapter name still works.
     }
+    signal.throwIfAborted();
+    if (installed.version === undefined) return { ...installed, failure: "crash", error: agent.name + " oppga ingen versjon." };
   }
-  signal.throwIfAborted();
-  if (installed.version === undefined) return { ...installed, failure: "crash", error: `${agent.name} oppga ingen versjon.` };
 
   const cwd = await mkdtemp(join(tmpdir(), "agentic-code-probe-"));
   let client: AcpClient | undefined;
   try {
     const pi = agent.id === "pi";
     client = new AcpClient({
-      command: installed.command, args: pi ? [...agent.args ?? [], "--no-session"] : agent.args, cwd,
+      ...runtime, args: pi ? [...runtime.args ?? [], "--no-session"] : runtime.args, cwd,
       signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
     }, pi ? "pi" : "acp");
     let models: AgentModelOption[];
@@ -97,65 +92,97 @@ async function checkAgent(agent: AgentCatalogEntry, commands: string[], signal: 
     signal.throwIfAborted();
     const failure = error instanceof AcpFailure ? error.kind
       : error instanceof Error && error.name === "TimeoutError" ? "timeout" : "protocol";
-    return { ...installed, failure, error: failure === "auth" ? agent.authHint
-      : `${agent.name} åpnet ingen lokal agentøkt.` };
+    return { ...installed, failure, error: failure === "auth" ? agent.authHint : agent.name + " åpnet ingen lokal agentøkt." };
   } finally {
     await client?.close();
     await rm(cwd, { force: true, recursive: true });
   }
 }
 
+async function checkNative(
+  entry: Entry, native: NonNullable<AgentCommand["native"]>, command: string, env: NodeJS.ProcessEnv,
+  secrets: string[], signal: AbortSignal,
+): Promise<Probe> {
+  const version = await versionOf(command, env, signal, secrets);
+  const runtime: AgentCommand = { command, args: entry.config.launchArgs, env, native };
+  const installed: Probe = { ...unprobed, installed: true, runtime, driverMode: "native-cli" };
+  if (version === undefined) return { ...installed, failure: "crash", error: entry.agent.name + " oppga ingen versjon." };
+  const accountLabel = await nativeAccount(native, command, env, signal);
+  if (!accountLabel) return { ...installed, version, failure: "auth", error: entry.agent.authHint };
+  return { ...installed, version, accountLabel, authenticated: true, ready: true, error: null };
+}
+
 export class AgentRegistry {
-  private readonly cache = new Map<string, Probe>();
-  private readonly pending = new Map<string, Promise<Probe>>();
+  private readonly states = new Map<string, ProbeState>();
+  private readonly pending = new Set<Promise<void>>();
   private readonly queue: Array<() => void> = [];
   private readonly shutdown = new AbortController();
   private probing = 0;
 
+  private readonly getSettings: () => Pick<AppSettings, "agentConfigs" | "customAgents">;
+
+  constructor(getSettings: AgentRegistry["getSettings"] = () => ({})) {
+    this.getSettings = getSettings;
+  }
+
   listAgents(enabledIds: readonly string[]): AgentStatus[] {
-    return AGENT_CATALOG.map((agent) => this.status(agent, enabledIds));
+    return [...this.entries().values()].map(entry => this.status(entry, enabledIds));
   }
 
   async probeAgent(agentId: string, enabledIds: readonly string[], onInstalled?: (agent: AgentStatus) => void): Promise<AgentStatus> {
-    const agent = catalog.get(agentId);
-    if (!agent) throw new AppError(404, "agent_not_found", "Fant ikke agenten.");
-    if (agentId !== "demo") {
-      let probe = this.pending.get(agentId);
-      if (!probe) {
-        const { signal } = this.shutdown;
-        probe = (async () => {
-          try {
-            const commands = await availableCommands(agent);
-            signal.throwIfAborted();
-            if (commands.length && !this.cache.get(agentId)?.installed) {
-              this.cache.set(agentId, { ...unprobed, installed: true, command: commands[0] });
-              onInstalled?.(this.status(agent, enabledIds));
-            }
-            const result: Probe = commands.length
-              ? await this.schedule(() => {
-                signal.throwIfAborted();
-                return checkAgent(agent, commands, signal);
-              })
-              : { ...unprobed, failure: "crash", error: `Fant ikke ${agent.name} i PATH.` };
-            this.cache.set(agentId, result);
-            return result;
-          } finally {
-            this.pending.delete(agentId);
-          }
-        })();
-        this.pending.set(agentId, probe);
-      }
-      await probe;
+    const id = canonicalAgentId(agentId);
+    const entry = this.requireEntry(id);
+    if (id === "demo") return this.status(entry, enabledIds);
+    const key = runtimeKey(entry);
+    let state = this.states.get(id);
+    if (state?.key !== key || !state.pending) {
+      const current: ProbeState = { key, result: state?.key === key ? state.result : undefined };
+      this.states.set(id, current);
+      const { signal } = this.shutdown;
+      const probe = this.schedule(async () => {
+        signal.throwIfAborted();
+        const { agent, config, custom } = entry;
+        const env = runtimeEnvironment(id, config, custom);
+        const native = nativeProviders.get(id);
+        const adapterCommands = config.binaryPath && !native ? [config.binaryPath] : [agent.command, ...agent.fallbackCommands ?? []];
+        const [adapters, [official]] = await Promise.all([
+          findCommands(adapterCommands, env), findCommands(native ? [config.binaryPath || native] : [], env),
+        ]);
+        if ((adapters.length || official) && !current.result?.installed) {
+          current.result = { ...unprobed, installed: true };
+          onInstalled?.(this.status(entry, enabledIds));
+        }
+        const secrets = Object.values({ ...custom?.envVars, ...config.envVars });
+        const [adapter, cli] = await Promise.all([
+          adapters.length ? checkAdapter(entry, adapters, env, secrets, signal) : undefined,
+          native && official ? checkNative(entry, native, official, env, secrets, signal) : undefined,
+        ]);
+        current.result = adapter?.ready ? { ...adapter, version: cli?.version ?? adapter.version, accountLabel: cli?.accountLabel }
+          : cli?.ready ? cli : adapter ?? cli ?? { ...unprobed, failure: "crash", error: "Fant ikke " + agent.name + " i PATH." };
+      }).finally(() => {
+        current.pending = undefined;
+        this.pending.delete(probe);
+      });
+      this.pending.add(probe);
+      current.pending = probe;
+      state = current;
     }
-    return this.status(agent, enabledIds);
+    await state.pending;
+    const latest = this.requireEntry(id);
+    if (runtimeKey(latest) !== key) return this.probeAgent(agentId, enabledIds, onInstalled);
+    return this.status(latest, enabledIds);
   }
 
   async autoDetectAgents(enabledIds: readonly string[], onAgent?: (agent: AgentStatus) => void) {
-    const agents = await Promise.all(AGENT_CATALOG.map(async ({ id }) => {
-      const agent = await this.probeAgent(id, enabledIds, onAgent);
-      onAgent?.(agent);
-      return agent;
+    await Promise.all([...this.entries().keys()].map(async id => {
+      try {
+        const agent = await this.probeAgent(id, enabledIds, onAgent);
+        onAgent?.(agent);
+      } catch (error) {
+        if (!(error instanceof AppError) || error.code !== "agent_not_found") throw error;
+      }
     }));
+    const agents = this.listAgents(enabledIds);
     return {
       agents,
       detectedIds: agents.filter(({ installed }) => installed).map(({ id }) => id),
@@ -165,30 +192,74 @@ export class AgentRegistry {
 
   async close(): Promise<void> {
     this.shutdown.abort();
-    await Promise.allSettled(this.pending.values());
+    await Promise.allSettled(this.pending);
   }
 
-  commandFor(agentId: string): { command: string; args?: readonly string[] } | undefined {
-    const agent = catalog.get(agentId);
-    const command = this.cache.get(agentId)?.command;
-    if (!agent || !command) return;
-    return { command, args: agent.args };
+  commandFor(agentId: string): AgentCommand | undefined {
+    const entry = this.entries().get(canonicalAgentId(agentId));
+    if (entry) return this.cached(entry)?.runtime;
   }
 
-  failureFor(agentId: string): AcpFailureKind | undefined { return this.cache.get(agentId)?.failure; }
+  failureFor(agentId: string): AcpFailureKind | undefined {
+    const entry = this.entries().get(canonicalAgentId(agentId));
+    if (entry) return this.cached(entry)?.failure;
+  }
 
-  private status(agent: AgentCatalogEntry, enabledIds: readonly string[]): AgentStatus {
-    const { command: _command, failure: _failure, ...probe } = agent.id === "demo" ? demo : this.cache.get(agent.id) ?? unprobed;
+  async loginFor(agentId: string): Promise<AgentCommand & { method: AgentAuthMethod }> {
+    const { agent, config, custom } = this.requireEntry(canonicalAgentId(agentId));
+    const [name, ...args] = agent.loginCommand;
+    if (!name) throw new AppError(400, "auth_unavailable", "Denne agenten har ingen innloggingskommando.");
+    const env = runtimeEnvironment(agent.id, config, custom);
+    const [command] = await findCommands([config.binaryPath || name], env);
+    if (!command) throw new AppError(409, "login_helper_missing", "Fant ikke agentens innloggingskommando.");
+    const method = agent.authMethod ?? "cli";
+    if (method === "google-code") env.NO_BROWSER = "true";
+    return { command, args, env, method };
+  }
+
+  private entries(): Map<string, Entry> {
+    const { agentConfigs = {}, customAgents = [] } = this.getSettings();
+    const entries = new Map(AGENT_CATALOG.map(agent => [agent.id, {
+      agent, config: agentConfigs[agent.id] ?? (agent.id === "acp:claude-code" ? agentConfigs["acp:claude"] : undefined) ?? {},
+    }] as const)) as Map<string, Entry>;
+    for (const custom of customAgents) {
+      if (isAgentId(custom.id)) continue;
+      entries.set(custom.id, {
+        custom, config: agentConfigs[custom.id] ?? {},
+        agent: { id: custom.id, name: custom.name, command: custom.command, args: custom.args, tier: "extra",
+          installCommand: "", canTerminalInstall: false, loginCommand: [], brand: "opencode", accent: "#9aa3b2",
+          authHint: "Kontroller innloggingen for den lokale ACP-agenten." },
+      });
+    }
+    for (const id of this.states.keys()) if (!entries.has(id)) this.states.delete(id);
+    return entries;
+  }
+
+  private requireEntry(id: string): Entry {
+    const entry = this.entries().get(id);
+    if (!entry) throw new AppError(404, "agent_not_found", "Fant ikke agenten.");
+    return entry;
+  }
+
+  private cached(entry: Entry): Probe | undefined {
+    const state = this.states.get(entry.agent.id);
+    if (state?.key === runtimeKey(entry)) return state.result;
+  }
+
+  private status(entry: Entry, enabledIds: readonly string[]): AgentStatus {
+    const { agent, config, custom } = entry;
+    const { runtime: _runtime, failure: _failure, ...probe } = agent.id === "demo" ? demo : this.cached(entry) ?? unprobed;
     return {
-      id: agent.id, name: agent.name, tier: agent.tier,
+      id: agent.id, name: config.displayName || agent.name, tier: agent.tier,
       installCommand: agent.installCommand, canTerminalInstall: agent.canTerminalInstall,
       loginCommand: [...agent.loginCommand], accent: agent.accent, brand: agent.brand,
-      ...probe, models: probe.models.map((model) => ({ ...model })),
-      enabled: enabledIds.includes(agent.id),
+      authMethod: agent.authMethod ?? (agent.loginCommand.length ? "cli" : undefined), description: custom?.description,
+      ...probe, models: configuredModels(probe.models, config),
+      enabled: enabledIds.some(id => canonicalAgentId(id) === agent.id),
     };
   }
 
-  private schedule(work: () => Promise<Probe>): Promise<Probe> {
+  private schedule(work: () => Promise<void>): Promise<void> {
     return new Promise((resolve, reject) => {
       const start = () => {
         this.probing++;

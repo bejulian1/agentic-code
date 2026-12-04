@@ -1,5 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
+import { terminateProcess } from "./agents/child-process.ts";
 import { asRecord } from "./store-types.ts";
 import type { AgentModelOption } from "../../shared/protocol.ts";
 
@@ -62,6 +63,7 @@ export interface AcpClientOptions {
   command: string;
   args?: readonly string[];
   cwd: string;
+  env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
   timeoutMs?: number;
   promptTimeoutMs?: number;
@@ -87,7 +89,7 @@ class AgentProcess {
     options.signal?.throwIfAborted();
     this.signal = this.stopped.signal;
     this.child = spawn(options.command, options.args ?? [], {
-      cwd: options.cwd, env: scrubbedAgentEnvironment(), stdio: ["pipe", "pipe", "pipe"],
+      cwd: options.cwd, env: options.env ?? scrubbedAgentEnvironment(), stdio: ["pipe", "pipe", "pipe"],
       detached: process.platform !== "win32", windowsHide: true,
     });
     const child = this.child;
@@ -157,35 +159,16 @@ class AgentProcess {
   }
 
   private terminate(): Promise<void> {
-    this.closing ??= this.terminateProcess();
+    this.closing ??= terminateProcess(this.child, this.exited);
     return this.closing;
-  }
-
-  private async terminateProcess(): Promise<void> {
-    this.child.stdin.end();
-    const pid = this.child.pid;
-    if (!pid) return this.exited;
-    const signal = (value: NodeJS.Signals | 0) => {
-      try {
-        if (process.platform === "win32") return this.child.kill(value);
-        process.kill(-pid, value);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    if (signal("SIGTERM")) {
-      // The leader can exit first. Give the remaining process group a chance to shut down.
-      await Promise.race([this.exited, new Promise<void>((resolve) => setTimeout(resolve, 150))]);
-      if (signal(0)) signal("SIGKILL");
-    }
-    await this.exited;
   }
 }
 
 interface Pending {
   method: string;
   settle: (error?: unknown, result?: unknown) => void;
+  resetTimer?: () => void;
+  pauseTimer?: () => void;
 }
 
 export class AcpClient {
@@ -195,6 +178,7 @@ export class AcpClient {
   private readonly pi: boolean;
   private readonly abort: () => void;
   private nextId = 1;
+  private activePermissions = 0;
   private sessionId?: string;
   private closing?: Promise<void>;
   private onPiEvent?: (event: Fields) => void;
@@ -247,7 +231,7 @@ export class AcpClient {
 
   prompt(text: string): Promise<Fields> {
     return this.call("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] },
-      this.options.promptTimeoutMs ?? 10 * 60_000);
+      this.options.promptTimeoutMs ?? 10 * 60_000, true);
   }
 
   async cancel(): Promise<void> {
@@ -276,10 +260,18 @@ export class AcpClient {
   }
 
   async piPrompt(text: string, onEvent: (event: Fields) => void): Promise<void> {
-    const timeout = AbortSignal.timeout(this.options.promptTimeoutMs ?? 10 * 60_000);
+    const idleMs = this.options.promptTimeoutMs ?? 10 * 60_000;
+    const timedOut = new AbortController();
     const finished = new AbortController();
-    const end = AbortSignal.any([finished.signal, timeout, this.signal, ...(this.options.signal ? [this.options.signal] : [])]);
+    const end = AbortSignal.any([finished.signal, timedOut.signal, this.signal, ...(this.options.signal ? [this.options.signal] : [])]);
+    let idleTimer: ReturnType<typeof setTimeout> | undefined;
+    const armIdleTimer = () => {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => timedOut.abort(new AcpFailure("timeout")), idleMs);
+    };
+    armIdleTimer();
     this.onPiEvent = (event) => {
+      armIdleTimer();
       onEvent(event);
       if (event.type === "agent_settled" || (event.type === "agent_end" && typeof event.willRetry !== "boolean")) finished.abort();
     };
@@ -290,28 +282,53 @@ export class AcpClient {
       this.options.signal?.throwIfAborted();
       if (finished.signal.aborted) return;
       this.signal.throwIfAborted();
-      if (timeout.aborted) throw new AcpFailure("timeout");
+      if (timedOut.signal.aborted) throw new AcpFailure("timeout");
     } finally {
+      if (idleTimer !== undefined) clearTimeout(idleTimer);
       this.onPiEvent = undefined;
     }
   }
 
-  private async call(method: string, params: Fields, timeout = this.options.timeoutMs ?? 10_000): Promise<Fields> {
+  private touchPromptActivity(): void {
+    if (this.activePermissions > 0) return;
+    for (const entry of this.pending.values()) entry.resetTimer?.();
+  }
+
+  private pausePromptTimers(): void {
+    for (const entry of this.pending.values()) entry.pauseTimer?.();
+  }
+
+  private async call(method: string, params: Fields, timeout = this.options.timeoutMs ?? 10_000, resetOnActivity = false): Promise<Fields> {
     this.options.signal?.throwIfAborted();
     this.signal.throwIfAborted();
     const id = String(this.nextId++);
     const packet = this.pi ? { ...params, type: method, id } : { jsonrpc: "2.0", id, method, params };
     return new Promise((resolve, reject) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const clear = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      };
+      const arm = () => {
+        clear();
+        timer = setTimeout(() => settle(new AcpFailure("timeout")), timeout);
+      };
       const settle = (error?: unknown, result?: unknown) => {
         if (!this.pending.delete(id)) return;
-        clearTimeout(timer);
+        clear();
         this.options.signal?.removeEventListener("abort", onAbort);
         if (error !== undefined) reject(error);
         else resolve(asRecord(result) ?? {});
       };
-      const timer = setTimeout(() => settle(new AcpFailure("timeout")), timeout);
+      arm();
       const onAbort = () => settle(this.options.signal!.reason);
-      this.pending.set(id, { method, settle });
+      this.pending.set(id, {
+        method,
+        settle,
+        ...(resetOnActivity ? { resetTimer: arm, pauseTimer: clear } : {}),
+      });
       this.options.signal?.addEventListener("abort", onAbort, { once: true });
       void this.process.send(packet).catch(settle);
     });
@@ -336,6 +353,7 @@ export class AcpClient {
       else if (message.method === "session/update") {
         const update = asRecord(params.update);
         if (update && (!this.sessionId || params.sessionId === this.sessionId)) {
+          this.touchPromptActivity();
           this.options.onUpdate?.(update, typeof params.sessionId === "string" ? params.sessionId : undefined);
         }
       }
@@ -355,12 +373,17 @@ export class AcpClient {
       return;
     }
     let optionId: string | null = null;
+    this.activePermissions += 1;
+    this.pausePromptTimers();
     try {
       if (!this.options.signal?.aborted && this.sessionId && params.sessionId === this.sessionId) {
         optionId = await this.options.onPermission?.(params) ?? null;
       }
     } catch {
       // A failed or interrupted approval is cancelled at the protocol boundary.
+    } finally {
+      this.activePermissions = Math.max(0, this.activePermissions - 1);
+      this.touchPromptActivity();
     }
     const outcome = optionId && !this.options.signal?.aborted
       ? { outcome: "selected", optionId } : { outcome: "cancelled" };

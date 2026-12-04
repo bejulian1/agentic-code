@@ -1,17 +1,20 @@
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
-  ChartNoAxesColumn, Check, ChevronsUpDown, Clock3, Folder, GitBranch,
-  Plus, Search, Settings, SquareTerminal, X,
+  useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
+  type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
+} from "react";
+import {
+  AlarmClockOff, ArchiveRestore, Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, CircleCheck, CircleDot, Clock3,
+  Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, ListTree, Pencil, Pin, PinOff, Plus, Search,
+  Settings, SquarePen, SquareTerminal, Sunrise, Trash2, X,
 } from "lucide-react";
-import type { Project, SidebarView, Thread } from "../../../shared/protocol.ts";
+import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
-import { GitHostBrandIcon } from "./BrandIcons.tsx";
+import { AgentBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
+import { ProjectIcon } from "./ProjectIcon.tsx";
 
 const narrowQuery = "(width < 860px)";
-const groupButton = "inline-flex size-7 shrink-0 items-center justify-center rounded-md text-muted hover:bg-raised hover:text-foreground";
-const footerButton = "flex min-w-0 shrink items-center justify-center gap-1 rounded-md px-1 py-1.5 text-xs whitespace-nowrap text-muted hover:bg-raised hover:text-foreground";
-const quietButton = "flex shrink-0 items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-xs whitespace-nowrap text-muted hover:bg-raised hover:text-foreground";
-const sidebarSurface = "h-dvh w-[248px] max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-surface text-foreground";
+const iconButton = "inline-grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
+const sidebarSurface = "h-dvh w-[264px] max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-sidebar text-foreground";
 
 function subscribeToWidth(onChange: () => void) {
   const media = window.matchMedia(narrowQuery);
@@ -25,6 +28,7 @@ export function useNarrowSidebar() {
   return useSyncExternalStore(subscribeToWidth, readWidth, () => false);
 }
 
+/** Threads that need the user (approval or unread) and the rest, without archived or snoozed threads. */
 export function getInboxSections(threads: readonly Thread[], now = Date.now()) {
   const current = threads.filter((thread) => !thread.archived && !(thread.snoozedUntil && thread.snoozedUntil > now));
   return {
@@ -33,60 +37,349 @@ export function getInboxSections(threads: readonly Thread[], now = Date.now()) {
   };
 }
 
-interface ThreadRowProps {
-  thread: Thread;
-  selected: boolean;
-  onSelect: () => void;
-  onArchive?: () => void;
-  onSnooze?: () => void;
-  context?: string;
-  showWorkspace?: boolean;
+/** A thread counts as working while a turn runs or waits for an approval. */
+export function isWorking(thread: Pick<Thread, "running" | "awaitingApproval">) {
+  return thread.running || thread.awaitingApproval;
 }
 
-function ThreadRow({ thread, selected, onSelect, onArchive, onSnooze, context, showWorkspace }: ThreadRowProps) {
-  const review = thread.linkedReview;
-  return (
-    <li className={`group relative min-w-0 rounded-lg hover:bg-raised focus-within:bg-raised ${selected ? "bg-raised" : ""}`}>
-      <button type="button" onClick={onSelect} aria-current={selected ? "page" : undefined}
-        title={thread.title} className="block w-full min-w-0 rounded-md px-2.5 py-2 text-left">
-        <span className="flex min-w-0 items-center gap-2">
-          {(thread.awaitingApproval || thread.unread || thread.running) && (
-            <span className={`size-1.5 shrink-0 rounded-full ${thread.awaitingApproval ? "bg-amber-500" : "bg-accent"} ${thread.running && !thread.awaitingApproval ? "motion-safe:animate-pulse" : ""}`}
-              role="img" aria-label={thread.awaitingApproval ? "Venter på godkjenning" : thread.running ? "Kjører" : "Ulest"} />
-          )}
-          <span className={`truncate text-[13px] ${thread.unread || selected ? "font-semibold" : ""}`}>{thread.title || "Ny tråd"}</span>
-          {review && <GitHostBrandIcon icon={review.hostId} size={13} label={`${review.label} #${review.number}`} />}
+export interface SidebarFilter {
+  now?: number;
+  separateWorking: boolean;
+  projectId?: string | null;
+  query?: string;
+  projects?: readonly Pick<Project, "id" | "name">[];
+}
+
+/**
+ * Splits threads into the inbox, the docked Arbeider drawer and the Ferdig drawer.
+ * Settled (archived) threads never appear in the inbox. Working threads stay in the inbox
+ * unless separateWorking is set. Snoozed threads are hidden until they wake up.
+ */
+export function getSidebarSections(threads: readonly Thread[], filter: SidebarFilter) {
+  const now = filter.now ?? Date.now();
+  const normalize = (text: string) => text.normalize("NFKC").toLocaleLowerCase("nb");
+  const terms = normalize(filter.query ?? "").trim().split(/\s+/).filter(Boolean);
+  const names = new Map(filter.projects?.map(({ id, name }) => [id, name]));
+  const matches = (thread: Thread) => {
+    if (filter.projectId && thread.projectId !== filter.projectId) return false;
+    if (!terms.length) return true;
+    const haystack = normalize([thread.title, names.get(thread.projectId), thread.branch,
+      thread.linkedReview && `#${thread.linkedReview.number}`].filter(Boolean).join(" "));
+    return terms.every((term) => haystack.includes(term));
+  };
+  const ordered = threads.filter(matches)
+    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+  const active = ordered.filter((thread) => !thread.archived && !(thread.snoozedUntil && thread.snoozedUntil > now));
+  return {
+    inbox: filter.separateWorking ? active.filter((thread) => !isWorking(thread)) : active,
+    working: filter.separateWorking ? active.filter(isWorking) : [],
+    settled: ordered.filter((thread) => thread.archived),
+  };
+}
+
+/** Compact Norwegian age or duration: «nå», «45s», «7m», «14t», «3d», «2u». */
+export function formatAge(ms: number, { seconds = false } = {}): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  if (s < 60) return seconds ? `${s}s` : "nå";
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}t`;
+  const d = Math.floor(h / 24);
+  return d < 14 ? `${d}d` : `${Math.floor(d / 7)}u`;
+}
+
+export type ThreadStatus =
+  | { kind: "working" | "waiting"; elapsed: number }
+  | { kind: "done" | "error" }
+  | { kind: "age"; age: number };
+
+export function threadStatus(thread: Thread, now: number, since?: number): ThreadStatus {
+  const elapsed = now - (since ?? thread.updatedAt);
+  if (thread.awaitingApproval) return { kind: "waiting", elapsed };
+  if (thread.running) return { kind: "working", elapsed };
+  if (thread.unread && thread.lastStatus === "done") return { kind: "done" };
+  if (thread.unread && thread.lastStatus === "error") return { kind: "error" };
+  return { kind: "age", age: now - thread.updatedAt };
+}
+
+export function StatusLabel({ status }: { status: ThreadStatus }) {
+  switch (status.kind) {
+    case "working":
+    case "waiting": {
+      const waiting = status.kind === "waiting";
+      return (
+        <span role="status" className={`inline-flex shrink-0 items-center gap-1 text-[0.71875rem] font-medium tabular-nums ${waiting ? "text-warning" : "text-accent-fg"}`}>
+          <span aria-hidden="true" className="working-ring size-[11px]" />
+          {waiting ? "Venter" : "Jobber"} {formatAge(status.elapsed, { seconds: true })}
         </span>
-        {context && <span className="mt-0.5 block truncate text-[11px] text-muted">{context}</span>}
-        {showWorkspace && (thread.branch || thread.worktreePath) && (
-          <span className="mt-1 flex min-w-0 items-center gap-1.5 text-[11px] text-muted">
-            {thread.branch && (
-              <span className="inline-flex min-w-0 items-center gap-1 rounded bg-background px-1.5" title={thread.branch}>
-                <GitBranch size={11} aria-hidden="true" className="shrink-0" />
-                <span className="truncate">{thread.branch}</span>
-              </span>
-            )}
-            {thread.worktreePath && <span className="shrink-0 rounded bg-background px-1.5" title={thread.worktreePath}>Arbeidstre</span>}
+      );
+    }
+    case "done":
+      return <span className="inline-flex shrink-0 items-center gap-1 text-[0.71875rem] font-medium text-success">
+        <CircleCheck size={12} aria-hidden="true" /> Ferdig
+      </span>;
+    case "error":
+      return <span className="shrink-0 text-[0.71875rem] font-medium text-danger">Feilet</span>;
+    case "age":
+      return <span className="shrink-0 text-[0.71875rem] tabular-nums text-faint">{formatAge(status.age)}</span>;
+  }
+}
+
+export interface ThreadCardProps {
+  thread: Thread;
+  project?: Project;
+  agent?: AgentStatus;
+  selected: boolean;
+  status: ThreadStatus;
+  hideProject?: boolean;
+  renaming?: boolean;
+  menuOpen?: boolean;
+  onSelect: () => void;
+  onSettle?: () => void;
+  onSnooze?: () => void;
+  /** Opens the thread menu at the pointer (right-click) or under the given button. */
+  onOpenMenu?: (point: { x: number; y: number }, trigger: HTMLElement) => void;
+  onRename?: (title: string | null) => void;
+}
+
+/** Inline title editor: Enter or blur saves, Escape cancels. */
+function RenameField({ title, onDone }: { title: string; onDone: (title: string | null) => void }) {
+  const [value, setValue] = useState(title);
+  const done = useRef(false);
+  const finish = (next: string | null) => {
+    if (done.current) return;
+    done.current = true;
+    onDone(next === null || !next.trim() || next.trim() === title ? null : next.trim());
+  };
+  return (
+    <input autoFocus value={value} maxLength={200} aria-label="Nytt navn på tråden" spellCheck={false}
+      onFocus={(event) => event.currentTarget.select()} onChange={(event) => setValue(event.target.value)}
+      onBlur={() => finish(value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter") { event.preventDefault(); finish(value); }
+        else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); finish(null); }
+      }}
+      className="h-7 w-full min-w-0 rounded-md border border-border-strong bg-surface px-2 text-[0.84375rem] text-foreground focus:outline-none focus-visible:outline-2 focus-visible:outline-ring" />
+  );
+}
+
+/** The pointer position, or just below the element for keyboard activation (Enter, Shift+F10, the menu key). */
+function menuPoint(event: ReactMouseEvent<HTMLElement>) {
+  if (event.detail === 0 && event.clientX === 0 && event.clientY === 0 || event.type === "click" && event.detail === 0) {
+    const rect = event.currentTarget.getBoundingClientRect();
+    return { x: rect.left, y: rect.bottom + 4 };
+  }
+  return { x: event.clientX, y: event.clientY };
+}
+
+/** Three calm lines: project and status, the title, then workspace, review and agent. */
+export function ThreadCard({
+  thread, project, agent, selected, status, hideProject, renaming, menuOpen, onSelect, onSettle, onSnooze, onOpenMenu, onRename,
+}: ThreadCardProps) {
+  const review = thread.linkedReview;
+  const WorkspaceIcon = thread.worktreePath ? FolderGit2 : GitBranch;
+  const title = thread.title || "Ny tråd";
+  const emphasis = thread.unread || selected ? "font-semibold text-foreground" : "font-medium text-foreground/90";
+  const unreadDot = thread.unread && !isWorking(thread)
+    && <span role="img" aria-label="Ulest" className="size-1.5 shrink-0 rounded-full bg-accent" />;
+  if (renaming && onRename) return (
+    <li className="min-w-0 rounded-lg bg-raised px-1.5 py-1.5"><RenameField title={title} onDone={onRename} /></li>
+  );
+  return (
+    <li className={`group relative min-w-0 rounded-lg ${selected ? "bg-raised" : "hover:bg-hover focus-within:bg-hover"}`}
+      onContextMenu={onOpenMenu && ((event) => {
+        event.preventDefault();
+        onOpenMenu(menuPoint(event), event.currentTarget.querySelector("button") ?? event.currentTarget);
+      })}>
+      <button type="button" onClick={onSelect} aria-current={selected ? "page" : undefined} title={title}
+        className="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left">
+        <span className="flex min-w-0 items-center gap-1.5">
+          {!hideProject && <>
+            <ProjectIcon project={project} size={14} />
+            <span className="min-w-0 flex-1 truncate text-[0.71875rem] text-muted">{project?.name ?? "Uten prosjekt"}</span>
+          </>}
+          {hideProject && <>
+            {unreadDot}
+            <span className={`min-w-0 flex-1 truncate text-[0.84375rem] leading-5 ${emphasis}`}>{title}</span>
+          </>}
+          {thread.pinned && <span className="sr-only">Festet. </span>}
+          <StatusLabel status={status} />
+        </span>
+        {!hideProject && (
+          <span className={`mt-0.5 flex min-w-0 items-center gap-1.5 text-[0.84375rem] leading-5 ${emphasis}`}>
+            {unreadDot}
+            <span className="truncate">{title}</span>
           </span>
         )}
+        <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[0.71875rem] text-faint">
+          {(thread.branch || thread.worktreePath) ? <>
+            <WorkspaceIcon size={11} aria-hidden="true" className="shrink-0" />
+            <span className="min-w-0 truncate font-mono text-[0.6875rem]" title={thread.worktreePath ?? undefined}>
+              {thread.branch ?? "Arbeidstre"}
+            </span>
+          </> : <span className="min-w-0 truncate">Gjeldende mappe</span>}
+          {review && <span className="inline-flex shrink-0 items-center gap-0.5 text-accent-fg" title={`${review.label} #${review.number}`}>
+            <GitHostBrandIcon icon={review.hostId} size={11} />
+            <span className="tabular-nums">{review.label === "MR" ? "!" : "#"}{review.number}</span>
+          </span>}
+          <span className="ml-auto shrink-0">{agent && <AgentBrandIcon brand={agent.brand} size={12} label={agent.name} />}</span>
+        </span>
       </button>
-      {(onArchive || onSnooze) && (
-        <div className="pointer-events-none absolute top-1/2 right-1.5 flex -translate-y-1/2 rounded-r-md bg-linear-to-r from-transparent from-0% via-raised via-25% to-raised pl-4 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100">
-          {onArchive && <button type="button" onClick={onArchive} className={groupButton}
-            title="Arkiver tråden" aria-label={`Arkiver ${thread.title}`}><Check size={13} aria-hidden="true" /></button>}
-          {onSnooze && <button type="button" onClick={onSnooze} className={groupButton}
-            title="Utsett i én time" aria-label={`Utsett ${thread.title} i én time`}><Clock3 size={13} aria-hidden="true" /></button>}
+      {(onSettle || onSnooze || onOpenMenu) && (
+        <div className={`pointer-events-none absolute top-1.5 right-1.5 flex gap-0.5 rounded-md p-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 ${selected ? "bg-raised" : "bg-sidebar"}`}>
+          {onSnooze && <button type="button" onClick={onSnooze} className={iconButton}
+            title="Slumre i én time" aria-label={`Slumre ${title} i én time`}><Clock3 size={13} aria-hidden="true" /></button>}
+          {onSettle && <button type="button" onClick={onSettle} className={iconButton}
+            title="Marker som ferdig" aria-label={`Marker ${title} som ferdig`}><Check size={14} aria-hidden="true" /></button>}
+          {onOpenMenu && <button type="button" aria-haspopup="menu" aria-expanded={!!menuOpen} className={iconButton} title="Flere valg"
+            aria-label={`Flere valg for ${title}`} onClick={(event) => onOpenMenu(menuPoint(event), event.currentTarget)}>
+            <Ellipsis size={14} aria-hidden="true" /></button>}
         </div>
       )}
     </li>
   );
 }
 
-function Section({ label, children }: { label: string; children: ReactNode }) {
+/** One muted line per settled thread, as in the collapsed archive. */
+export function SettledRow({ thread, project, selected, now, onSelect, onRestore, onOpenMenu, renaming, onRename }: {
+  thread: Thread; project?: Project; selected: boolean; now: number; onSelect: () => void; onRestore: () => void;
+  onOpenMenu?: ThreadCardProps["onOpenMenu"]; renaming?: boolean; onRename?: (title: string | null) => void;
+}) {
+  const review = thread.linkedReview;
+  const title = thread.title || "Ny tråd";
+  if (renaming && onRename) return <li className="min-w-0 rounded-md bg-raised p-1"><RenameField title={title} onDone={onRename} /></li>;
   return (
-    <section className="mb-4">
-      <h2 className="mb-1 px-2.5 text-xs font-medium text-muted">{label}</h2>
-      {children}
+    <li className={`group relative flex min-w-0 items-center rounded-md ${selected ? "bg-raised" : "hover:bg-hover focus-within:bg-hover"}`}
+      onContextMenu={onOpenMenu && ((event) => {
+        event.preventDefault();
+        onOpenMenu(menuPoint(event), event.currentTarget.querySelector("button") ?? event.currentTarget);
+      })}>
+      <button type="button" onClick={onSelect} title={title} aria-current={selected ? "page" : undefined}
+        className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-[0.78125rem] text-muted">
+        <span className="opacity-70 grayscale"><ProjectIcon project={project} size={14} /></span>
+        <span className={`min-w-0 flex-1 truncate ${selected ? "text-foreground" : ""}`}>{title}</span>
+        {review && <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint">{review.label === "MR" ? "!" : "#"}{review.number}</span>}
+        <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint group-hover:invisible group-focus-within:invisible">{formatAge(now - thread.updatedAt)}</span>
+      </button>
+      <button type="button" onClick={onRestore} title="Flytt tilbake til innboksen" aria-label={`Flytt ${title} tilbake til innboksen`}
+        className={`${iconButton} pointer-events-none absolute right-1 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100`}>
+        <ArchiveRestore size={13} aria-hidden="true" />
+      </button>
+    </li>
+  );
+}
+
+export interface ThreadMenuItem {
+  label: string;
+  icon: ReactNode;
+  onSelect: () => void;
+  danger?: boolean;
+  disabled?: boolean;
+}
+
+/**
+ * Right-click and «…» menu for a thread: groups separated by hairlines, kept inside the viewport.
+ * Escape, Tab, a click outside, scrolling the list or resizing the window closes it.
+ */
+export function ThreadContextMenu({ label, point, trigger, groups, onClose }: {
+  label: string;
+  point: { x: number; y: number };
+  /** A «…» button that toggles the menu itself, so pressing it should not count as a click outside. */
+  trigger?: HTMLElement | null;
+  groups: readonly (readonly ThreadMenuItem[])[];
+  onClose: (restoreFocus: boolean) => void;
+}) {
+  const menu = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const element = menu.current;
+    if (!element) return;
+    const margin = 8;
+    const { width, height } = element.getBoundingClientRect();
+    setPosition({
+      left: Math.max(margin, Math.min(point.x, window.innerWidth - width - margin)),
+      top: Math.max(margin, Math.min(point.y, window.innerHeight - height - margin)),
+    });
+    // Not visibility:hidden while measuring: hidden elements cannot take focus.
+    element.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }, [point]);
+
+  useEffect(() => {
+    const inside = (event: Event) => event.target instanceof Node && !!menu.current?.contains(event.target);
+    const pointer = (event: PointerEvent) => {
+      const toggles = trigger?.hasAttribute("aria-haspopup") && event.target instanceof Node && trigger.contains(event.target);
+      if (!inside(event) && !toggles) onClose(false);
+    };
+    const scroll = (event: Event) => { if (!inside(event)) onClose(false); };
+    const dismiss = () => onClose(false);
+    document.addEventListener("pointerdown", pointer, true);
+    document.addEventListener("scroll", scroll, true);
+    window.addEventListener("resize", dismiss);
+    window.addEventListener("blur", dismiss);
+    return () => {
+      document.removeEventListener("pointerdown", pointer, true);
+      document.removeEventListener("scroll", scroll, true);
+      window.removeEventListener("resize", dismiss);
+      window.removeEventListener("blur", dismiss);
+    };
+  }, [onClose, trigger]);
+
+  function keyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+    const index = items.indexOf(document.activeElement as HTMLButtonElement);
+    const move = (next: number) => { event.preventDefault(); items.at(next % items.length)?.focus(); };
+    if (event.key === "ArrowDown") move(index + 1);
+    else if (event.key === "ArrowUp") move(index - 1);
+    else if (event.key === "Home") move(0);
+    else if (event.key === "End") move(items.length - 1);
+    else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(true); }
+    else if (event.key === "Tab") { event.preventDefault(); onClose(true); }
+  }
+
+  return (
+    <div ref={menu} role="menu" aria-label={label} data-overflow="" tabIndex={-1} onKeyDown={keyDown}
+      onContextMenu={(event) => event.preventDefault()}
+      style={{ left: position?.left ?? point.x, top: position?.top ?? point.y, opacity: position ? undefined : 0 }}
+      className="fixed z-50 max-h-[calc(100dvh-1rem)] w-max min-w-56 max-w-[min(22rem,calc(100vw-1rem))] overflow-y-auto rounded-xl border border-border-strong bg-surface p-1 text-[0.8125rem] shadow-popover">
+      {groups.filter((group) => group.length).map((group, index) => (
+        <div key={index} role="group" className={index ? "mt-1 border-t border-border pt-1" : ""}>
+          {group.map((item) => (
+            <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
+              onClick={() => { onClose(false); item.onSelect(); }}
+              className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left hover:bg-hover focus:bg-hover focus:outline-none disabled:opacity-40 ${item.danger ? "text-danger" : "text-foreground"}`}>
+              <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted">{item.icon}</span>
+              <span className="min-w-0 flex-1 truncate">{item.label}</span>
+            </button>
+          ))}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** 08:00 tomorrow in local time. */
+export function tomorrowMorning(now = Date.now()) {
+  const date = new Date(now);
+  date.setDate(date.getDate() + 1);
+  date.setHours(8, 0, 0, 0);
+  return date.getTime();
+}
+
+/** A docked, collapsible drawer header: «Arbeider 2 ›» or «Ferdig 43 ›». */
+export function DockSection({ id, label, count, open, onToggle, children }: {
+  id: string; label: string; count: number; open: boolean; onToggle: () => void; children: ReactNode;
+}) {
+  return (
+    <section aria-label={label} className="min-h-0 shrink-0">
+      <button type="button" aria-expanded={open} aria-controls={id} onClick={onToggle}
+        className="flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-[0.78125rem] text-muted hover:bg-hover hover:text-foreground">
+        <span className="font-medium">{label}</span>
+        <span className="ml-auto tabular-nums text-faint">{count}</span>
+        <ChevronRight size={13} aria-hidden="true" className={`shrink-0 transition-transform ${open ? "-rotate-90" : ""}`} />
+      </button>
+      <div id={id} hidden={!open}>{children}</div>
     </section>
   );
 }
@@ -101,35 +394,86 @@ export interface SidebarProps {
   onOpenUsage: () => void;
   onOpenProjectSettings: (project: Project) => void;
   onOpenCommandPalette: () => void;
+  onToggleGitPanel?: () => void;
+  onDeleteThread?: (thread: Thread) => void;
+  gitPanelOpen?: boolean;
+  usageOpen?: boolean;
 }
 
-const tabs: Array<{ id: SidebarView; label: string }> = [
-  { id: "inbox", label: "Innboks" }, { id: "threads", label: "Tråder" }, { id: "projects", label: "Prosjekter" },
-];
+/** Remembers when each thread started working, so «Jobber 18s» counts from the start of the turn. */
+function useWorkingSince(threads: readonly Thread[]) {
+  const since = useRef(new Map<string, number>());
+  const map = since.current;
+  for (const thread of threads) {
+    if (isWorking(thread)) {
+      if (!map.has(thread.id)) map.set(thread.id, Math.min(thread.updatedAt, Date.now()));
+    } else map.delete(thread.id);
+  }
+  return map;
+}
 
 export function Sidebar({
-  open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings, onOpenCommandPalette,
+  open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
+  onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false,
 }: SidebarProps) {
-  const { agents, readyAgents, projects, threads, projectId, threadId, newThread, selectThread, updateThread, reportError } = useAppStore();
+  const {
+    agents, readyAgents, projects, threads, projectId, threadId, settings, newThread, selectThread, updateThread,
+    updateSettings, reportError, createThread,
+  } = useAppStore();
   const narrow = useNarrowSidebar();
   const dialog = useRef<HTMLDialogElement>(null);
-  const search = useRef<HTMLButtonElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const filterMenu = useRef<HTMLDivElement>(null);
   const restoreFocus = useRef(true);
-  const [view, setView] = useState<SidebarView>("inbox");
+  const menuId = useId();
+  const [query, setQuery] = useState("");
+  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [collapsed, setCollapsed] = useState<string[]>([]);
+  const [workingOpen, setWorkingOpen] = useState(true);
+  const [settledOpen, setSettledOpen] = useState(false);
+  const [threadMenu, setThreadMenu] = useState<{ thread: Thread; point: { x: number; y: number }; trigger: HTMLElement } | null>(null);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const ordered = [...threads].sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
-  const { attention, recent } = getInboxSections(ordered, now);
-  const nextSnooze = threads.reduce((next, { snoozedUntil }) =>
-    snoozedUntil && snoozedUntil > now ? Math.min(next, snoozedUntil) : next, Infinity);
+  const groupByProject = settings.sidebarGroupByProject;
+  const separateWorking = settings.sidebarSeparateWorking;
   const visibleProjects = projects.filter(({ archived }) => !archived)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name, "nb"));
+  const filterProject = projects.find(({ id }) => id === projectFilter) ?? null;
+  const { inbox, working, settled } = getSidebarSections(threads, {
+    now, separateWorking, projectId: filterProject?.id ?? null, query, projects,
+  });
+  const since = useWorkingSince(threads);
+  const anyWorking = threads.some(isWorking);
+  const nextSnooze = threads.reduce((next, { snoozedUntil }) =>
+    snoozedUntil && snoozedUntil > now ? Math.min(next, snoozedUntil) : next, Infinity);
+  const projectById = new Map(projects.map((project) => [project.id, project]));
+  const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+
+  useEffect(() => {
+    if (projectFilter && !filterProject) setProjectFilter(null);
+  }, [projectFilter, filterProject]);
+
+  // Live «Jobber 18s» needs a one-second tick; ages only need a minute.
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), anyWorking ? 1000 : 60_000);
+    return () => window.clearInterval(timer);
+  }, [anyWorking]);
 
   useEffect(() => {
     if (!Number.isFinite(nextSnooze)) return;
     const timer = window.setTimeout(() => setNow(Date.now()), Math.min(Math.max(nextSnooze - Date.now(), 1), 2_147_483_647));
     return () => window.clearTimeout(timer);
   }, [nextSnooze, now]);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    function outside(event: PointerEvent) {
+      if (!filterMenu.current?.contains(event.target as Node)) setMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [menuOpen]);
 
   useLayoutEffect(() => {
     if (!narrow || !open) return;
@@ -168,123 +512,260 @@ export function Sidebar({
     action();
   }
 
-  function renderThreads(rows: Thread[], mode: "inbox" | "list" | "project") {
-    return (
-      <ul className="space-y-0.5">
-        {rows.map((thread) => <ThreadRow key={thread.id} thread={thread} selected={thread.id === threadId}
-          onSelect={() => act(() => { selectThread(thread.id); onNavigate(); }, false)}
-          context={mode === "project" ? undefined : projects.find(({ id }) => id === thread.projectId)?.name}
-          showWorkspace={mode === "project"}
-          onArchive={!thread.archived ? () => {
-            void updateThread(thread.id, { archived: true }).catch(reportError);
-          } : undefined}
-          onSnooze={!thread.archived ? () => {
-            const clickedAt = Date.now();
-            setNow(clickedAt);
-            void updateThread(thread.id, { snoozedUntil: clickedAt + 60 * 60 * 1000 }).catch(reportError);
-          } : undefined}
-        />)}
-      </ul>
-    );
+  function openThread(thread: Thread) {
+    act(() => { selectThread(thread.id); onNavigate(); }, false);
+  }
+
+  function patch(thread: Thread, change: Parameters<typeof updateThread>[1]) {
+    void updateThread(thread.id, change).catch(reportError);
+  }
+
+  function snooze(thread: Thread, until: number | null) {
+    setNow(Date.now());
+    patch(thread, { snoozedUntil: until });
+  }
+
+  const openMenu = (thread: Thread) => (point: { x: number; y: number }, trigger: HTMLElement) =>
+    setThreadMenu((current) => current?.trigger === trigger && trigger.hasAttribute("aria-haspopup") ? null : { thread, point, trigger });
+
+  function rename(thread: Thread) {
+    return (title: string | null) => {
+      setRenamingId(null);
+      if (title) patch(thread, { title });
+    };
+  }
+
+  function closeMenu(restoreFocus: boolean) {
+    const trigger = threadMenu?.trigger;
+    setThreadMenu(null);
+    if (restoreFocus && trigger?.isConnected) trigger.focus({ preventScroll: true });
+  }
+
+  function newThreadLike(thread: Thread) {
+    // A thread in a worktree keeps its own checkout. Start a draft in the project instead of reusing it.
+    if (thread.branch && !thread.worktreePath) {
+      act(() => {
+        void createThread({ projectId: thread.projectId, workspaceMode: "local", branch: thread.branch ?? undefined })
+          .then((created) => { selectThread(created.id); onNavigate(); }, reportError);
+      }, false);
+    } else act(() => { newThread(thread.projectId); onNavigate(); }, false);
+  }
+
+  function menuGroups(thread: Thread): ThreadMenuItem[][] {
+    const project = projectById.get(thread.projectId);
+    const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > now;
+    const target = thread.branch && !thread.worktreePath ? thread.branch : project?.name ?? "prosjektet";
+    return [
+      [
+        { label: thread.branch && !thread.worktreePath ? `Ny tråd på ${target}` : `Ny tråd i ${target}`,
+          icon: <SquarePen size={14} />, onSelect: () => newThreadLike(thread) },
+        { label: thread.pinned ? "Løsne tråd" : "Fest tråd", icon: thread.pinned ? <PinOff size={14} /> : <Pin size={14} />,
+          onSelect: () => patch(thread, { pinned: !thread.pinned }) },
+        thread.archived
+          ? { label: "Flytt tilbake til innboks", icon: <ArchiveRestore size={14} />, onSelect: () => patch(thread, { archived: false }) }
+          : { label: "Merk som ferdig", icon: <Check size={14} />, onSelect: () => patch(thread, { archived: true, unread: false }) },
+        ...(snoozed ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
+          : thread.archived || isWorking(thread) ? [] : [
+            { label: "Slumre 1 time", icon: <Clock3 size={14} />, onSelect: () => snooze(thread, Date.now() + 60 * 60 * 1000) },
+            { label: "Slumre til i morgen", icon: <Sunrise size={14} />, onSelect: () => snooze(thread, tomorrowMorning()) },
+          ]),
+      ],
+      [
+        { label: "Gi nytt navn", icon: <Pencil size={14} />, onSelect: () => setRenamingId(thread.id) },
+        ...(!thread.unread ? [{ label: "Merk som ulest", icon: <CircleDot size={14} />, onSelect: () => patch(thread, { unread: true }) }] : []),
+        ...(project ? [
+          { label: `Filtrer på ${project.name}`, icon: <Filter size={14} />, onSelect: () => setProjectFilter(project.id) },
+          { label: "Prosjektinnstillinger", icon: <Settings size={14} />, onSelect: () => act(() => onOpenProjectSettings(project), false) },
+        ] : []),
+      ],
+      onDeleteThread ? [{
+        label: "Slett tråd", icon: <Trash2 size={14} />, danger: true, disabled: thread.running,
+        onSelect: () => act(() => onDeleteThread(thread), false),
+      }] : [],
+    ];
+  }
+
+  function card(thread: Thread, hideProject = false) {
+    return <ThreadCard key={thread.id} thread={thread} project={projectById.get(thread.projectId)}
+      agent={agentById.get(thread.agentId)} selected={thread.id === threadId} hideProject={hideProject}
+      status={threadStatus(thread, now, since.get(thread.id))} onSelect={() => openThread(thread)}
+      onSettle={() => patch(thread, { archived: true, unread: false })}
+      onSnooze={isWorking(thread) ? undefined : () => snooze(thread, Date.now() + 60 * 60 * 1000)}
+      onOpenMenu={openMenu(thread)} menuOpen={threadMenu?.thread.id === thread.id} renaming={renamingId === thread.id}
+      onRename={rename(thread)} />;
+  }
+
+  function chooseProject(id: string | null) {
+    setProjectFilter(id);
+    setMenuOpen(false);
   }
 
   if (!open) return null;
 
+  const emptyText = query.trim() ? "Ingen tråder passer søket."
+    : filterProject ? `Ingen aktive tråder i ${filterProject.name}.`
+      : working.length ? "Ingen andre tråder i innboksen." : "Innboksen er tom.";
+
+  const grouped = (filterProject ? [filterProject] : visibleProjects).map((project) => {
+    const rows = inbox.filter((thread) => thread.projectId === project.id);
+    const expanded = !collapsed.includes(project.id);
+    const listId = `project-threads-${project.id}`;
+    if (query.trim() && !rows.length) return null;
+    return (
+      <section key={project.id} className="mb-1.5">
+        <div className="group/project flex items-center gap-0.5 rounded-md hover:bg-hover">
+          <button type="button" title={project.name} aria-expanded={expanded} aria-controls={listId}
+            onClick={() => setCollapsed((current) => expanded ? [...current, project.id] : current.filter((id) => id !== project.id))}
+            className={`flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 pl-2 text-left text-[0.78125rem] font-medium ${project.id === projectId ? "text-foreground" : "text-muted"}`}>
+            <ProjectIcon project={project} size={15} />
+            <span className="truncate">{project.name}</span>
+            <ChevronDown size={12} aria-hidden="true" className={`shrink-0 text-faint transition-transform ${expanded ? "" : "-rotate-90"}`} />
+          </button>
+          <button type="button" className={`${iconButton} opacity-0 group-hover/project:opacity-100 focus-visible:opacity-100`} title="Prosjektinnstillinger"
+            aria-label={`Innstillinger for ${project.name}`} onClick={() => act(() => onOpenProjectSettings(project), false)}>
+            <Settings size={13} aria-hidden="true" />
+          </button>
+          <button type="button" className={iconButton} title="Ny tråd" aria-label={`Ny tråd i ${project.name}`}
+            onClick={() => act(() => { newThread(project.id); onNavigate(); }, false)}><Plus size={14} aria-hidden="true" /></button>
+        </div>
+        <ul id={listId} hidden={!expanded} className="mt-0.5 space-y-px">
+          {rows.map((thread) => card(thread, true))}
+          {!rows.length && <li className="px-2.5 py-1 text-[0.71875rem] text-faint">Ingen aktive tråder.</li>}
+        </ul>
+      </section>
+    );
+  });
+
   const contents = (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2.5 px-3.5 pt-4 pb-3.5">
-        <span className="grid size-7 shrink-0 place-items-center rounded-md bg-raised text-accent">
-          <SquareTerminal size={17} aria-hidden="true" />
+      <div className="flex items-center gap-2 px-3 pt-3.5 pb-2.5">
+        <span className="grid size-6 shrink-0 place-items-center rounded-md bg-raised text-accent-fg">
+          <SquareTerminal size={14} aria-hidden="true" />
         </span>
-        <span id="workspace-sidebar-title" className="flex-1 truncate text-sm font-semibold tracking-tight">Agentic Code</span>
-        {narrow && <button type="button" onClick={onClose} className={groupButton} aria-label="Lukk sidepanelet"><X size={17} aria-hidden="true" /></button>}
+        <span id="workspace-sidebar-title" className="flex-1 truncate text-[0.84375rem] font-semibold tracking-tight">Agentic Code</span>
+        {narrow && <button type="button" onClick={onClose} className={iconButton} aria-label="Lukk sidepanelet"><X size={16} aria-hidden="true" /></button>}
       </div>
-      <div className="px-3">
-        <div className="mb-3 flex gap-1.5">
-          <button ref={search} type="button" onClick={() => act(onOpenCommandPalette, false)}
-            aria-label="Hurtigsøk" aria-keyshortcuts="Control+k Meta+k" title="Hurtigsøk (Ctrl+K)"
-            className="flex h-8 min-w-0 flex-1 items-center justify-between gap-1 rounded-lg border border-border px-2 text-muted hover:bg-raised hover:text-foreground">
-            <Search size={14} aria-hidden="true" />
-            <kbd className="truncate font-sans text-[11px]">Ctrl+K</kbd>
-          </button>
-          <button type="button" onClick={() => act(() => { newThread(); onNavigate(); }, false)} aria-keyshortcuts="Alt+N"
-            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-xs font-semibold text-on-accent hover:opacity-90">
-            <Plus size={14} aria-hidden="true" /> Ny tråd
-          </button>
+      <div className="space-y-0.5 px-2">
+        <div className="flex items-center gap-0.5">
+          <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-muted hover:bg-hover focus-within:bg-hover focus-within:text-foreground">
+            <Search size={14} aria-hidden="true" className="shrink-0" />
+            <input ref={search} type="search" value={query} placeholder="Søk" aria-label="Søk i tråder" spellCheck={false} autoComplete="off"
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); setQuery(""); }
+              }}
+              className="h-full min-w-0 flex-1 bg-transparent text-[0.8125rem] text-foreground placeholder:text-muted focus:outline-none [&::-webkit-search-cancel-button]:hidden" />
+            <button type="button" onClick={() => act(onOpenCommandPalette, false)} tabIndex={-1}
+              title="Hurtigsøk (Ctrl+K)" aria-keyshortcuts="Control+k Meta+k"
+              className="shrink-0 rounded border border-border px-1 font-sans text-[0.65625rem] text-faint hover:text-foreground">Ctrl K</button>
+          </label>
+          <button type="button" className={iconButton} title="Nytt prosjekt" aria-label="Nytt prosjekt"
+            onClick={() => act(onAddProject, false)}><FolderPlus size={15} aria-hidden="true" /></button>
+          <button type="button" className={iconButton} title="Ny tråd (Alt+N)" aria-label="Ny tråd" aria-keyshortcuts="Alt+N"
+            onClick={() => act(() => { newThread(filterProject?.id); onNavigate(); }, false)}><SquarePen size={15} aria-hidden="true" /></button>
         </div>
-        <div role="group" aria-label="Visning" className="mb-4 grid grid-cols-[1.15fr_.9fr_1fr] gap-0.5 rounded-lg bg-raised p-0.5">
-          {tabs.map(({ id, label }) => (
-            <button key={id} type="button" aria-pressed={view === id} onClick={() => setView(id)}
-              className="flex min-w-0 items-center justify-center gap-1 rounded-md px-0.5 py-1.5 text-xs font-medium text-muted hover:text-foreground aria-pressed:bg-surface aria-pressed:text-foreground aria-pressed:shadow-xs">
-              {label}
-              {id === "inbox" && attention.length > 0 && (
-                <span className="rounded bg-accent/15 px-1 text-[10px] tabular-nums text-accent"
-                  aria-label={`${attention.length} trenger deg`}>{attention.length}</span>
-              )}
+        <div className="flex items-center gap-0.5">
+          <div ref={filterMenu} className="relative min-w-0 flex-1" data-shortcut-scope=""
+            onKeyDown={(event) => {
+              if (event.key !== "Escape" || !menuOpen) return;
+              event.preventDefault();
+              event.stopPropagation();
+              setMenuOpen(false);
+              filterMenu.current?.querySelector<HTMLButtonElement>("button")?.focus();
+            }}>
+            <button type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(!menuOpen)}
+              className="flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-[0.8125rem] text-muted hover:bg-hover hover:text-foreground aria-expanded:bg-hover">
+              {filterProject ? <ProjectIcon project={filterProject} size={14} /> : <Folder size={14} aria-hidden="true" className="shrink-0" />}
+              <span className={`min-w-0 flex-1 truncate ${filterProject ? "text-foreground" : ""}`}>{filterProject?.name ?? "Alle prosjekter"}</span>
+              <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-faint" />
             </button>
-          ))}
+            {menuOpen && (
+              <div id={menuId} data-overflow="" role="group" aria-label="Velg prosjekt"
+                className="absolute inset-x-0 top-full z-30 mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface p-1 shadow-popover">
+                <button type="button" aria-pressed={!filterProject} onClick={() => chooseProject(null)}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[0.8125rem] hover:bg-hover">
+                  <Folder size={14} aria-hidden="true" className="shrink-0 text-muted" />
+                  <span className="flex-1">Alle prosjekter</span>
+                  {!filterProject && <Check size={13} aria-hidden="true" className="text-accent-fg" />}
+                </button>
+                {visibleProjects.map((project) => (
+                  <div key={project.id} className="group/item flex items-center rounded-md hover:bg-hover">
+                    <button type="button" aria-pressed={filterProject?.id === project.id} onClick={() => chooseProject(project.id)}
+                      title={project.path} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[0.8125rem]">
+                      <ProjectIcon project={project} size={14} />
+                      <span className="min-w-0 flex-1 truncate">{project.name}</span>
+                      {filterProject?.id === project.id && <Check size={13} aria-hidden="true" className="text-accent-fg" />}
+                    </button>
+                    <button type="button" className={`${iconButton} mr-0.5`} title="Prosjektinnstillinger" aria-label={`Innstillinger for ${project.name}`}
+                      onClick={() => { setMenuOpen(false); act(() => onOpenProjectSettings(project), false); }}>
+                      <Settings size={13} aria-hidden="true" />
+                    </button>
+                  </div>
+                ))}
+                <div className="my-1 h-px bg-border" />
+                <button type="button" onClick={() => { setMenuOpen(false); act(onAddProject, false); }}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[0.8125rem] text-muted hover:bg-hover hover:text-foreground">
+                  <Plus size={14} aria-hidden="true" /> Legg til prosjekt
+                </button>
+              </div>
+            )}
+          </div>
+          <button type="button" className={iconButton} aria-pressed={groupByProject}
+            title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
+            onClick={() => { void updateSettings({ sidebarGroupByProject: !groupByProject }).catch(reportError); }}>
+            <ListTree size={15} aria-hidden="true" />
+          </button>
         </div>
       </div>
-      <nav aria-label="Arbeidsområde" className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5">
-        {view === "inbox" && <>
-          {!!attention.length && <Section label="Trenger deg">{renderThreads(attention, "inbox")}</Section>}
-          {!!recent.length && <Section label="Nylig">{renderThreads(recent, "inbox")}</Section>}
-          {!attention.length && !recent.length && <p className="px-2.5 py-2 text-xs text-muted">Innboksen er tom.</p>}
-        </>}
-        {view === "threads" && <>
-          {renderThreads(ordered.filter(({ archived }) => !archived), "list")}
-          {!ordered.some(({ archived }) => !archived) && <p className="px-2.5 py-2 text-xs text-muted">Ingen aktive tråder.</p>}
-          {ordered.some(({ archived }) => archived) && (
-            <details className="mt-4">
-              <summary className="cursor-pointer px-2.5 py-1 text-xs text-muted">Arkiverte</summary>
-              {renderThreads(ordered.filter(({ archived }) => archived), "list")}
-            </details>
-          )}
-        </>}
-        {view === "projects" && <>
-          <button type="button" className="mb-2 flex h-8 w-full items-center gap-2 rounded-md px-2 text-xs font-medium text-accent hover:bg-raised"
-            onClick={() => act(onAddProject, false)}><Plus size={14} aria-hidden="true" /> Prosjekt</button>
+      <nav aria-label="Innboks" className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
+        {groupByProject ? <>
+          {grouped}
           {!visibleProjects.length && <p className="px-2.5 py-2 text-xs text-muted">Ingen prosjekter ennå.</p>}
-          {visibleProjects.map((project) => {
-            const expanded = !collapsed.includes(project.id);
-            const rows = ordered.filter((thread) => thread.projectId === project.id && !thread.archived);
-            const listId = `project-threads-${project.id}`;
-            return (
-              <section key={project.id} className="mb-2">
-                <div className="flex items-center gap-0.5 rounded-md hover:bg-raised">
-                  <button type="button" title={project.name} aria-expanded={expanded} aria-controls={listId}
-                    onClick={() => setCollapsed((current) => expanded ? [...current, project.id] : current.filter((id) => id !== project.id))}
-                    className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-md py-1.5 pl-1.5 text-left text-[13px] font-medium ${project.id === projectId ? "text-foreground" : "text-muted"}`}>
-                    <ChevronsUpDown size={12} aria-hidden="true" className="shrink-0 opacity-70" />
-                    <Folder size={14} aria-hidden="true" className="shrink-0" />
-                    <span className="truncate">{project.name}</span>
-                  </button>
-                  <button type="button" className={groupButton} title="Ny tråd" aria-label={`Ny tråd i ${project.name}`}
-                    onClick={() => act(() => { newThread(project.id); onNavigate(); }, false)}><Plus size={14} aria-hidden="true" /></button>
-                  <button type="button" className={groupButton} title="Prosjektinnstillinger" aria-label={`Innstillinger for ${project.name}`}
-                    onClick={() => act(() => onOpenProjectSettings(project), false)}><Settings size={13} aria-hidden="true" /></button>
-                </div>
-                <div id={listId} hidden={!expanded} className="ml-3 border-l border-border pl-1">
-                  {renderThreads(rows, "project")}
-                </div>
-              </section>
-            );
-          })}
+          {query.trim() && !inbox.length && <p className="px-2.5 py-2 text-xs text-muted">{emptyText}</p>}
+        </> : <>
+          <ul className="space-y-px">{inbox.map((thread) => card(thread))}</ul>
+          {!inbox.length && <p className="px-2.5 py-2 text-xs text-muted">{emptyText}</p>}
         </>}
       </nav>
-      <footer className="flex shrink-0 flex-nowrap items-center justify-between gap-0.5 border-t border-border px-1.5 py-2">
-        <button type="button" className={footerButton} onClick={() => act(onOpenUsage, false)}>
-          <ChartNoAxesColumn size={13} className="shrink-0" aria-hidden="true" /> Bruk
+      {(working.length > 0 || settled.length > 0) && (
+        <div className="flex max-h-[55%] min-h-0 shrink-0 flex-col gap-0.5 overflow-y-auto overscroll-contain border-t border-border px-2 py-1.5">
+          {working.length > 0 && (
+            <DockSection id="sidebar-working" label="Arbeider" count={working.length} open={workingOpen} onToggle={() => setWorkingOpen(!workingOpen)}>
+              <ul className="space-y-px pb-1">{working.map((thread) => card(thread))}</ul>
+            </DockSection>
+          )}
+          {settled.length > 0 && (
+            <DockSection id="sidebar-settled" label="Ferdig" count={settled.length} open={settledOpen} onToggle={() => setSettledOpen(!settledOpen)}>
+              <ul className="space-y-px pb-1">
+                {settled.map((thread) => <SettledRow key={thread.id} thread={thread} project={projectById.get(thread.projectId)}
+                  selected={thread.id === threadId} now={now} onSelect={() => openThread(thread)} onOpenMenu={openMenu(thread)}
+                  renaming={renamingId === thread.id} onRename={rename(thread)}
+                  onRestore={() => patch(thread, { archived: false })} />)}
+              </ul>
+            </DockSection>
+          )}
+        </div>
+      )}
+      <footer className="flex shrink-0 items-center gap-0.5 border-t border-border px-2 py-1.5">
+        <button type="button" className={iconButton} onClick={() => act(onOpenSettings, false)} title="Innstillinger" aria-label="Innstillinger">
+          <Settings size={15} aria-hidden="true" />
         </button>
-        <button type="button" className={footerButton} onClick={() => act(onOpenSetup, false)}
-          aria-label={`Oppsett, ${readyAgents.length} av ${agents.length} agenter klare`}
-          title={`${readyAgents.length} av ${agents.length} agenter klare`}>
-          <Check size={13} className="shrink-0" aria-hidden="true" /> Oppsett
+        {onToggleGitPanel && <button type="button" className={iconButton} aria-pressed={gitPanelOpen} disabled={!projectId}
+          onClick={() => act(onToggleGitPanel, false)} title="Git og PR" aria-label="Git og PR">
+          <GitPullRequest size={15} aria-hidden="true" />
+        </button>}
+        <button type="button" className={iconButton} aria-pressed={usageOpen} onClick={() => act(onOpenUsage, false)} title="Bruk" aria-label="Bruk">
+          <ChartNoAxesColumn size={15} aria-hidden="true" />
         </button>
-        <button type="button" className={footerButton} onClick={() => act(onOpenSettings, false)}>
-          <Settings size={13} className="shrink-0" aria-hidden="true" /> Innstillinger
+        <button type="button" onClick={() => act(onOpenSetup, false)}
+          title={`Agentoppsett · ${readyAgents.length} av ${agents.length} klare`}
+          aria-label={`Agentoppsett, ${readyAgents.length} av ${agents.length} agenter klare`}
+          className="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-[0.71875rem] tabular-nums text-faint hover:bg-hover hover:text-foreground">
+          <Bot size={14} aria-hidden="true" /> {readyAgents.length}
         </button>
       </footer>
+      {threadMenu && <ThreadContextMenu label={`Valg for ${threadMenu.thread.title || "Ny tråd"}`} point={threadMenu.point} trigger={threadMenu.trigger}
+        groups={menuGroups(threads.find(({ id }) => id === threadMenu.thread.id) ?? threadMenu.thread)} onClose={closeMenu} />}
     </div>
   );
 
@@ -296,14 +777,14 @@ export function Sidebar({
       onClick={(event) => { if (event.target === event.currentTarget) onClose(); }}
       onKeyDown={(event) => {
         if (event.key !== "Tab") return;
-        const buttons = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not(:disabled), summary")]
-          .filter((button) => button.tabIndex >= 0 && button.getClientRects().length > 0);
-        const edge = event.shiftKey ? buttons[0] : buttons.at(-1);
+        const controls = [...event.currentTarget.querySelectorAll<HTMLElement>("button:not(:disabled), input")]
+          .filter((control) => control.tabIndex >= 0 && control.getClientRects().length > 0);
+        const edge = event.shiftKey ? controls[0] : controls.at(-1);
         if (document.activeElement !== edge) return;
         event.preventDefault();
-        (event.shiftKey ? buttons.at(-1) : buttons[0])?.focus();
+        (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
       }}
-      className={`${sidebarSurface} fixed inset-y-0 left-0 m-0 max-h-none border-y-0 border-l-0 p-0 shadow-2xl backdrop:bg-black/45`}>
+      className={`${sidebarSurface} fixed inset-y-0 left-0 m-0 max-h-none border-y-0 border-l-0 p-0 shadow-2xl backdrop:bg-black/50`}>
       {contents}
     </dialog>
   );
