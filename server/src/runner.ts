@@ -1,0 +1,535 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type {
+  AgentStatus, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
+} from "../../shared/protocol.ts";
+import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, type AcpClientOptions, type AcpMcpServer } from "./acp-client.ts";
+import { defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
+import { AppError, asRecord, getProject, getThread, type AppStoreLike, type ThreadPatch } from "./store-types.ts";
+
+type Store = Pick<AppStoreLike, "getThread" | "getProject" | "getSettings" | "updateThread" | "getTimeline" |
+  "upsertTimelineItem" | "recordUsage" | "getUsageSummary" | "getTurnReceipt" | "saveTurnReceipt">;
+type Decision = ApprovalResponse["decision"];
+type Item<T extends TimelineItem["type"]> = Extract<TimelineItem, { type: T }>;
+type ItemFields<T> = T extends TimelineItem ? Omit<T, "id" | "threadId" | "turnId" | "createdAt"> : never;
+type TimelineFields = ItemFields<TimelineItem>;
+type Usage = { inputTokens: number; outputTokens: number };
+
+export interface TurnRunnerOptions {
+  agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "commandFor"> & Partial<Pick<AgentRegistry, "failureFor">>;
+  broadcastGlobal?: (event: WsServerEvent) => void;
+  broadcastThread?: (threadId: string, event: WsServerEvent) => void;
+  mcpServers?: (threadId: string) => readonly AcpMcpServer[];
+  onError?: (error: unknown) => void;
+}
+
+interface Run {
+  thread: Thread;
+  project: Project;
+  receipt: TurnReceipt;
+  controller: AbortController;
+  approvals: Set<string>;
+  emittedOutput: boolean;
+  completion?: Promise<void>;
+}
+
+interface PendingApproval {
+  threadId: string;
+  decide: (decision: Decision | null) => void;
+}
+
+const noUsage: Usage = { inputTokens: 0, outputTokens: 0 };
+const tokenCount = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+const textValue = (value: unknown) => typeof value === "string" ? value : "";
+const asList = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
+const userVisibleText = (value: unknown) => {
+  if (value === undefined || value === null) return undefined;
+  return (typeof value === "string" ? value : JSON.stringify(value)).slice(0, 16_000);
+};
+
+function isRetryable(error: unknown): error is AcpFailure {
+  return error instanceof AcpFailure && ["usage-limit", "timeout", "crash", "retryable"].includes(error.kind);
+}
+
+function cleanTitle(text: string, maxLength = 72): string {
+  const clean = text
+    .replace(/^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?(?:^[ \t]*(?:```|~~~)[^\n]*(?:\n|$)|(?![\s\S]))/gm, " ")
+    .replace(/<!--[^]*?(?:-->|$)/g, " ")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/^[ \t]*(?:[#>*+-]+[ \t]+|\d+[.)][ \t]+)/gm, "")
+    .replace(/(?:^|\n)(?:hi|hello|hey|hei)(?:[!,. ]*\n|[!,.]+\s+)/gi, " ")
+    .replace(/[`*_~]/g, "")
+    .replace(/[\x00-\x1f\x7f\s]+/g, " ")
+    .trim();
+  const sentence = clean.split(/(?<=[.!?])\s/u, 1)[0].replace(/[.!?]+$/u, "");
+  if (!sentence) return "";
+  if (sentence.length <= maxLength) return sentence;
+  const prefix = sentence.slice(0, maxLength - 1).replace(/[\uD800-\uDBFF]$/u, "");
+  const boundary = prefix.lastIndexOf(" ");
+  return `${boundary >= maxLength - 22 ? prefix.slice(0, boundary) : prefix.trimEnd()}…`;
+}
+
+function planSteps(value: unknown): PlanStep[] {
+  return asList(value).flatMap((entry) => {
+    const step = asRecord(entry);
+    const text = textValue(step?.content ?? step?.text);
+    if (!text) return [];
+    const status = step?.status;
+    return [{ text, status: status === "completed" || status === "in_progress" ? status : "pending" }];
+  });
+}
+
+type ItemStreams = ReturnType<TurnRunner["itemStreams"]>;
+
+export class TurnRunner {
+  private readonly store: Store;
+  private readonly options: TurnRunnerOptions;
+  private readonly agents: NonNullable<TurnRunnerOptions["agents"]>;
+  private readonly active = new Map<string, Run>();
+  private readonly pendingApprovals = new Map<string, PendingApproval>();
+  private closing = false;
+
+  constructor(store: Store, options: TurnRunnerOptions = {}) {
+    this.store = store;
+    this.options = options;
+    this.agents = options.agents ?? defaultAgentRegistry;
+  }
+
+  isRunning(threadId: string): boolean { return this.active.has(threadId); }
+
+  startTurn(threadId: string, input: StartTurnRequest): TurnReceipt {
+    const thread = getThread(this.store, threadId);
+    if (typeof input.requestId !== "string" || !input.requestId.trim() || input.requestId.length > 256 ||
+        typeof input.text !== "string" || !input.text.trim() || input.text.length > 256_000) {
+      throw new AppError(400, "invalid_turn", "Oppgi en forespørsels-ID og en melding.");
+    }
+    const previous = this.store.getTurnReceipt(threadId, input.requestId);
+    if (previous) return previous;
+    if (this.closing) throw new AppError(503, "server_stopping", "Serveren avsluttes.");
+    if (this.isRunning(threadId)) throw new AppError(409, "turn_running", "Det pågår allerede en tur i denne tråden.");
+    const project = getProject(this.store, thread.projectId);
+    const receipt = { threadId, requestId: input.requestId, turnId: randomUUID() };
+    const run: Run = { thread, project, receipt, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
+    this.active.set(threadId, run);
+    try {
+      this.store.saveTurnReceipt(receipt);
+      this.write(this.item(run, { type: "user", text: input.text }));
+      const title = thread.title === "Ny tråd" || thread.title === "New thread"
+        ? cleanTitle(input.text, 64) || "Kodeforespørsel"
+        : thread.title;
+      this.patchThread(threadId, { ...(title !== thread.title && { title }), running: true, awaitingApproval: false, lastStatus: "idle" });
+    } catch (error) {
+      this.active.delete(threadId);
+      throw error;
+    }
+    run.completion = Promise.resolve().then(() => this.execute(run, input.text)).catch((error) => this.options.onError?.(error));
+    return receipt;
+  }
+
+  cancel(threadId: string, turnId: string): void {
+    getThread(this.store, threadId);
+    const run = this.active.get(threadId);
+    if (run?.receipt.turnId === turnId) run.controller.abort(new AcpFailure("aborted"));
+  }
+
+  resolveApproval(threadId: string, approvalId: string, decision: Decision): void {
+    getThread(this.store, threadId);
+    if (decision !== "allow" && decision !== "deny") throw new AppError(400, "invalid_decision", "Velg Tillat eller Avslå.");
+    const pending = this.pendingApprovals.get(approvalId);
+    if (pending?.threadId !== threadId) throw new AppError(404, "approval_not_found", "Fant ingen ventende godkjenning.");
+    pending.decide(decision);
+  }
+
+  async waitForIdle(threadId: string): Promise<void> {
+    await this.active.get(threadId)?.completion;
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    const runs = [...this.active.values()];
+    for (const run of runs) run.controller.abort(new AcpFailure("aborted"));
+    await Promise.all(runs.map((run) => run.completion));
+  }
+
+  regenerateThreadTitle(threadId: string): { title: string; source: "local" } {
+    getThread(this.store, threadId);
+    const items = this.store.getTimeline(threadId);
+    const titles = (type: "user" | "assistant") => items.flatMap((item) => item.type === type ? [cleanTitle(item.text)] : []);
+    const userTitles = titles("user");
+    const assistantTitles = titles("assistant");
+    if (!userTitles.length && !assistantTitles.length) throw new AppError(400, "no_messages", "Legg til en melding før du lager en ny tittel.");
+    const title = userTitles.find(Boolean) ?? assistantTitles.find(Boolean) ?? "Samtale om kode";
+    this.patchThread(threadId, { title });
+    return { title, source: "local" };
+  }
+
+  private async execute(run: Run, prompt: string): Promise<void> {
+    const { thread, project, controller } = run;
+    let agentId = thread.agentId;
+    let status: "done" | "error" | "stopped" = "done";
+    const streams = this.itemStreams(run);
+    try {
+      let usage: Usage;
+      try {
+        usage = await this.drive(run, agentId, thread.modelId, prompt, streams);
+      } catch (initial) {
+        const settings = this.store.getSettings();
+        const fallback = project.fallbackAgentId ?? settings.fallbackAgentId;
+        if (run.emittedOutput || controller.signal.aborted || !fallback || fallback === agentId || !isRetryable(initial)) throw initial;
+        const ready = await this.readyAgent(fallback, controller.signal).catch(() => undefined);
+        controller.signal.throwIfAborted();
+        if (!ready?.ready) throw initial;
+        // Let the fallback agent choose its default model.
+        const selection = { agentId: ready.id, modelId: null };
+        const usageLimit = initial.kind === "usage-limit";
+        if (usageLimit) this.patchThread(thread.id, selection);
+        this.output(run, { type: "model_switch", ...selection, previousAgentId: agentId, previousModelId: thread.modelId });
+        this.output(run, { type: "notice", level: "info", text: usageLimit
+          ? `Agenten nådde bruksgrensen. Byttet til ${ready.name}.`
+          : `${initial.message} Prøver på nytt med ${ready.name}.` });
+        agentId = selection.agentId;
+        usage = await this.drive(run, agentId, selection.modelId, prompt, streams);
+      }
+      controller.signal.throwIfAborted();
+      this.store.recordUsage(agentId, thread.id, usage.inputTokens, usage.outputTokens);
+      this.options.broadcastGlobal?.({ type: "usage.updated", usage: this.store.getUsageSummary() });
+    } catch (error) {
+      const stopped = controller.signal.aborted || (error instanceof AcpFailure && error.kind === "aborted");
+      status = stopped ? "stopped" : "error";
+      if (!stopped && !(error instanceof AcpFailure)) this.options.onError?.(error);
+      streams.finish(true);
+      this.write(this.item(run, {
+        type: "notice", level: stopped ? "info" : "error",
+        text: stopped ? "Turen ble stoppet." : error instanceof AcpFailure ? error.message : "Kunne ikke fullføre turen.",
+      }));
+    } finally {
+      try {
+        for (const approvalId of run.approvals) this.pendingApprovals.get(approvalId)?.decide(null);
+        streams.finish(status !== "done");
+        this.patchThread(thread.id, { running: false, awaitingApproval: false, lastStatus: status });
+      } finally {
+        this.active.delete(thread.id);
+      }
+    }
+  }
+
+  private async readyAgent(agentId: string, signal: AbortSignal): Promise<AgentStatus> {
+    signal.throwIfAborted();
+    const { enabledAgents } = this.store.getSettings();
+    const cached = this.agents.listAgents(enabledAgents).find(({ id }) => id === agentId);
+    if (!cached) throw new AcpFailure("protocol", "Den valgte agenten er utilgjengelig.");
+    if (cached.ready || cached.error) return cached;
+    let onAbort = () => {};
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+    try {
+      return await Promise.race([this.agents.probeAgent(agentId, enabledAgents), cancelled]);
+    } finally {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+
+  private async drive(run: Run, agentId: string, modelId: string | null, prompt: string, streams: ItemStreams): Promise<Usage> {
+    run.controller.signal.throwIfAborted();
+    if (agentId === "demo") return this.demoTurn(run, modelId, prompt, streams);
+    const agent = await this.readyAgent(agentId, run.controller.signal);
+    run.controller.signal.throwIfAborted();
+    const command = this.agents.commandFor(agentId);
+    if (!agent.installed || !command) throw new AcpFailure("crash", `${agent.name} er utilgjengelig på denne maskinen.`);
+    if (!agent.ready) throw new AcpFailure(this.agents.failureFor?.(agentId) ?? "protocol", agent.error ?? `${agent.name} er ikke klar. Test agenten og prøv igjen.`);
+    return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
+  }
+
+  private async demoTurn(run: Run, modelId: string | null, prompt: string, streams: ItemStreams): Promise<Usage> {
+    if (modelId === "demo-rate-limit" || prompt.includes("[simulate-rate-limit]")) throw new AcpFailure("usage-limit");
+    const signal = run.controller.signal;
+    const tick = () => delay(60, undefined, { signal });
+    const planOnly = run.thread.planMode;
+    const thinking = modelId === "demo-pro" ? "Jeg går gjennom forespørselen og ser på prosjektet" : "Jeg går gjennom forespørselen";
+    streams.chunk("thinking", thinking);
+    await tick();
+    streams.chunk("thinking", " før jeg foreslår neste steg.");
+    streams.finishText();
+    if (planOnly || /\bplan\b/i.test(prompt)) {
+      this.output(run, { type: "plan", steps: [
+        { text: "Gå gjennom forespørselen og finn de aktuelle filene.", status: "completed" },
+        { text: "Skisser den minste endringen som løser oppgaven.", status: "in_progress" },
+        { text: "Kjør de relevante kontrollene og oppsummer resultatet.", status: "pending" },
+      ] });
+    }
+    if (run.thread.permissionMode === "ask" && /\b(?:deploy|approve|godkjenn|utrulling)\b/i.test(prompt)) {
+      const approved = await this.requestApproval(run, "Godkjenn simulert utrulling", "Vil du fortsette den lokale demonstrasjonen?");
+      signal.throwIfAborted();
+      if (approved === "deny") {
+        streams.chunk("assistant", "Utrullingen ble avslått. Demoen hoppet over simuleringen.");
+        streams.finishText();
+        return { inputTokens: Math.ceil(prompt.length / 4), outputTokens: 14 };
+      }
+    }
+    streams.tool("demo", { name: "Undersøk prosjektet", status: "running", input: "Les prosjektoversikten" });
+    await tick();
+    streams.tool("demo", { status: "done", output: "Demoen har gått gjennom prosjektet." });
+    if (!planOnly) this.output(run, {
+      type: "diff", path: "README.md", patch: "--- a/README.md\n+++ b/README.md\n@@ -1 +1,2 @@\n # Prosjekt\n+Gjennomgått i den lokale demoen.\n",
+    });
+    await tick();
+    const answer = planOnly ? "Planen er klar til gjennomgang." : "Jeg gikk gjennom demoprosjektet og laget et lite endringsforslag.";
+    streams.chunk("assistant", answer);
+    await tick();
+    const conclusion = planOnly ? "\n\nDu kan gå gjennom stegene før du gjør endringer." : "\n\nDu ser en forhåndsvisning av endringene. Filene dine er urørt.";
+    streams.chunk("assistant", conclusion);
+    await tick();
+    streams.finishText();
+    return { inputTokens: Math.ceil(prompt.length / 4), outputTokens: Math.ceil((answer.length + conclusion.length) / 4) };
+  }
+
+  private async externalTurn(
+    run: Run, pi: boolean, command: Pick<AcpClientOptions, "command" | "args">,
+    modelId: string | null, prompt: string, streams: ItemStreams,
+  ): Promise<Usage> {
+    const { thread } = run;
+    const cwd = thread.worktreePath ?? run.project.path;
+    let usage = { ...noUsage };
+    const signal = run.controller.signal;
+    const setUsage = (data: unknown) => {
+      const reported = asRecord(data);
+      if (reported) usage = {
+        inputTokens: tokenCount(reported.inputTokens ?? reported.input_tokens ?? reported.input),
+        outputTokens: tokenCount(reported.outputTokens ?? reported.output_tokens ?? reported.output),
+      };
+    };
+    const client = new AcpClient({
+      ...command, cwd, signal,
+      ...(pi && { args: [...command.args ?? [], "--no-session", ...(thread.planMode || thread.permissionMode === "ask" ? ["--tools", "read"] : [])] }),
+      onUpdate: (update) => {
+        if (signal.aborted) return;
+        const content = asRecord(update.content);
+        switch (update.sessionUpdate) {
+          case "agent_message_chunk":
+          case "agent_thought_chunk":
+            if (content?.type === "text") streams.chunk(update.sessionUpdate === "agent_message_chunk" ? "assistant" : "thinking", textValue(content.text));
+            break;
+          case "tool_call":
+          case "tool_call_update": {
+            const id = textValue(update.toolCallId);
+            if (!id) break;
+            const status = update.status === "completed" ? "done" : update.status === "failed" ? "error" : "running";
+            streams.tool(id, {
+              name: textValue(update.title) || undefined,
+              input: userVisibleText(update.rawInput), output: userVisibleText(update.rawOutput), status,
+            });
+            for (const value of asList(update.content)) {
+              const diff = asRecord(value);
+              if (diff?.type !== "diff" || typeof diff.path !== "string" || typeof diff.newText !== "string") continue;
+              const oldText = textValue(diff.oldText).split("\n");
+              const newText = diff.newText.split("\n");
+              const patch = [`@@ -1,${oldText.length} +1,${newText.length} @@`,
+                ...oldText.map((line) => "-" + line), ...newText.map((line) => "+" + line)].join("\n");
+              this.output(run, { type: "diff", path: diff.path, patch });
+            }
+            break;
+          }
+          case "plan": streams.plan(planSteps(update.entries)); break;
+          case "usage_update": setUsage(update.usage ?? update); break;
+        }
+      },
+      onPermission: async (request) => {
+        const current = getThread(this.store, thread.id);
+        const options = asList(request.options).map(asRecord);
+        const select = (kind: string) => options.find((option) => option?.kind === kind && typeof option.optionId === "string")?.optionId as string | undefined;
+        // Never grant blanket approvals. A plan may request a write even with a read-only prompt.
+        const reject = () => select("reject_once") ?? select("reject_always") ?? null;
+        const allow = select("allow_once");
+        if (current.planMode || thread.planMode || !allow) return reject();
+        if (current.permissionMode !== "ask" && thread.permissionMode !== "ask") return allow;
+        const tool = asRecord(request.toolCall);
+        streams.finishText();
+        const choice = await this.requestApproval(run, textValue(tool?.title) || "Vil du tillate agentens handling?", userVisibleText(tool?.rawInput));
+        return choice === "allow" ? allow : choice === "deny" ? reject() : null;
+      },
+    }, pi ? "pi" : "acp");
+    try {
+      const history = this.store.getTimeline(thread.id).filter((item) => item.turnId !== run.receipt.turnId &&
+        (item.type === "user" || (item.type === "assistant" && !item.streaming))).slice(-20);
+      const transcript = history.map((item) => item.type === "user" || item.type === "assistant"
+        ? `${item.type === "user" ? "Bruker" : "Assistent"}: ${item.text}` : "").join("\n").slice(-24_000);
+      const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
+      const message = `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
+      if (pi) {
+        if (modelId) {
+          const separator = modelId.indexOf("/");
+          if (separator < 1) throw new AcpFailure("protocol", "Velg en av de tilgjengelige Pi-modellene.");
+          await client.piCommand("set_model", { provider: modelId.slice(0, separator), modelId: modelId.slice(separator + 1) });
+        }
+        let failure: AcpFailure | undefined;
+        const readResult = (entry: unknown, includeUsage: boolean) => {
+          const assistant = asRecord(entry);
+          if (assistant?.role !== "assistant") return;
+          if (includeUsage && assistant.usage) {
+            const tokens = asRecord(assistant.usage);
+            usage.inputTokens += tokenCount(tokens?.input) + tokenCount(tokens?.cacheRead) + tokenCount(tokens?.cacheWrite);
+            usage.outputTokens += tokenCount(tokens?.output);
+          }
+          if (assistant.stopReason === "error") failure = classifyAgentError(assistant.errorMessage);
+          else if (assistant.stopReason === "aborted") failure = new AcpFailure("aborted");
+          else failure = undefined;
+        };
+        await client.piPrompt(message, (event) => {
+          if (signal.aborted) return;
+          if (event.type === "turn_end") readResult(event.message, true);
+          if (event.type === "agent_end") readResult(asList(event.messages).findLast((value) => asRecord(value)?.role === "assistant"), false);
+          if (event.type === "agent_settled" && event.aborted === true) failure ??= new AcpFailure("aborted");
+          if (event.type === "error") throw classifyAgentError(event.error ?? event.message);
+          if (event.type === "message_update") {
+            const delta = asRecord(event.assistantMessageEvent);
+            if (delta?.type === "text_delta" || delta?.type === "thinking_delta") {
+              streams.chunk(delta.type === "text_delta" ? "assistant" : "thinking", textValue(delta.delta));
+            }
+          }
+          if (typeof event.type === "string" && event.type.startsWith("tool_execution_") && typeof event.toolCallId === "string") {
+            streams.tool(event.toolCallId, {
+              name: textValue(event.toolName) || undefined, input: userVisibleText(event.args),
+              output: userVisibleText(event.result ?? event.partialResult),
+              status: event.type === "tool_execution_end" ? event.isError === true ? "error" : "done" : "running",
+            });
+          }
+        });
+        if (failure) throw failure;
+      } else {
+        const peer = await client.initialize();
+        const canUseHttp = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.http === true;
+        const mcpServers = this.options.mcpServers?.(thread.id) ?? [];
+        const session = await client.newSession(cwd, mcpServers.filter((server) => !("type" in server) || (server.type === "http" && canUseHttp)
+          || (server.type === "sse" && asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.sse === true)));
+        const model = findSessionConfig(session, "model");
+        const currentModel = model?.currentValue ?? asRecord(session.models)?.currentModelId;
+        if (modelId && modelId !== currentModel) await client.setModel(modelId, textValue(model?.id) || undefined);
+        if (thread.planMode) {
+          const config = findSessionConfig(session, "mode");
+          const modes = asRecord(session.modes);
+          const plan = asList(config?.options ?? modes?.availableModes).map(asRecord).find((entry) =>
+            /^(?:plan|plan-mode|read-only|readonly)$/i.test(textValue(entry?.value ?? entry?.id)));
+          const selected = textValue(plan?.value ?? plan?.id);
+          if (selected && selected !== (config?.currentValue ?? modes?.currentModeId)) {
+            await client.setMode(selected, textValue(config?.id) || undefined);
+          }
+        }
+        const result = await client.prompt(message);
+        setUsage(result.usage ?? result);
+        if (result.stopReason === "cancelled") throw new AcpFailure("aborted");
+        if (result.stopReason === "refusal") throw new AcpFailure("protocol", "Agenten avslo forespørselen.");
+      }
+      streams.finish(false);
+      return usage;
+    } finally {
+      await client.close();
+    }
+  }
+
+  private requestApproval(run: Run, title: string, detail?: string): Promise<Decision | null> {
+    const { signal } = run.controller;
+    signal.throwIfAborted();
+    const approvalId = randomUUID();
+    const item = this.item(run, { type: "approval", approvalId, title, detail, status: "pending" }) as Item<"approval">;
+    return new Promise((resolve, reject) => {
+      const settle = (decision: Decision | null) => {
+        if (!this.pendingApprovals.delete(approvalId)) return;
+        run.approvals.delete(approvalId);
+        signal.removeEventListener("abort", abort);
+        try {
+          this.write({ ...item, status: decision === "allow" ? "allowed" : decision === "deny" ? "denied" : "cancelled" });
+          this.patchThread(run.thread.id, { awaitingApproval: run.approvals.size > 0 });
+          resolve(decision);
+        } catch (error) {
+          reject(error);
+        }
+      };
+      const abort = () => settle(null);
+      this.pendingApprovals.set(approvalId, { threadId: run.thread.id, decide: settle });
+      run.approvals.add(approvalId);
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        this.patchThread(run.thread.id, { awaitingApproval: true });
+        this.output(run, item);
+      } catch (error) {
+        this.pendingApprovals.delete(approvalId);
+        run.approvals.delete(approvalId);
+        signal.removeEventListener("abort", abort);
+        reject(error);
+      }
+    });
+  }
+
+  private item(run: Run, fields: TimelineFields): TimelineItem {
+    return { ...fields, id: randomUUID(), threadId: run.thread.id, turnId: run.receipt.turnId, createdAt: Date.now() };
+  }
+
+  private write(item: TimelineItem): void {
+    this.store.upsertTimelineItem(item);
+    this.options.broadcastThread?.(item.threadId, { type: "timeline.upsert", threadId: item.threadId, item });
+  }
+
+  private output(run: Run, fields: TimelineFields | TimelineItem): void {
+    run.controller.signal.throwIfAborted();
+    run.emittedOutput = true;
+    this.write("id" in fields ? fields : this.item(run, fields));
+  }
+
+  private patchThread(threadId: string, patch: ThreadPatch): void {
+    const thread = this.store.updateThread(threadId, patch);
+    if (thread) this.options.broadcastGlobal?.({ type: "thread.updated", thread });
+  }
+
+  private itemStreams(run: Run) {
+    let current: Item<"assistant" | "thinking"> | undefined;
+    let currentPlan: Item<"plan"> | undefined;
+    const tools = new Map<string, Item<"tool">>();
+    const finishText = () => {
+      if (!current) return;
+      this.write({ ...current, streaming: false });
+      current = undefined;
+    };
+    return {
+      finishText,
+      chunk: (type: "assistant" | "thinking", text: string) => {
+        if (!text) return;
+        if (current?.type !== type) {
+          finishText();
+          current = this.item(run, { type, streaming: true, text: "" }) as Item<"assistant" | "thinking">;
+        }
+        current = { ...current, text: current.text + text };
+        this.output(run, current);
+      },
+      tool: (id: string, patch: Partial<Pick<Item<"tool">, "name" | "status" | "input" | "output">>) => {
+        finishText();
+        const existing = tools.get(id);
+        const previous = existing ?? this.item(run, { type: "tool", name: "Agentverktøy", status: "running" }) as Item<"tool">;
+        const item = {
+          ...previous, name: patch.name ?? previous.name, status: patch.status ?? previous.status,
+          input: patch.input ?? previous.input, output: patch.output ?? previous.output,
+        };
+        tools.set(id, item);
+        if (item.name !== previous.name || item.status !== previous.status || item.input !== previous.input ||
+            item.output !== previous.output || !existing) this.output(run, item);
+      },
+      plan: (steps: PlanStep[]) => {
+        if (!steps.length) return;
+        finishText();
+        currentPlan = currentPlan ? { ...currentPlan, steps } : this.item(run, { type: "plan", steps }) as Item<"plan">;
+        this.output(run, currentPlan);
+      },
+      finish: (failed: boolean) => {
+        finishText();
+        for (const [id, item] of tools) {
+          if (item.status !== "running") continue;
+          const finished = { ...item, status: failed ? "error" : "done" } as const;
+          tools.set(id, finished);
+          this.write(finished);
+        }
+      },
+    };
+  }
+}

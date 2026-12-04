@@ -1,0 +1,59 @@
+@import "tailwindcss";
+
+:root {
+  --bg: light-dark(#fafafa, #0b0c0f);
+  --surface: light-dark(#ffffff, #111318);
+  --surface-raised: light-dark(#f3f4f6, #161922);
+  --border: light-dark(rgb(17 24 39 / 12%), rgb(255 255 255 / 8%));
+  --control-border: light-dark(#727b8b, #727e92);
+  --text: light-dark(#111827, #f4f5f7);
+  --muted: light-dark(#4b5563, #9aa3b2);
+  --accent: light-dark(#404ec7, #98a7ff);
+  --on-accent: light-dark(#ffffff, #101526);
+  --ring: light-dark(#4255cb, #a8b4ff);
+  --danger: light-dark(#991b1b, #fca5a5);
+}
+
+html.dark, html[data-theme="dark"] { color-scheme: dark; }
+html.light, html[data-theme="light"] { color-scheme: light; }
+
+@theme inline {
+  --font-sans: Inter, Geist, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  --color-background: var(--bg);
+  --color-surface: var(--surface);
+  --color-raised: var(--surface-raised);
+  --color-border: var(--border);
+  --color-control-border: var(--control-border);
+  --color-foreground: var(--text);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-on-accent: var(--on-accent);
+  --color-ring: var(--ring);
+}
+
+@layer base {
+  html {
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font-sans);
+    scrollbar-width: thin;
+    scrollbar-color: var(--control-border) transparent;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 3px;
+  }
+
+  select option {
+    background-color: var(--surface);
+    color: var(--text);
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    :where(button, a, input, textarea, select) {
+      transition: color 120ms, background-color 120ms, border-color 120ms;
+    }
+  }
+}

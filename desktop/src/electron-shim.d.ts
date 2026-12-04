@@ -1,0 +1,75 @@
+/// <reference path="../../shared/desktop-bridge.d.ts" />
+declare module "electron" {
+  export interface Event { preventDefault(): void }
+  export interface NavigationEvent extends Event { url?: string }
+  export interface WebContents {
+    mainFrame: { url: string };
+    close(): void;
+    isDestroyed(): boolean;
+    loadURL(url: string): Promise<void>;
+    setWindowOpenHandler(handler: (details: { url: string }) => { action: "deny" }): void;
+    on(event: "will-navigate" | "will-redirect", listener: (event: NavigationEvent, url?: string) => void): void;
+  }
+  export interface Session {
+    setPermissionRequestHandler(handler: (contents: WebContents, permission: string, callback: (granted: boolean) => void) => void): void;
+    setPermissionCheckHandler(handler: () => boolean): void;
+    webRequest: { onBeforeRequest(handler: (details: { url: string }, callback: (result: { cancel: boolean }) => void) => void): void };
+  }
+  export interface IpcMainInvokeEvent {
+    sender: WebContents;
+    senderFrame: { url: string } | null;
+  }
+  interface WebPreferences {
+    sandbox: boolean;
+    contextIsolation: boolean;
+    nodeIntegration: boolean;
+    preload?: string;
+    session?: Session;
+  }
+  interface Bounds { x: number; y: number; width: number; height: number }
+  export const app: {
+    whenReady(): Promise<void>;
+    on(event: "activate" | "window-all-closed", listener: () => void): void;
+    on(event: "before-quit", listener: (event: Event) => void): void;
+    quit(): void;
+  };
+  export class BrowserWindow {
+    constructor(options: {
+      title: string; width: number; height: number; show: boolean; backgroundColor: string;
+      webPreferences: WebPreferences;
+    });
+    static getAllWindows(): BrowserWindow[];
+    contentView: { addChildView(view: WebContentsView): void; removeChildView(view: WebContentsView): void };
+    webContents: WebContents;
+    addBrowserView(view: BrowserView): void;
+    removeBrowserView(view: BrowserView): void;
+    getContentSize(): [number, number];
+    isDestroyed(): boolean;
+    loadURL(url: string): Promise<void>;
+    show(): void;
+    on(event: "resize" | "closed", listener: () => void): void;
+    once(event: "ready-to-show", listener: () => void): void;
+  }
+  export class WebContentsView {
+    constructor(options: { webPreferences: WebPreferences });
+    webContents: WebContents;
+    setBounds(bounds: Bounds): void;
+  }
+  export class BrowserView extends WebContentsView {}
+  export const dialog: {
+    showErrorBox(title: string, message: string): void;
+    showOpenDialog(win: BrowserWindow, options: { properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
+  };
+  export const ipcMain: {
+    handle(channel: string, handler: (event: IpcMainInvokeEvent, ...args: unknown[]) => unknown): void;
+    removeHandler(channel: string): void;
+  };
+  export const ipcRenderer: {
+    invoke(channel: "preview:open" | "preview:navigate", url: string): Promise<void>;
+    invoke(channel: "preview:close"): Promise<void>;
+    invoke(channel: "dialog:pickFolder"): Promise<string | null>;
+  };
+  export const contextBridge: { exposeInMainWorld(key: string, api: object): void };
+  export const session: { fromPartition(partition: string): Session };
+  export const shell: { openExternal(url: string): Promise<void> };
+}

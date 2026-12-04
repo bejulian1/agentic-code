@@ -1,0 +1,193 @@
+import { execFile } from "node:child_process";
+import { lstatSync } from "node:fs";
+import { mkdir } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
+import { promisify } from "node:util";
+import { buildCompareUrl, detectGitRemote } from "../../shared/git-hosts.ts";
+import type { CustomGitHostConfig } from "../../shared/git-hosts.ts";
+import type { CommitResult, GitDiff, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
+
+const execFileAsync = promisify(execFile);
+const DEFAULT_BRANCHES = ["main", "master", "trunk", "develop"];
+const DIFF_LIMIT = 512 * 1024;
+
+export class GitInputError extends Error {}
+export class GitConflictError extends Error {}
+
+type GitError = NodeJS.ErrnoException & { stdout?: string; stderr?: string };
+
+async function git(cwd: string, args: string[]): Promise<string> {
+  const { stdout } = await execFileAsync("git", args, {
+    cwd,
+    timeout: 10_000,
+    maxBuffer: 4 * 1024 * 1024,
+    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+  });
+  return stdout;
+}
+
+function withoutFinalNewline(value: string): string {
+  return value.replace(/\r?\n$/, "");
+}
+
+async function gitIfExit(cwd: string, args: string[], exitCode: number): Promise<string | null> {
+  try {
+    return await git(cwd, args);
+  } catch (error) {
+    if ((error as { code?: unknown }).code === exitCode) return null;
+    throw error;
+  }
+}
+
+async function isWorkTree(cwd: string): Promise<boolean> {
+  try {
+    return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
+  } catch (error) {
+    if (/not a git repository/.test((error as GitError).stderr ?? "")) return false;
+    throw error;
+  }
+}
+
+function parseStatus(output: string): Pick<GitStatusSummary, "branch" | "ahead" | "behind" | "staged" | "unstaged" | "untracked"> {
+  // With -z Git emits unquoted paths and lists the destination before the source of a rename.
+  const [header, ...entries] = output.split("\0");
+  const [branchLine, tracking = ""] = header.slice(3).split("...", 2);
+  const branch = branchLine.startsWith("HEAD (") ? null
+    : branchLine.replace(/^(?:No commits yet on |Initial commit on )/, "") || null;
+  const counts = /\[([^\]]+)\]$/.exec(tracking)?.[1] ?? "";
+  const ahead = Number(/\bahead (\d+)/.exec(counts)?.[1] ?? 0);
+  const behind = Number(/\bbehind (\d+)/.exec(counts)?.[1] ?? 0);
+  const staged: string[] = [];
+  const unstaged: string[] = [];
+  const untracked: string[] = [];
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    const path = entry.slice(3);
+    if (entry.startsWith("?? ")) {
+      untracked.push(path);
+    } else {
+      const [index, worktree] = entry;
+      if (index !== " ") staged.push(path);
+      if (worktree !== " ") unstaged.push(path);
+      if (/[RC]/.test(index + worktree)) i++;
+    }
+  }
+  return { branch, ahead, behind, staged, unstaged, untracked };
+}
+
+function parseWorktrees(output: string): GitWorktree[] {
+  return output.split("\0\0").flatMap(block => {
+    const [location, ...fields] = block.split("\0");
+    if (!location.startsWith("worktree ")) return [];
+    const branch = fields.find(field => field.startsWith("branch refs/heads/"))?.slice("branch refs/heads/".length);
+    const head = fields.find(field => field.startsWith("HEAD "))?.slice(5);
+    return [{ path: location.slice(9), branch: branch ?? null, head: head && !/^0+$/.test(head) ? head : null }];
+  });
+}
+
+async function defaultBranch(cwd: string): Promise<string | null> {
+  const upstream = await gitIfExit(cwd, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], 1);
+  const prefix = "refs/remotes/origin/";
+  if (upstream?.startsWith(prefix)) return upstream.trimEnd().slice(prefix.length);
+
+  const local = DEFAULT_BRANCHES.map(branch => `refs/heads/${branch}`);
+  const remote = DEFAULT_BRANCHES.map(branch => prefix + branch);
+  const refs = new Set((await git(cwd, ["for-each-ref", "--format=%(refname)", ...local, ...remote])).split("\n"));
+  return DEFAULT_BRANCHES.find((_, i) => refs.has(local[i]) || refs.has(remote[i])) ?? null;
+}
+
+export async function getGitStatus(cwd: string, customHosts?: readonly CustomGitHostConfig[]): Promise<GitStatusSummary> {
+  if (!await isWorkTree(cwd)) {
+    return {
+      isRepo: false, branch: null, ahead: 0, behind: 0, staged: [], unstaged: [], untracked: [],
+      worktrees: [], gitHost: null, compareUrl: null,
+    };
+  }
+  const [output, worktrees, origin] = await Promise.all([
+    git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=all"]),
+    git(cwd, ["worktree", "list", "--porcelain", "-z"]),
+    gitIfExit(cwd, ["remote", "get-url", "origin"], 2),
+  ]);
+  const status = parseStatus(output);
+  const gitHost = origin ? detectGitRemote(withoutFinalNewline(origin), customHosts) : null;
+  const base = gitHost && status.branch ? await defaultBranch(cwd) : null;
+  const compareUrl = base && status.branch && base !== status.branch && gitHost
+    ? buildCompareUrl(gitHost, base, status.branch) : null;
+  return { isRepo: true, ...status, worktrees: parseWorktrees(worktrees), gitHost, compareUrl };
+}
+
+async function readDiff(cwd: string, args: string[]): Promise<string> {
+  let output: string;
+  try {
+    output = await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, "--"]);
+  } catch (error) {
+    const failure = error as GitError;
+    if (failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || !failure.message.startsWith("stdout") || failure.stdout === undefined) {
+      throw error;
+    }
+    output = failure.stdout;
+  }
+  const bytes = Buffer.from(output, "utf8");
+  if (bytes.length <= DIFF_LIMIT) return output;
+  // Keep the byte cap without ending on a partial UTF-8 character.
+  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(0, DIFF_LIMIT), { stream: true });
+}
+
+export async function getGitDiff(cwd: string): Promise<GitDiff> {
+  const [staged, unstaged] = await Promise.all([readDiff(cwd, ["--cached"]), readDiff(cwd, [])]);
+  return { staged, unstaged };
+}
+
+function validatePaths(paths: string[]): void {
+  for (const path of paths) {
+    if (!path || path.includes("\0") || isAbsolute(path) || win32.isAbsolute(path) || /(^|[\\/])\.\.($|[\\/])/.test(path)) {
+      throw new GitInputError("Git-stier må være relative til repoet og kan ikke inneholde «..» som stisegment.");
+    }
+  }
+}
+
+async function repoRoot(cwd: string): Promise<string> {
+  return withoutFinalNewline(await git(cwd, ["rev-parse", "--show-toplevel"]));
+}
+
+export async function stageFiles(cwd: string, paths: string[] | "all"): Promise<void> {
+  if (paths === "all") {
+    await git(cwd, ["add", "--all", "--"]);
+    return;
+  }
+  validatePaths(paths);
+  if (paths.length) await git(await repoRoot(cwd), ["--literal-pathspecs", "add", "--", ...paths]);
+}
+
+export async function unstageFiles(cwd: string, paths: string[] | "all"): Promise<void> {
+  if (paths !== "all") {
+    validatePaths(paths);
+    if (!paths.length) return;
+  }
+  const root = await repoRoot(cwd);
+  const head = await gitIfExit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], 1);
+  const selection = paths === "all" ? ["."] : paths;
+  const command = head ? ["reset", "--quiet", "HEAD"] : ["rm", "--cached", "-rf", "--ignore-unmatch"];
+  await git(root, ["--literal-pathspecs", ...command, "--", ...selection]);
+}
+
+export async function commitStaged(cwd: string, message: string): Promise<CommitResult> {
+  if (!message.trim() || message.includes("\0")) throw new GitInputError("Oppgi en commit-melding.");
+  await git(cwd, ["commit", "-m", message]);
+  return { sha: (await git(cwd, ["rev-parse", "HEAD"])).trim() };
+}
+
+export async function createGitWorktree(repo: string, branchName: string, baseDir?: string): Promise<{ path: string; branch: string }> {
+  if (branchName.length > 120 || branchName.includes("..") ||
+      !branchName.split("/").every(part => /^[a-z0-9][a-z0-9._-]*$/i.test(part) && !part.endsWith(".") && !part.endsWith(".lock"))) {
+    throw new GitInputError("Velg et grennavn med bokstaver, tall, punktum, bindestrek, understrek eller skråstrek.");
+  }
+  const root = await repoRoot(repo);
+  const directory = baseDir === undefined ? join(dirname(root), `${basename(root)}-worktrees`) : resolve(baseDir);
+  const path = join(directory, branchName.replace(/[^a-zA-Z0-9._-]+/g, "-"));
+  await mkdir(directory, { recursive: true });
+  if (lstatSync(path, { throwIfNoEntry: false })) throw new GitConflictError("Mappen for arbeidstreet finnes allerede.");
+  await git(root, ["worktree", "add", "-b", branchName, "--", path]);
+  return { path, branch: branchName };
+}
