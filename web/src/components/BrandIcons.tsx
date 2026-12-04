@@ -5,7 +5,7 @@
 import { useId } from "react";
 import type { AgentBrandId } from "../../../shared/agents.ts";
 import { GIT_HOST_CATALOG } from "../../../shared/git-hosts.ts";
-import { OFFICIAL_AGENT_MARKS, OFFICIAL_GIT_MARKS, type BrandMark } from "./brand-marks.ts";
+import { EXTRA_AGENT_MARKS, OFFICIAL_AGENT_MARKS, OFFICIAL_GIT_MARKS, type BrandMark } from "./brand-marks.ts";
 
 const agentMarks: Record<AgentBrandId, BrandMark> = {
   ...OFFICIAL_AGENT_MARKS,
@@ -65,6 +65,58 @@ export function AgentBrandIcon({ brand, size = 16, className = "shrink-0", label
   return (
     <svg width={size} height={size} viewBox={mark.viewBox} className={className}
       role={label ? "img" : undefined} aria-label={label} aria-hidden={!label} data-brand={brand}
+      dangerouslySetInnerHTML={html} />
+  );
+}
+
+/** Official marks for registry agents, including ones (like Amp) that have no catalog entry. */
+export type KnownAgentMark = AgentBrandId | keyof typeof EXTRA_AGENT_MARKS;
+
+// Order matters where names overlap: specific products before their parent companies.
+const agentMarkPatterns: Array<[RegExp, KnownAgentMark]> = [
+  [/\bamp(?:code)?\b|sourcegraph/, "amp"],
+  [/\bcline\b/, "cline"],
+  [/\bcursor\b/, "cursor"],
+  [/\bgemini\b/, "gemini"],
+  [/\bgoose\b/, "goose"],
+  [/\bjunie\b|jetbrains/, "junie"],
+  [/\bkilo(?:code)?\b/, "kilo"],
+  [/\bkimi\b|moonshot/, "kimi"],
+  [/\bkiro\b/, "kiro"],
+  [/\bmistral\b|\bvibe\b/, "mistral"],
+  [/\bopencode\b|\bopen code\b/, "opencode"],
+  [/\bqwen\b/, "qwen"],
+  [/\bclaude\b|anthropic/, "claude"],
+  [/\bcodex\b|openai/, "codex"],
+  [/\bcopilot\b/, "copilot"],
+  [/\bauggie\b|\baugment\b/, "auggie"],
+  [/\bantigravity\b/, "antigravity"],
+  [/^pi(?:\s|$)|\bpi-(?:agent|acp|coding-agent|mono)\b|\bpi agent\b/, "pi"],
+];
+
+/**
+ * Matches an agent id, name or command («acp:gemini», «Amp», «npx @zed-industries/claude-code-acp»)
+ * to an official mark. Returns null for unknown agents so callers can keep a neutral badge.
+ */
+export function matchAgentMark(...hints: Array<string | null | undefined>): KnownAgentMark | null {
+  for (const hint of hints) {
+    if (!hint) continue;
+    const text = hint.toLocaleLowerCase("en").replace(/^acp:/, "").replace(/[_/@]+/g, " ").trim();
+    for (const [pattern, mark] of agentMarkPatterns) if (pattern.test(text)) return mark;
+  }
+  return null;
+}
+
+function agentMarkFor(mark: KnownAgentMark): BrandMark {
+  return Object.hasOwn(EXTRA_AGENT_MARKS, mark) ? EXTRA_AGENT_MARKS[mark as keyof typeof EXTRA_AGENT_MARKS]
+    : agentMarks[mark as AgentBrandId] ?? agentMarks.demo;
+}
+
+export function KnownAgentIcon({ mark, size = 16, className = "shrink-0", label }: IconProps & { mark: KnownAgentMark }) {
+  const html = useMarkHtml(agentMarkFor(mark));
+  return (
+    <svg width={size} height={size} viewBox={agentMarkFor(mark).viewBox} className={className}
+      role={label ? "img" : undefined} aria-label={label} aria-hidden={!label} data-brand={mark}
       dangerouslySetInnerHTML={html} />
   );
 }

@@ -21,6 +21,7 @@
     "typecheck": "tsc -p tsconfig.json && tsc -p server && tsc -p web && tsc -p desktop"
   },
   "dependencies": {
+    "katex": "^0.16.47",
     "lucide-react": "^1.49.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",

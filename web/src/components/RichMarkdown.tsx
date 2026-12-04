@@ -1,0 +1,549 @@
+// Markdown for assistant and user messages: GFM tables, task lists, callouts, KaTeX maths,
+// host-aware links and code blocks with colours, copy and a sandboxed HTML/SVG preview.
+// Message text is untrusted. It is only ever rendered as React text, except KaTeX output
+// (rendered with trust: false) and the bundled brand marks.
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import katex from "katex";
+import {
+  BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText,
+  Image, Info, Lightbulb, Mail, MessageSquareWarning, OctagonAlert, Package, Palette, Server, Shapes, Sigma, Terminal,
+  TriangleAlert, type LucideIcon,
+} from "lucide-react";
+import { highlight, languageLabel, normalizeLanguage } from "../lib/highlight.ts";
+import { classifyLink, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, type LinkInfo } from "../lib/links.ts";
+import { GitHostBrandIcon } from "./BrandIcons.tsx";
+
+if (import.meta.env) void import("katex/dist/katex.min.css");
+
+/* ------------------------------------------------------------------ maths */
+
+const mathCache = new Map<string, string>();
+
+/** KaTeX HTML for a formula. Malformed input renders as a marked error, never an exception. */
+export function renderMath(tex: string, display: boolean): string | null {
+  const key = `${display ? "D" : "I"}${tex}`;
+  const cached = mathCache.get(key);
+  if (cached !== undefined) return cached;
+  let html: string;
+  try {
+    html = katex.renderToString(tex, {
+      displayMode: display, throwOnError: false, trust: false, strict: "ignore",
+      maxSize: 40, maxExpand: 500, output: "htmlAndMathml", errorColor: "var(--danger)",
+    });
+  } catch {
+    return null;
+  }
+  if (mathCache.size >= 500) mathCache.delete(mathCache.keys().next().value as string);
+  mathCache.set(key, html);
+  return html;
+}
+
+function MathFormula({ tex, display }: { tex: string; display: boolean }) {
+  const html = renderMath(tex, display);
+  if (html === null) return <code className="md-code-inline">{display ? `$$${tex}$$` : `$${tex}$`}</code>;
+  return display
+    ? <span className="md-math-display" dangerouslySetInnerHTML={{ __html: html }} />
+    : <span className="md-math" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
+/* ------------------------------------------------------------------ links */
+
+const siteIcons: Record<string, LucideIcon> = { docs: BookOpen, npm: Package, local: Server, video: CirclePlay, mail: Mail };
+
+function LinkIcon({ info }: { info: LinkInfo }) {
+  if (info.kind === "git") return <GitHostBrandIcon icon={info.host} size={13} className="md-link-icon" />;
+  if (info.kind === "site") {
+    const Icon = siteIcons[info.site];
+    return <Icon size={13} strokeWidth={2} aria-hidden="true" className="md-link-icon" />;
+  }
+  return null;
+}
+
+function SmartLink({ href, label, bare }: { href: string; label?: ReactNode; bare: boolean }) {
+  const url = safeUrl(href);
+  if (!url) return <>{label ?? href}</>;
+  const info = classifyLink(url);
+  const ref = info.kind === "git" && bare ? info.ref : undefined;
+  const text = ref && info.kind === "git" ? referenceLabel(info.host, ref) : bare ? shortUrl(url) : label;
+  const title = ref?.repo ? `${info.hostName} · ${ref.repo}` : url.href;
+  return (
+    <a href={href.trim().replace(/^<(.*)>$/, "$1")} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" title={title}
+      data-link={info.kind === "git" ? info.host : info.kind === "site" ? info.site : "external"}
+      className={ref ? "md-ref" : "md-link"}>
+      <LinkIcon info={info} />
+      <span className="md-link-text">{text}</span>
+      {info.kind === "external" && <ExternalLink size={11} strokeWidth={2.25} aria-hidden="true" className="md-link-external" />}
+    </a>
+  );
+}
+
+/* ------------------------------------------------------------------ inline */
+
+const inlinePattern = new RegExp([
+  "(?<tick>`+)(?<code>[^\\n]*?[^`\\n])\\k<tick>(?!`)",
+  "\\\\\\((?<parenMath>[^\\n]+?)\\\\\\)",
+  "\\\\(?<escaped>[\\\\`*_{}\\[\\]()#+\\-.!$|~<>])",
+  "\\$\\$(?<displayMath>[^$\\n]+?)\\$\\$",
+  "(?<![\\\\$\\w])\\$(?<math>[^\\s$](?:[^$\\n]*?[^\\s\\\\$])?)\\$(?![\\w$])",
+  "(?<image>!)?\\[(?<label>(?:[^\\[\\]\\n]|\\[[^\\[\\]\\n]*\\])+)\\]\\((?<url><[^>\\n]+>|[^\\s()]+(?:\\([^\\s()]*\\)[^\\s()]*)*)(?:\\s+\"[^\"\\n]*\")?\\)",
+  "<(?<autolink>(?:https?:\\/\\/|mailto:)[^\\s<>]+)>",
+  "(?<bare>\\bhttps?:\\/\\/[^\\s<>\"'`]+)",
+  "\\*\\*(?<bold>(?!\\s)[^\\n]*?[^\\s\\\\])\\*\\*",
+  "(?<![\\w\\\\])__(?<boldUnderscore>(?!\\s)[^\\n]*?[^\\s\\\\])__(?!\\w)",
+  "~~(?<strike>(?!\\s)[^\\n]*?[^\\s\\\\])~~",
+  "(?<![\\w*\\\\])\\*(?<italic>(?![\\s*])[^\\n*]*?[^\\s\\\\*])\\*(?![\\w*])",
+  "(?<![\\w\\\\])_(?<italicUnderscore>(?![\\s_])[^\\n_]*?[^\\s\\\\_])_(?!\\w)",
+].join("|"), "g");
+
+/** Trailing punctuation after a bare URL belongs to the sentence, not the link. */
+function trimBareUrl(url: string) {
+  let end = url.length;
+  while (end > 0) {
+    const char = url[end - 1];
+    if (/[.,;:!?'"*_~]/.test(char)) end--;
+    else if (char === ")" && (url.slice(0, end).match(/\(/g)?.length ?? 0) < (url.slice(0, end).match(/\)/g)?.length ?? 0)) end--;
+    else break;
+  }
+  return url.slice(0, end);
+}
+
+function InlineCode({ value }: { value: string }) {
+  const path = looksLikeFilePath(value);
+  return (
+    <code className={path ? "md-code-inline md-code-path" : "md-code-inline"}>
+      {path && <FileCode size={11} strokeWidth={2.25} aria-hidden="true" className="md-code-path-icon" />}{value}
+    </code>
+  );
+}
+
+/** Inline Markdown: code, maths, links, emphasis. Plain text stays text; HTML is never interpreted. */
+export function renderInline(text: string, depth = 0, links = true): ReactNode[] {
+  if (depth > 6) return [text];
+  const parts: ReactNode[] = [];
+  const pattern = new RegExp(inlinePattern.source, "g");
+  let previous = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text))) {
+    const at = match.index;
+    const groups = match.groups ?? {};
+    let consumed = match[0].length;
+    let node: ReactNode;
+    if (groups.code !== undefined) {
+      const body = groups.code;
+      node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} />;
+    } else if (groups.escaped !== undefined) node = groups.escaped;
+    else if (groups.displayMath !== undefined) node = <MathFormula key={at} tex={groups.displayMath.trim()} display />;
+    else if (groups.parenMath !== undefined) node = <MathFormula key={at} tex={groups.parenMath.trim()} display={false} />;
+    else if (groups.math !== undefined) node = <MathFormula key={at} tex={groups.math} display={false} />;
+    else if (groups.label !== undefined) {
+      const url = groups.url.replace(/^<(.*)>$/, "$1");
+      const label = renderInline(groups.label, depth + 1, false);
+      node = links && safeUrl(url)
+        ? <SmartLink key={at} href={url} bare={false}
+          label={groups.image ? <><Image size={12} aria-hidden="true" className="md-link-icon" />{label}</> : label} />
+        : match[0];
+    } else if (groups.autolink !== undefined) node = links ? <SmartLink key={at} href={groups.autolink} bare /> : groups.autolink;
+    else if (groups.bare !== undefined) {
+      const url = trimBareUrl(groups.bare);
+      consumed = url.length;
+      node = links && safeUrl(url) ? <SmartLink key={at} href={url} bare /> : url;
+    } else if (groups.bold !== undefined || groups.boldUnderscore !== undefined)
+      node = <strong key={at}>{renderInline(groups.bold ?? groups.boldUnderscore, depth + 1, links)}</strong>;
+    else if (groups.strike !== undefined) node = <del key={at}>{renderInline(groups.strike, depth + 1, links)}</del>;
+    else node = <em key={at}>{renderInline(groups.italic ?? groups.italicUnderscore, depth + 1, links)}</em>;
+    if (at > previous) parts.push(text.slice(previous, at));
+    parts.push(node);
+    previous = at + consumed;
+    pattern.lastIndex = previous;
+  }
+  if (previous < text.length) parts.push(text.slice(previous));
+  return parts;
+}
+
+/* ------------------------------------------------------------------ blocks */
+
+export type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
+
+type Block =
+  | { type: "code"; lang: string; code: string; complete: boolean }
+  | { type: "math"; tex: string; complete: boolean }
+  | { type: "heading"; level: number; text: string }
+  | { type: "hr" }
+  | { type: "list"; ordered: boolean; start: number; items: Array<{ task: boolean | null; text: string }> }
+  | { type: "quote"; callout: CalloutKind | null; title: string; text: string }
+  | { type: "table"; align: Array<"left" | "center" | "right" | null>; header: string[]; rows: string[][] }
+  | { type: "paragraph"; text: string };
+
+const fence = /^(\s{0,3})(`{3,}|~{3,})\s*([^`\s]*)[^`]*$/;
+const heading = /^\s{0,3}(#{1,6})\s+(.*?)(?:\s+#+\s*)?$/;
+const listItem = /^(\s*)([-+*]|\d{1,9}[.)])(\s+|$)(.*)$/;
+const quote = /^\s{0,3}>\s?/;
+const divider = /^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
+const tableDelimiter = /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/;
+const displayMathOpen = /^\s{0,3}(\$\$|\\\[)/;
+const callout = /^\[!(note|tip|important|warning|caution)\][ \t]*(.*)$/i;
+
+function splitRow(line: string): string[] {
+  let row = line.trim();
+  if (row.startsWith("|")) row = row.slice(1);
+  if (row.endsWith("|") && !row.endsWith("\\|")) row = row.slice(0, -1);
+  const cells: string[] = [];
+  let cell = "";
+  let ticks = 0;
+  for (let i = 0; i < row.length; i++) {
+    const char = row[i];
+    if (char === "\\" && row[i + 1] === "|") { cell += "|"; i++; continue; }
+    if (char === "`") ticks ^= 1;
+    if (char === "|" && !ticks) { cells.push(cell.trim()); cell = ""; continue; }
+    cell += char;
+  }
+  cells.push(cell.trim());
+  return cells;
+}
+
+function isTableStart(lines: string[], i: number) {
+  const line = lines[i];
+  const next = lines[i + 1];
+  if (!line?.includes("|") || next === undefined || !tableDelimiter.test(next) || !next.includes("-")) return false;
+  if (!next.includes("|") && splitRow(line).length < 2) return false;
+  return splitRow(line).length === splitRow(next).length;
+}
+
+function startsBlock(lines: string[], i: number) {
+  const line = lines[i];
+  return !line.trim() || fence.test(line) || heading.test(line) || listItem.test(line) && /\S/.test(listItem.exec(line)![4])
+    || quote.test(line) || divider.test(line) || displayMathOpen.test(line) || isTableStart(lines, i);
+}
+
+const indentOf = (line: string) => line.match(/^\s*/)![0].replace(/\t/g, "    ").length;
+
+function dedent(line: string, columns: number) {
+  let removed = 0;
+  let at = 0;
+  while (at < line.length && removed < columns && (line[at] === " " || line[at] === "\t")) {
+    removed += line[at] === "\t" ? 4 : 1;
+    at++;
+  }
+  return line.slice(at);
+}
+
+export function parseBlocks(text: string): Block[] {
+  const lines = text.replace(/\r\n?/g, "\n").split("\n");
+  const blocks: Block[] = [];
+  let i = 0;
+  while (i < lines.length) {
+    const start = i;
+    const line = lines[i++];
+    if (!line.trim()) continue;
+    const code = fence.exec(line);
+    if (code) {
+      const marker = code[2];
+      const end = new RegExp(`^\\s{0,3}${marker[0] === "`" ? "`" : "~"}{${marker.length},}\\s*$`);
+      const indent = code[1].length;
+      while (i < lines.length && !end.test(lines[i])) i++;
+      const complete = i < lines.length;
+      const contents = lines.slice(start + 1, i).map((value) => dedent(value, indent)).join("\n");
+      if (complete) i++;
+      blocks.push({ type: "code", lang: code[3], code: contents, complete });
+      continue;
+    }
+    const math = displayMathOpen.exec(line);
+    if (math) {
+      const close = math[1] === "$$" ? "$$" : "\\]";
+      const rest = line.trim().slice(2);
+      const closeAt = rest.indexOf(close);
+      if (closeAt >= 0) {
+        // «$$x$$» alone is a block; «$$x$$ is …» stays a paragraph with inline display maths.
+        if (closeAt === rest.length - close.length) { blocks.push({ type: "math", tex: rest.slice(0, closeAt).trim(), complete: true }); continue; }
+      } else {
+        const body = [rest];
+        while (i < lines.length && !lines[i].trimEnd().endsWith(close)) body.push(lines[i++]);
+        const complete = i < lines.length;
+        if (complete) body.push(lines[i++].trimEnd().slice(0, -close.length));
+        blocks.push({ type: "math", tex: body.join("\n").trim(), complete });
+        continue;
+      }
+    }
+    const title = heading.exec(line);
+    if (title) { blocks.push({ type: "heading", level: title[1].length, text: title[2] }); continue; }
+    if (divider.test(line)) { blocks.push({ type: "hr" }); continue; }
+    if (isTableStart(lines, start)) {
+      const header = splitRow(line);
+      const align = splitRow(lines[i++]).map((cell) => cell.startsWith(":") && cell.endsWith(":") ? "center"
+        : cell.endsWith(":") ? "right" : cell.startsWith(":") ? "left" : null);
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|") && !fence.test(lines[i]) && !quote.test(lines[i])) {
+        const cells = splitRow(lines[i++]);
+        rows.push(header.map((_, column) => cells[column] ?? ""));
+      }
+      blocks.push({ type: "table", align, header, rows });
+      continue;
+    }
+    const bullet = listItem.exec(line);
+    if (bullet && bullet[4].trim()) {
+      const ordered = /^\d/.test(bullet[2]);
+      const baseIndent = indentOf(line);
+      const items: Array<{ task: boolean | null; text: string }> = [];
+      let current = bullet;
+      let lineIndex = start;
+      for (;;) {
+        const contentIndent = indentOf(lines[lineIndex]) + current[2].length + Math.min(Math.max(current[3].length, 1), 4);
+        const body = [current[4]];
+        let blankRun = false;
+        while (i < lines.length) {
+          const next = lines[i];
+          if (!next.trim()) {
+            // A blank line continues the item only when indented content follows.
+            const following = lines.slice(i + 1).find((value) => value.trim());
+            if (following !== undefined && indentOf(following) >= contentIndent) { body.push(""); blankRun = true; i++; continue; }
+            break;
+          }
+          if (indentOf(next) >= contentIndent || (indentOf(next) > baseIndent && listItem.test(next))) {
+            body.push(dedent(next, contentIndent));
+            blankRun = false;
+            i++;
+            continue;
+          }
+          if (!blankRun && !startsBlock(lines, i)) { body.push(next.trim()); i++; continue; }
+          break;
+        }
+        let itemText = body.join("\n");
+        let task: boolean | null = null;
+        const box = /^\[([ xX])\][ \t]+/.exec(itemText);
+        if (box) { task = box[1] !== " "; itemText = itemText.slice(box[0].length); }
+        items.push({ task, text: itemText });
+        // The next sibling may follow after blank lines.
+        let peek = i;
+        while (peek < lines.length && !lines[peek].trim()) peek++;
+        const sibling = listItem.exec(lines[peek] ?? "");
+        if (!sibling || !sibling[4].trim() || /^\d/.test(sibling[2]) !== ordered || indentOf(lines[peek]) > baseIndent + 1
+          || indentOf(lines[peek]) < baseIndent) break;
+        i = peek + 1;
+        lineIndex = peek;
+        current = sibling;
+      }
+      blocks.push({ type: "list", ordered, start: ordered ? Number.parseInt(bullet[2], 10) : 1, items });
+      continue;
+    }
+    if (quote.test(line)) {
+      while (i < lines.length && quote.test(lines[i])) i++;
+      const body = lines.slice(start, i).map((value) => value.replace(quote, ""));
+      const kind = callout.exec(body[0].trim());
+      blocks.push(kind
+        ? { type: "quote", callout: kind[1].toLowerCase() as CalloutKind, title: kind[2], text: body.slice(1).join("\n") }
+        : { type: "quote", callout: null, title: "", text: body.join("\n") });
+      continue;
+    }
+    while (i < lines.length && !startsBlock(lines, i)) i++;
+    blocks.push({ type: "paragraph", text: lines.slice(start, i).join("\n") });
+  }
+  return blocks;
+}
+
+/* ------------------------------------------------------------------ code */
+
+const languageIcons: Array<[RegExp, LucideIcon]> = [
+  [/^(?:ts|tsx|mts|cts|typescript|js|jsx|mjs|cjs|javascript)$/, FileCode2],
+  [/^(?:json|jsonc|json5|ya?ml|toml)$/, Braces],
+  [/^(?:sh|bash|shell|zsh|console|shellscript|fish|powershell|ps1)$/, Terminal],
+  [/^(?:css|scss|less)$/, Palette],
+  [/^(?:html|htm|xhtml|xml|vue|svelte)$/, Code],
+  [/^svg$/, Shapes],
+  [/^(?:sql|postgres|postgresql|sqlite|mysql)$/, Database],
+  [/^(?:md|markdown|mdx|txt|text)$/, FileText],
+  [/^(?:diff|patch)$/, FileDiff],
+  [/^(?:tex|latex|math|katex)$/, Sigma],
+];
+
+const previewLanguages = new Set(["html", "htm", "xhtml", "svg"]);
+
+export function canPreview(lang: string, complete: boolean) {
+  return complete && previewLanguages.has(normalizeLanguage(lang));
+}
+
+/**
+ * The document for a sandboxed preview. The frame runs without allow-same-origin, so it has an
+ * opaque origin; the CSP blocks every network request, and the only message it sends is its height.
+ */
+export function buildPreviewDocument(code: string, lang: string, scheme: "light" | "dark") {
+  const svg = normalizeLanguage(lang) === "svg";
+  const dark = scheme === "dark";
+  const head = [
+    "<meta charset=\"utf-8\">",
+    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:\">",
+    "<meta name=\"referrer\" content=\"no-referrer\">",
+    `<style>:root{color-scheme:${scheme}}html,body{margin:0;height:auto}body{padding:16px;font:14px/1.55 Inter,system-ui,sans-serif;`
+      + `background:${dark ? "#111114" : "#ffffff"};color:${dark ? "#f4f4f5" : "#09090b"}}`
+      + (svg ? "body{display:flex;justify-content:center;align-items:center;min-height:120px}svg{max-width:100%;height:auto}" : "")
+      + "img,video,canvas{max-width:100%}</style>",
+    "<script>(()=>{let last=0;const post=()=>{const b=document.body;if(!b)return;const h=Math.ceil(b.getBoundingClientRect().height);"
+      + "if(h!==last){last=h;parent.postMessage({agenticPreviewHeight:h},\"*\")}};"
+      + "new ResizeObserver(post).observe(document.documentElement);addEventListener(\"DOMContentLoaded\",()=>{post();"
+      + "new ResizeObserver(post).observe(document.body)});addEventListener(\"load\",post)})()</script>",
+  ].join("");
+  const body = code.replace(/^\s*<!doctype[^>]*>/i, "");
+  return `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
+}
+
+function documentScheme(): "light" | "dark" {
+  if (typeof document === "undefined") return "dark";
+  const root = document.documentElement;
+  if (root.dataset.theme === "dark" || root.classList.contains("dark")) return "dark";
+  if (root.dataset.theme === "light" || root.classList.contains("light")) return "light";
+  return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function PreviewFrame({ code, lang }: { code: string; lang: string }) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [height, setHeight] = useState(normalizeLanguage(lang) === "svg" ? 200 : 260);
+  const [scheme] = useState(documentScheme);
+  const srcDoc = useMemo(() => buildPreviewDocument(code, lang, scheme), [code, lang, scheme]);
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.source !== frame.current?.contentWindow) return;
+      const value = (event.data as { agenticPreviewHeight?: unknown } | null)?.agenticPreviewHeight;
+      if (typeof value === "number" && Number.isFinite(value)) setHeight(Math.min(720, Math.max(80, Math.ceil(value))));
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+  return (
+    <iframe ref={frame} title="Forhåndsvisning" className="md-preview" sandbox="allow-scripts" referrerPolicy="no-referrer"
+      loading="lazy" srcDoc={srcDoc} style={{ height }} />
+  );
+}
+
+async function copyText(value: string) {
+  try {
+    await navigator.clipboard.writeText(value);
+    return true;
+  } catch {
+    const area = Object.assign(window.document.createElement("textarea"), { value });
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    window.document.body.append(area);
+    area.select();
+    const ok = window.document.execCommand("copy");
+    area.remove();
+    return ok;
+  }
+}
+
+export const CodeBlock = memo(function CodeBlock({ code, lang, complete, initialMode = "code" }: {
+  code: string; lang: string; complete: boolean; initialMode?: "code" | "preview";
+}) {
+  const [copied, setCopied] = useState(false);
+  const [mode, setMode] = useState(initialMode);
+  const id = normalizeLanguage(lang);
+  const Icon = languageIcons.find(([pattern]) => pattern.test(id))?.[1] ?? FileCode;
+  const previewable = canPreview(lang, complete);
+  const showPreview = previewable && mode === "preview";
+  // Colours appear once the fence closes, so a half-streamed string never repaints the rest of the block.
+  const tokens = useMemo(() => complete ? highlight(code, id) : [{ text: code }], [code, id, complete]);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1600);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return (
+    <figure className="md-codeblock" data-lang={id || undefined}>
+      <figcaption className="md-codeblock-head">
+        <span className="md-codeblock-lang"><Icon size={13} aria-hidden="true" />{id ? languageLabel(id) : "Kode"}</span>
+        <span className="md-codeblock-actions">
+          {previewable && (
+            <span role="group" aria-label="Visning" className="md-segmented">
+              <button type="button" aria-pressed={showPreview} onClick={() => setMode("preview")}>
+                <Eye size={12} aria-hidden="true" /> Forhåndsvis
+              </button>
+              <button type="button" aria-pressed={!showPreview} onClick={() => setMode("code")}>
+                <Code size={12} aria-hidden="true" /> Kode
+              </button>
+            </span>
+          )}
+          <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : "Kopier kode"}
+            onClick={() => { void copyText(code).then((ok) => setCopied(ok)); }}>
+            {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> Kopier</>}
+          </button>
+        </span>
+      </figcaption>
+      {showPreview ? <PreviewFrame code={code} lang={id} /> : (
+        <pre className="md-pre"><code>{tokens.length === 1 && !tokens[0].kind ? tokens[0].text
+          : tokens.map((token, index) => token.kind ? <span key={index} className={`tok-${token.kind}`}>{token.text}</span> : token.text)}</code></pre>
+      )}
+    </figure>
+  );
+});
+
+/* ------------------------------------------------------------------ render */
+
+const callouts: Record<CalloutKind, { label: string; Icon: LucideIcon }> = {
+  note: { label: "Merk", Icon: Info },
+  tip: { label: "Tips", Icon: Lightbulb },
+  important: { label: "Viktig", Icon: MessageSquareWarning },
+  warning: { label: "Advarsel", Icon: TriangleAlert },
+  caution: { label: "Forsiktig", Icon: OctagonAlert },
+};
+
+function renderBlocks(blocks: Block[], depth: number): ReactNode[] {
+  return blocks.map((block, key) => {
+    switch (block.type) {
+      case "code":
+        return <CodeBlock key={key} code={block.code} lang={block.lang} complete={block.complete} />;
+      case "math":
+        return block.complete
+          ? <div key={key} className="md-math-block"><MathFormula tex={block.tex} display /></div>
+          : <pre key={key} className="md-math-pending" aria-busy="true">{block.tex}</pre>;
+      case "heading": {
+        const Tag = block.level === 1 ? "h2" : block.level === 2 ? "h3" : "h4";
+        return <Tag key={key} className={`md-h md-${Tag}`}>{renderInline(block.text)}</Tag>;
+      }
+      case "hr":
+        return <hr key={key} className="md-hr" />;
+      case "list": {
+        const Tag = block.ordered ? "ol" : "ul";
+        const tasks = block.items.some((item) => item.task !== null);
+        return <Tag key={key} start={block.ordered && block.start !== 1 ? block.start : undefined}
+          className={`md-list ${block.ordered ? "md-ol" : "md-ul"}${tasks ? " md-tasks" : ""}`}>
+          {block.items.map((item, index) => {
+            const inner = parseBlocks(item.text);
+            const simple = inner.length <= 1 && (!inner[0] || inner[0].type === "paragraph");
+            const content = simple ? renderInline(inner[0]?.type === "paragraph" ? inner[0].text : "", depth)
+              : <div className="md-list-body">{depth >= 6 ? item.text : renderBlocks(inner, depth + 1)}</div>;
+            if (item.task === null) return <li key={index}>{content}</li>;
+            return <li key={index} className="md-task" data-checked={item.task}>
+              <input type="checkbox" className="md-checkbox" checked={item.task} readOnly disabled
+                aria-label={item.task ? "Fullført" : "Ikke fullført"} />
+              <span className="md-task-text">{content}</span>
+            </li>;
+          })}
+        </Tag>;
+      }
+      case "quote": {
+        const inner = depth >= 6 ? [<p key="0">{block.text}</p>] : renderBlocks(parseBlocks(block.text), depth + 1);
+        if (!block.callout) return <blockquote key={key} className="md-quote">{inner}</blockquote>;
+        const { label, Icon } = callouts[block.callout];
+        return <div key={key} role="note" className="md-callout" data-kind={block.callout} aria-label={block.title || label}>
+          <p className="md-callout-title"><Icon size={14} aria-hidden="true" />{block.title ? renderInline(block.title, depth) : label}</p>
+          {inner}
+        </div>;
+      }
+      case "table":
+        return <div key={key} className="md-table-wrap" role="region" aria-label="Tabell" tabIndex={0}>
+          <table className="md-table">
+            <thead><tr>{block.header.map((cell, column) =>
+              <th key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{renderInline(cell)}</th>)}</tr></thead>
+            <tbody>{block.rows.map((row, index) => <tr key={index}>{row.map((cell, column) =>
+              <td key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{renderInline(cell)}</td>)}</tr>)}</tbody>
+          </table>
+        </div>;
+      case "paragraph":
+        return <p key={key} className="md-p">{renderInline(block.text)}</p>;
+    }
+  });
+}
+
+export function Markdown({ text }: { text: string }) {
+  const nodes = useMemo(() => renderBlocks(parseBlocks(text), 0), [text]);
+  return <div className="md">{nodes}</div>;
+}

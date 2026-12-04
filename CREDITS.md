@@ -32,10 +32,17 @@ Agentic Code was built with AI coding agents working under the author's directio
 |---|---|
 | **Claude Opus 5.5** (Anthropic) | Replaced the hand-drawn agent and Git host marks with official SVGs bundled offline, rebuilt the prompt box, model picker footer and the compact four-icon *Tillatelser* popover (wired to permission and plan mode), and checked both themes in headless Chrome. |
 
+### Rich Markdown and the last brand marks
+
+| Model | Contribution |
+|---|---|
+| **Claude Opus 5.5** (Anthropic) | The rich Markdown renderer: GFM tables, task lists, GitHub-style callouts, KaTeX maths, host-aware links and Git reference pills, a dependency-free syntax highlighter, copy buttons and the sandboxed HTML/SVG preview. Official marks in the ACP registry list (including Amp) and the quiet agent mark on finished turns. Tests and a dark and light check in headless Chrome. |
+
 ## Upstream
 
 - The Git host parser is adapted from [Agentic Desktop](https://github.com/bejulian1/agentic-desktop), the author's MIT-licensed desktop app.
 - Agent marks come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT, © LobeHub) and the official Augment Code favicon. Git host marks come from [Simple Icons](https://simpleicons.org) (CC0-1.0) and the official [Forgejo logo](https://codeberg.org/forgejo/meta/src/branch/readme/branding) (CC BY-SA 4.0). All are bundled locally in `web/src/components/brand-marks.ts`. The app makes no CDN requests for them.
+- Maths is rendered with [KaTeX](https://katex.org) (MIT, © Khan Academy and contributors). Its stylesheet and fonts are bundled locally, so rendering makes no CDN requests. The Amp mark also comes from @lobehub/icons.
 - Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.

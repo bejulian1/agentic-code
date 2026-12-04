@@ -39,6 +39,7 @@ Agentic Code runs the coding agents you already have installed (Claude Code, Cod
 - **ACP registry and your own ACP commands.** The setup wizard lists the supported ACP registry agents with search. You can also add any local ACP agent with its command, arguments and environment variables. Built-in providers accept a binary path, start arguments and environment variables too.
 - **Ready on first launch.** Installed CLIs are detected in the background at startup. A newly detected agent that answers a session handshake is enabled automatically. If you turn it off later, it stays off.
 - **Automatic fallback.** When a provider hits a rate or usage limit before it has produced any output, the turn retries on your fallback agent.
+- **Rich answers.** Assistant messages render GFM tables, task lists and GitHub-style callouts (`> [!NOTE]`, `[!TIP]`, `[!WARNING]` …), KaTeX maths (`$…$`, `$$…$$`, `\[…\]`, bundled offline, and `$100` stays money), links with their GitHub, GitLab, MDN, npm or localhost mark (bare PR and MR links become `PR #128` and `!42` pills), and code blocks with syntax colours, *Kopier* and a *Forhåndsvis | Kode* toggle that runs HTML and SVG in a sandboxed frame with no network access.
 - **Approvals that stay out of the way.** Tool and command permissions appear inline. Press `Enter` to allow or `Esc` to deny. Permission modes and plan mode are set per project or per thread.
 
 ### Settings

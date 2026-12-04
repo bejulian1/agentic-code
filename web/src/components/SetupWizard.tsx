@@ -8,6 +8,7 @@ import {
   agentConfigFor, formatLaunchArgs, parseLaunchArgs, patchAgentConfig,
 } from "../lib/settings-compat.ts";
 import type { AgentConfig, CustomAgent, ExtendedSettings, SettingsPatch } from "../lib/settings-compat.ts";
+import { KnownAgentIcon, matchAgentMark, type KnownAgentMark } from "./BrandIcons.tsx";
 import { AgentLoginPanel, catalogBinary, customAgentId, EnvVarEditor, findCustomStatus, isCodex } from "./ProviderSettings.tsx";
 import {
   AgentState, BrandBadge, CopyCommand, ModalFrame, PanelSwitch, actionError, buttonClass, inputClass, orderProviderModels,
@@ -41,6 +42,20 @@ export interface SetupWizardProps {
   onUpdateSettings?: (patch: SettingsPatch) => ActionResult;
   onStart: (agentId: string) => ActionResult;
   renderAgentIcon?: RenderAgentIcon;
+}
+
+/**
+ * The official mark for a registry or custom agent: its catalog brand, or a match on id, name
+ * and command (so a local «amp» or «kimi» command also gets its real logo). Null keeps the letter badge.
+ */
+export function registryAgentIcon(
+  hints: { brand?: AgentStatus["brand"]; id?: string; name?: string; command?: string; args?: readonly string[] },
+  size: number, renderAgentIcon?: RenderAgentIcon,
+) {
+  const mark: KnownAgentMark | null = hints.brand && hints.brand !== "demo" ? hints.brand
+    : matchAgentMark(hints.id, hints.name, hints.command, hints.args?.join(" "));
+  if (!mark) return undefined;
+  return (mark !== "amp" && renderAgentIcon?.(mark, size)) || <KnownAgentIcon mark={mark} size={size} />;
 }
 
 export function filterRegistryAgents(agents: readonly AgentStatus[], query: string) {
@@ -220,7 +235,7 @@ function SetupSteps({
       <li key={agentId}>
         <button type="button" className="t3-agent-choice" aria-pressed={checked} disabled={!agent || pending !== null}
           onClick={() => { if (agent) select({ kind: "agent", id: agent.id }); }}>
-          <BrandBadge name={label} accent={agent?.accent}>{agent && renderAgentIcon?.(agent.brand, 17)}</BrandBadge>
+          <BrandBadge name={label} accent={agent?.accent}>{agent && registryAgentIcon(agent, 17, renderAgentIcon)}</BrandBadge>
           <span><strong>{label}</strong><small>{!agent ? "Ikke tilgjengelig" : agent.ready ? "Klar" :
             agent.installed ? "Innlogging kreves" : "Installeres separat"}</small></span>
           {checked && <span className="t3-choice-check"><Check size={13} aria-hidden="true" /></span>}
@@ -283,7 +298,7 @@ function SetupSteps({
                     const checked = selection?.kind === "custom" && selection.id === entry.id;
                     return (
                       <li key={entry.id} data-selected={checked}>
-                        <BrandBadge name={entry.name} />
+                        <BrandBadge name={entry.name}>{registryAgentIcon(entry, 16)}</BrandBadge>
                         <span><strong>{entry.name}</strong><small className="t3-number">{[entry.command, ...entry.args ?? []].join(" ")}</small></span>
                         <button type="button" className={outlineButtonClass} aria-label={`Velg ${entry.name}`} aria-pressed={checked}
                           disabled={pending !== null} onClick={() => select({ kind: "custom", id: entry.id })}>
@@ -300,7 +315,7 @@ function SetupSteps({
                   const checked = selection?.kind === "agent" && agent.id === selection.id;
                   return (
                     <li key={agent.id} data-selected={checked}>
-                      <BrandBadge name={agent.name} accent={agent.accent}>{renderAgentIcon?.(agent.brand, 16)}</BrandBadge>
+                      <BrandBadge name={agent.name} accent={agent.accent}>{registryAgentIcon(agent, 16, renderAgentIcon)}</BrandBadge>
                       <span><strong>{agent.name}</strong><small>{catalog?.authHint || agent.models[0]?.description || "ACP-agent"}</small></span>
                       <button type="button" className={outlineButtonClass} aria-label={`Legg til ${agent.name}`}
                         aria-pressed={checked} disabled={pending !== null} onClick={() => select({ kind: "agent", id: agent.id })}>

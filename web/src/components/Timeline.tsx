@@ -1,10 +1,12 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRight, Brain, Check, ChevronRight, Circle, CircleAlert, FileDiff, ListChecks, LoaderCircle,
   ShieldAlert, Terminal, X,
 } from "lucide-react";
 import type { AgentStatus, ApprovalResponse, TimelineItem } from "../../../shared/protocol.ts";
 import { getPendingApproval, useAppStore } from "../state/store.tsx";
+import { AgentBrandIcon } from "./BrandIcons.tsx";
+import { Markdown, renderInline } from "./RichMarkdown.tsx";
 
 type Approval = Extract<TimelineItem, { type: "approval" }>;
 type Step = Extract<TimelineItem, { type: "thinking" | "tool" }>;
@@ -12,93 +14,8 @@ type Row = { item: Exclude<TimelineItem, Step> } | { steps: Step[] };
 
 const codeStyle = "overflow-x-auto rounded-lg border border-border bg-surface px-3 py-2.5 font-mono text-xs leading-relaxed";
 
-function allowedLink(url: string) {
-  try {
-    return ["https:", "http:", "mailto:"].includes(new URL(url).protocol);
-  } catch {
-    return false;
-  }
-}
-
-function inline(text: string): ReactNode[] {
-  const parts: ReactNode[] = [];
-  const tokens = /`([^`\n]+)`|\[([^\]\n]+)\]\(([^\s)]+)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__|\*([^*\n]+)\*|_([^_\n]+)_/g;
-  let previous = 0;
-  for (const token of text.matchAll(tokens)) {
-    const at = token.index;
-    parts.push(text.slice(previous, at));
-    const [, code, label, url, bold, underscoreBold, italic, underscoreItalic] = token;
-    if (code) parts.push(<code key={at} className="rounded bg-raised px-1 py-0.5 font-mono text-[0.9em]">{code}</code>);
-    else if (label) parts.push(allowedLink(url)
-      ? <a key={at} href={url} target="_blank" rel="noreferrer" className="text-accent underline underline-offset-2">{label}</a>
-      : token[0]);
-    else if (bold || underscoreBold) parts.push(<strong key={at}>{bold || underscoreBold}</strong>);
-    else parts.push(<em key={at}>{italic || underscoreItalic}</em>);
-    previous = at + token[0].length;
-  }
-  parts.push(text.slice(previous));
-  return parts;
-}
-
-const fence = /^\s{0,3}(`{3,}|~{3,})\s*([\w+.#-]*)/;
-const heading = /^\s{0,3}(#{1,6})\s+(.+)/;
-const list = /^\s{0,3}([-+*]|\d+[.)])\s+(.+)/;
-const quote = /^\s{0,3}>\s?/;
-const divider = /^\s{0,3}(?:(?:\*\s*){3,}|(?:-\s*){3,}|(?:_\s*){3,})$/;
-const startsBlock = (line: string) => !line.trim() || fence.test(line) || heading.test(line)
-  || list.test(line) || quote.test(line) || divider.test(line);
-
-export function Markdown({ text }: { text: string }) {
-  const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const output: ReactNode[] = [];
-  let i = 0;
-  while (i < lines.length) {
-    const start = i;
-    const line = lines[i++];
-    if (!line.trim()) continue;
-    const code = fence.exec(line);
-    const title = heading.exec(line);
-    const bullet = list.exec(line);
-    if (code) {
-      const end = new RegExp(`^\\s{0,3}${code[1][0]}{${code[1].length},}\\s*$`);
-      while (i < lines.length && !end.test(lines[i])) i++;
-      const contents = lines.slice(start + 1, i).join("\n");
-      if (i < lines.length) i++;
-      output.push(
-        <figure key={start} className="overflow-hidden rounded-lg border border-border bg-surface">
-          {code[2] && <figcaption className="border-b border-border px-3 py-1 text-[0.6875rem] text-muted">{code[2]}</figcaption>}
-          <pre className="overflow-x-auto px-3 py-3 font-mono text-xs leading-relaxed"><code>{contents}</code></pre>
-        </figure>,
-      );
-    } else if (title) {
-      const Tag = title[1].length === 1 ? "h2" : title[1].length === 2 ? "h3" : "h4";
-      output.push(<Tag key={start} className="font-semibold">{inline(title[2])}</Tag>);
-    } else if (divider.test(line)) {
-      output.push(<hr key={start} className="border-border" />);
-    } else if (bullet) {
-      const ordered = /^\d/.test(bullet[1]);
-      const Tag = ordered ? "ol" : "ul";
-      const items = [bullet[2]];
-      for (let next = list.exec(lines[i] ?? ""); next && /^\d/.test(next[1]) === ordered; next = list.exec(lines[i] ?? "")) {
-        items.push(next[2]);
-        i++;
-      }
-      output.push(<Tag key={start} start={ordered ? Number.parseInt(bullet[1], 10) : undefined}
-        className={`space-y-0.5 pl-5 ${ordered ? "list-decimal" : "list-disc"}`}>
-        {items.map((item, index) => <li key={index}>{inline(item)}</li>)}
-      </Tag>);
-    } else if (quote.test(line)) {
-      while (i < lines.length && quote.test(lines[i])) i++;
-      output.push(<blockquote key={start} className="border-l-2 border-border pl-3 whitespace-pre-wrap text-muted">
-        {inline(lines.slice(start, i).map((value) => value.replace(quote, "")).join("\n"))}
-      </blockquote>);
-    } else {
-      while (i < lines.length && !startsBlock(lines[i])) i++;
-      output.push(<p key={start} className="whitespace-pre-wrap">{inline(lines.slice(start, i).join("\n"))}</p>);
-    }
-  }
-  return <div className="space-y-2.5 [overflow-wrap:anywhere]">{output}</div>;
-}
+// Kept here so existing imports of «Markdown» from the timeline keep working.
+export { Markdown };
 
 const approvalLabels: Record<Approval["status"], string> = {
   pending: "Venter på godkjenning", allowed: "Tillatt", denied: "Avslått", cancelled: "Avbrutt",
@@ -284,8 +201,15 @@ export function DiffSummary({ diffs, onOpenDiff }: { diffs: readonly DiffItem[];
   );
 }
 
-function FoldedWork({ items, durationMs, defaultOpen = false, children }: {
-  items: readonly TimelineItem[]; durationMs: number; defaultOpen?: boolean; children: ReactNode;
+interface TurnAgent { brand: AgentStatus["brand"]; label: string }
+
+/** A calm 14 px mark for the agent that answered a finished turn. */
+function TurnMark({ agent }: { agent: TurnAgent }) {
+  return <AgentBrandIcon brand={agent.brand} size={14} label={agent.label} className="shrink-0 opacity-85" />;
+}
+
+function FoldedWork({ items, durationMs, agent, defaultOpen = false, children }: {
+  items: readonly TimelineItem[]; durationMs: number; agent?: TurnAgent | null; defaultOpen?: boolean; children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   const listId = useId();
@@ -293,8 +217,9 @@ function FoldedWork({ items, durationMs, defaultOpen = false, children }: {
   return (
     <div>
       <button type="button" aria-expanded={open} aria-controls={listId} onClick={() => setOpen(!open)}
-        title={tools ? `${tools} verktøytrinn` : undefined}
+        title={[agent?.label, tools ? `${tools} verktøytrinn` : ""].filter(Boolean).join(" · ") || undefined}
         className="flex w-full items-center gap-1.5 border-b border-border pb-2 text-left text-[0.8125rem] text-muted hover:text-foreground">
+        {agent && <TurnMark agent={agent} />}
         <span>{formatWorkedFor(durationMs)}</span>
         <ChevronRight size={13} aria-hidden="true" className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
       </button>
@@ -309,6 +234,21 @@ function modelName(agents: AgentStatus[], agentId: string, modelId: string | nul
   return modelId ? `${agent?.name ?? agentId} · ${model?.name ?? modelId}` : agent?.name ?? agentId;
 }
 
+/**
+ * Which agent and model answered each turn. A turn starts with the thread's agent (or the agent
+ * a later fallback switched away from) and ends with the agent of the last switch inside it.
+ */
+export function turnAgents(items: readonly TimelineItem[], agentId: string | null, modelId: string | null) {
+  const switches = items.filter((item): item is Extract<TimelineItem, { type: "model_switch" }> => item.type === "model_switch");
+  let current = switches[0] ? { agentId: switches[0].previousAgentId, modelId: switches[0].previousModelId } : agentId ? { agentId, modelId } : null;
+  const byTurn = new Map<string, { agentId: string; modelId: string | null }>();
+  for (const item of items) {
+    if (item.type === "model_switch") current = { agentId: item.agentId, modelId: item.modelId };
+    if (item.turnId !== null && current) byTurn.set(item.turnId, current);
+  }
+  return byTurn;
+}
+
 interface TimelineProps {
   className?: string;
   /** Opens the diff in the Git panel. */
@@ -316,7 +256,14 @@ interface TimelineProps {
 }
 
 export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
-  const { timeline, threadId, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences } = useAppStore();
+  const { timeline, threadId, thread, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences } = useAppStore();
+  const answeredBy = useMemo(() => turnAgents(timeline, thread?.agentId ?? null, thread?.modelId ?? null),
+    [timeline, thread?.agentId, thread?.modelId]);
+  function agentFor(turnId: string | null): TurnAgent | null {
+    const entry = turnId === null ? undefined : answeredBy.get(turnId);
+    const agent = entry && agents.find(({ id }) => id === entry.agentId);
+    return agent && agent.brand !== "demo" ? { brand: agent.brand, label: modelName(agents, entry.agentId, entry.modelId) } : null;
+  }
   const latestTurn = timeline.findLast(({ turnId }) => turnId !== null)?.turnId ?? null;
   const approval = getPendingApproval(timeline);
   const scroller = useRef<HTMLDivElement>(null);
@@ -379,7 +326,7 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
               const label = step.status === "completed" ? "Ferdig" : inProgress ? "Pågår" : step.status === "in_progress" ? "Avbrutt" : "Venter";
               return <li key={index} className="flex items-start gap-2 text-sm [overflow-wrap:anywhere]">
                 <Icon size={14} aria-hidden="true" className={`mt-1 shrink-0 ${step.status === "completed" ? "text-success" : step.status === "pending" ? "text-faint" : "text-accent-fg"} ${inProgress ? "motion-safe:animate-spin" : ""}`} />
-                <span className={step.status === "completed" ? "text-muted" : ""}><span className="sr-only">{label}. </span>{inline(step.text)}</span>
+                <span className={step.status === "completed" ? "text-muted" : ""}><span className="sr-only">{label}. </span>{renderInline(step.text)}</span>
               </li>;
             })}
           </ul>
@@ -416,14 +363,22 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
             const live = running && turnId !== null && turnId === latestTurn;
             const { visible, folded, diffs, durationMs } = foldTurn(items, live || turnId === null);
             const rows = rowsFor(visible);
+            const agent = live || turnId === null ? null : agentFor(turnId);
             const foldAt = Math.max(0, rows.findIndex((row) => !("item" in row && row.item.type === "user")));
             const fold = folded.length > 0 && (
-              <FoldedWork key={`folded-${preferences.autoFoldWork}`} items={folded} durationMs={durationMs} defaultOpen={!preferences.autoFoldWork}>
+              <FoldedWork key={`folded-${preferences.autoFoldWork}`} items={folded} durationMs={durationMs} agent={agent}
+                defaultOpen={!preferences.autoFoldWork}>
                 {rowsFor(folded).map((row) => renderRow(row, true))}
               </FoldedWork>
             );
             const nodes = rows.map((row) => renderRow(row));
             if (fold) nodes.splice(rows.some((row) => !("item" in row && row.item.type === "user")) ? foldAt : rows.length, 0, fold);
+            // Without a fold, a finished answer gets a quiet attribution line instead.
+            else if (agent && visible.some((item) => item.type === "assistant")) nodes.push(
+              <p key="answered-by" className="flex items-center gap-1.5 text-[0.75rem] text-faint">
+                <TurnMark agent={{ ...agent, label: "" }} /><span className="truncate">{agent.label}</span>
+              </p>,
+            );
             return <div key={turnId ?? `loose-${items[0].id}-${index}`} className="space-y-4">
               {nodes}
               {diffs.length > 0 && <DiffSummary diffs={diffs} onOpenDiff={onOpenDiff} />}
