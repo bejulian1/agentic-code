@@ -23,6 +23,7 @@
   "dependencies": {
     "katex": "^0.16.47",
     "lucide-react": "^1.49.0",
+    "mermaid": "^12.4.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "ws": "^8.23.1"

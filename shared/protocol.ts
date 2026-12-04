@@ -296,6 +296,8 @@ export interface AppSettings {
   defaultReasoningEffort?: ReasoningEffort;
   defaultPermissionMode?: PermissionMode;
   autoFoldWork?: boolean;
+  /** Render LaTeX in messages with KaTeX. Off: $…$ and $$…$$ stay plain text. Default true. */
+  renderMath?: boolean;
   enterToSend?: boolean;
   notifyOnComplete?: boolean;
   autoSettleOnMerge?: boolean;

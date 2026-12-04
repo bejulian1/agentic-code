@@ -14,6 +14,7 @@ import { Timeline } from "./components/Timeline.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import { UsageView } from "./components/UsageView.tsx";
 import { WorkspaceGit } from "./components/WorkspaceGit.tsx";
+import type { GitPanelView } from "./components/GitPanel.tsx";
 import { useCompletionNotifier } from "./lib/notify.ts";
 import { useAppStore } from "./state/store.tsx";
 
@@ -31,6 +32,10 @@ export function App() {
   const [desktopSidebar, setDesktopSidebar] = useState(true);
   const [drawer, setDrawer] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
+  const [gitView, setGitView] = useState<{ view: GitPanelView; at: number }>({ view: "surfaces", at: 0 });
+  /** Opens the Git panel on a view; an open panel switches to it. */
+  const openGit = (view: GitPanelView) => { setGitView({ view, at: Date.now() }); setGitOpen(true); };
+  const toggleGit = () => gitOpen ? setGitOpen(false) : openGit("surfaces");
   const [usage, setUsage] = useState(false);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [toast, setToast] = useState<{ message: string; detail?: string; failed?: boolean } | null>(null);
@@ -141,7 +146,7 @@ export function App() {
       case "settings": return show({ kind: "settings" });
       case "setup": return show({ kind: "setup" });
       case "usage": return openUsage();
-      case "git-panel": return project ? setGitOpen(!gitOpen) : show({ kind: "add" });
+      case "git-panel": return project ? toggleGit() : show({ kind: "add" });
       case "toggle-theme": {
         const dark = getComputedStyle(document.documentElement).colorScheme === "dark";
         void store.updateSettings({ theme: dark ? "light" : "dark" }).catch(reportError);
@@ -171,7 +176,7 @@ export function App() {
     }
   }
 
-  const git = project && <WorkspaceGit key={`${project.id}/${thread?.id ?? ""}`} project={project} notify={notify}
+  const git = project && <WorkspaceGit key={`${project.id}/${thread?.id ?? ""}`} project={project} notify={notify} viewRequest={gitView}
     onRunProjectAction={runProjectAction} runningActionId={runningActionId}
     onOpenWorktreeThread={async (worktree) => {
       await store.openWorktreeThread(worktree.path, worktree.branch);
@@ -197,11 +202,11 @@ export function App() {
       onNavigate={navigateWorkspace} onOpenUsage={openUsage} onAddProject={() => show({ kind: "add" })}
       onOpenSettings={() => show({ kind: "settings" })} onOpenSetup={() => show({ kind: "setup" })}
       onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })}
-      onToggleGitPanel={() => project ? setGitOpen(!gitOpen) : show({ kind: "add" })} gitPanelOpen={gitOpen} usageOpen={usage}
+      onToggleGitPanel={() => project ? toggleGit() : show({ kind: "add" })} gitPanelOpen={gitOpen} usageOpen={usage}
       onDeleteThread={t => show({ kind: "delete", id: t.id })} />
     <div className="flex min-w-0 flex-1 flex-col">
       <TopBar sidebarOpen={sidebarOpen} usageOpen={usage} onToggleSidebar={() => narrow ? setDrawer(!drawer) : setDesktopSidebar(!desktopSidebar)}
-        gitPanelOpen={gitOpen} onToggleGitPanel={() => setGitOpen(!gitOpen)}
+        gitPanelOpen={gitOpen} onToggleGitPanel={toggleGit}
         onRunProjectAction={runProjectAction} runningActionId={runningActionId}
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
         onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
@@ -212,11 +217,11 @@ export function App() {
             <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} onBack={navigateWorkspace} />
           </div> : <div className={thread ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
             <div className={thread ? "contents" : "my-auto w-full py-8"}>
-              {thread ? <Timeline onOpenDiff={project ? () => setGitOpen(true) : undefined} /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
+              {thread ? <Timeline onOpenDiff={project ? () => openGit("diff") : undefined} /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
                 onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
-                onOpenGitPanel={project ? () => setGitOpen(true) : undefined} />}
+                onOpenGitPanel={project ? () => openGit("diff") : undefined} />}
             </div>
           </div>}
         </main>

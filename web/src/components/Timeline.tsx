@@ -6,7 +6,7 @@ import {
 import type { AgentStatus, ApprovalResponse, TimelineItem } from "../../../shared/protocol.ts";
 import { getPendingApproval, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
-import { Markdown, renderInline } from "./RichMarkdown.tsx";
+import { Markdown, MarkdownSettings, renderInline } from "./RichMarkdown.tsx";
 
 type Approval = Extract<TimelineItem, { type: "approval" }>;
 type Step = Extract<TimelineItem, { type: "thinking" | "tool" }>;
@@ -326,7 +326,7 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
               const label = step.status === "completed" ? "Ferdig" : inProgress ? "Pågår" : step.status === "in_progress" ? "Avbrutt" : "Venter";
               return <li key={index} className="flex items-start gap-2 text-sm [overflow-wrap:anywhere]">
                 <Icon size={14} aria-hidden="true" className={`mt-1 shrink-0 ${step.status === "completed" ? "text-success" : step.status === "pending" ? "text-faint" : "text-accent-fg"} ${inProgress ? "motion-safe:animate-spin" : ""}`} />
-                <span className={step.status === "completed" ? "text-muted" : ""}><span className="sr-only">{label}. </span>{renderInline(step.text)}</span>
+                <span className={step.status === "completed" ? "text-muted" : ""}><span className="sr-only">{label}. </span>{renderInline(step.text, 0, true, preferences.renderMath)}</span>
               </li>;
             })}
           </ul>
@@ -357,6 +357,7 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
         follow.current = scrollHeight - scrollTop - clientHeight <= 80;
       }}>
+      <MarkdownSettings math={preferences.renderMath}>
       <div className="w-[100cqw]">
         <div className="mx-auto max-w-[808px] space-y-5 px-6 pt-10 pb-8 text-[0.875rem] leading-relaxed">
           {splitTurns(timeline).map(({ turnId, items }, index) => {
@@ -386,6 +387,7 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
           })}
         </div>
       </div>
+      </MarkdownSettings>
     </div>
   );
 }

@@ -25,6 +25,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   defaultReasoningEffort: DEFAULT_REASONING_EFFORT,
   defaultPermissionMode: "ask",
   autoFoldWork: true,
+  renderMath: true,
   enterToSend: true,
   notifyOnComplete: false,
   autoSettleOnMerge: false,

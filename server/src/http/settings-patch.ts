@@ -5,7 +5,7 @@ import type { AgentRuntimeConfig, AppSettings, CustomAgentDefinition, CustomGitH
 import { isAgentId } from "../agents.ts";
 import { AppError, asRecord } from "../store-types.ts";
 
-const booleanFields = ["sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "enterToSend",
+const booleanFields = ["sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "renderMath", "enterToSend",
   "notifyOnComplete", "autoSettleOnMerge"] as const;
 const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
   "density", "fontSize", "defaultReasoningEffort", "defaultPermissionMode", "defaultEditor", "worktreePrefix", "agentConfigs", "customAgents",

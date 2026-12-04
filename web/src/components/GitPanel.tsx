@@ -1,10 +1,11 @@
-import { useEffect, useId, useMemo, useState } from "react";
-import type { FormEvent, ReactNode } from "react";
-import { ArrowDown, ArrowUp, Check, ChevronRight, Code2, Copy, ExternalLink, FileCode, FileDiff as FileDiffIcon, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, LayoutPanelTop, Link2, Minus, Monitor, Play, Plus, RefreshCw, SquarePen, Unlink } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Code2, Copy, ExternalLink, FileCode, FileDiff as FileDiffIcon, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, LayoutGrid, LayoutPanelTop, Link2, Minus, Monitor, Play, Plus, RefreshCw, SquarePen, SquareTerminal, Unlink, type LucideIcon } from "lucide-react";
 import type { CustomGitHostConfig, GitHostCatalogEntry } from "../../../shared/git-hosts.ts";
 import type { GitDiff, GitStatusSummary, GitWorktree, ProjectAction, Thread } from "../../../shared/protocol.ts";
 import { EDITOR_OPTIONS, editorLink, editorShellCommand, openInEditorLabel, type EditorId } from "../lib/settings-compat.ts";
 import { useAppStore } from "../state/store.tsx";
+import { FileTypeIcon } from "./FileTypeIcon.tsx";
 import { describeReview } from "./LinkReviewModal.tsx";
 import {
   BrandBadge, actionError, buttonClass, cardClass, detailClass, errorClass, inputClass,
@@ -103,7 +104,64 @@ export function numberedDiff(patch: string) {
   });
 }
 
-const gitViews = [["workspace", "Arbeidsområde", LayoutPanelTop], ["diff", "Diff", FileDiffIcon]] as const;
+const gitViews = [
+  ["surfaces", "Åpne en flate", LayoutGrid], ["workspace", "Arbeidsområde", LayoutPanelTop], ["diff", "Diff", FileDiffIcon],
+] as const;
+
+export type GitPanelView = typeof gitViews[number][0];
+export type GitSurfaceId = "workspace" | "diff" | "commit" | "worktrees" | "scripts" | "review";
+
+export interface GitSurface {
+  id: GitSurfaceId;
+  label: string;
+  /** Single-letter shortcut while the launcher is shown. */
+  shortcut: string;
+  Icon: LucideIcon;
+  disabled: boolean;
+  /** Why the surface is unavailable, or what it opens. */
+  hint: string;
+}
+
+/** The surfaces the panel can open, muted when the active project or thread cannot use them. */
+export function gitSurfaces({ isRepo, hasThread, actionCount, linkedReview }: {
+  isRepo: boolean; hasThread: boolean; actionCount: number; linkedReview: boolean;
+}): GitSurface[] {
+  const noRepo = "Arbeidsområdet har ikke et Git-repo.";
+  return [
+    { id: "workspace", label: "Arbeidsområde", shortcut: "W", Icon: LayoutPanelTop, disabled: false, hint: "Mappe, editor og prosjekthandlinger" },
+    { id: "diff", label: "Diff", shortcut: "D", Icon: FileDiffIcon, disabled: !isRepo, hint: isRepo ? "Endrede filer linje for linje" : noRepo },
+    { id: "commit", label: "Endringer & commit", shortcut: "C", Icon: GitCommitHorizontal, disabled: !isRepo,
+      hint: isRepo ? "Skriv commit-melding og push" : noRepo },
+    { id: "worktrees", label: "Arbeidstrær", shortcut: "T", Icon: FolderGit2, disabled: !isRepo, hint: isRepo ? "Grener i egne mapper" : noRepo },
+    { id: "scripts", label: "Prosjektskript", shortcut: "S", Icon: SquareTerminal, disabled: actionCount === 0,
+      hint: actionCount ? `${actionCount} ${actionCount === 1 ? "handling" : "handlinger"}` : "Ingen prosjekthandlinger er satt opp." },
+    { id: "review", label: "Knytt til PR/MR", shortcut: "P", Icon: GitPullRequest, disabled: !isRepo || !hasThread,
+      hint: !isRepo ? noRepo : !hasThread ? "Åpne en tråd først." : linkedReview ? "Vis den tilknyttede gjennomgangen" : "Lim inn en lenke til en PR eller MR" },
+  ];
+}
+
+/** «Åpne en flate»: a calm, centred list of surfaces with single-letter keycaps. */
+export function SurfaceLauncher({ surfaces, onOpen }: { surfaces: readonly GitSurface[]; onOpen: (id: GitSurfaceId) => void }) {
+  const titleId = useId();
+  return (
+    <section className="t3-surface-launcher" aria-labelledby={titleId}>
+      <h3 id={titleId} className="t3-surface-title">Åpne en flate</h3>
+      <ul className="t3-surface-list">
+        {surfaces.map(({ id, label, shortcut, Icon, disabled, hint }) => (
+          <li key={id}>
+            <button type="button" className="t3-surface-item" data-surface={id} disabled={disabled} title={hint}
+              aria-keyshortcuts={shortcut} aria-describedby={disabled ? `${titleId}-${id}` : undefined} onClick={() => onOpen(id)}>
+              <Icon size={16} strokeWidth={1.75} aria-hidden="true" />
+              <span className="t3-surface-label">{label}</span>
+              <kbd aria-hidden="true">{shortcut}</kbd>
+            </button>
+            {disabled && <span id={`${titleId}-${id}`} className="sr-only">{hint}</span>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
 
 type ChangeScope = "staged" | "unstaged" | "untracked";
 
@@ -127,6 +185,8 @@ export interface GitPanelProps {
   onUnlinkReview: () => ActionResult;
   onLoadFileDiff?: (path: string, scope: ChangeScope) => string | Promise<string>;
   renderGitHostIcon?: RenderGitHostIcon;
+  /** The view to show; a new `at` switches an open panel to it. */
+  viewRequest?: { view: GitPanelView; at: number };
 }
 
 const sections = [
@@ -136,13 +196,16 @@ const sections = [
 export function GitPanel({
   gitStatus, thread, diff, loading, gitHosts, customGitHosts, onRefresh, onStage, onUnstage, onCommit,
   onCreateWorktree, onOpenWorktreeThread, onRunProjectAction, actions, runningActionId,
-  onOpenLinkReview, onUnlinkReview, onLoadFileDiff, renderGitHostIcon,
+  onOpenLinkReview, onUnlinkReview, onLoadFileDiff, renderGitHostIcon, viewRequest,
 }: GitPanelProps) {
   const { project, preferences } = useAppStore();
   const editor = preferences.defaultEditor;
   const editorName = EDITOR_OPTIONS.find(([id]) => id === editor)?.[1] ?? "VS Code";
   const [expandedFiles, setExpandedFiles] = useState<Set<string>>(() => new Set());
-  const [view, setView] = useState<typeof gitViews[number][0]>(gitStatus?.isRepo === false ? "workspace" : "diff");
+  const [view, setView] = useState<GitPanelView>(viewRequest?.view ?? (gitStatus?.isRepo === false ? "workspace" : "diff"));
+  const [commitOpen, setCommitOpen] = useState(false);
+  const [focusTarget, setFocusTarget] = useState<string | null>(null);
+  const panel = useRef<HTMLElement>(null);
   const [copyStatus, setCopyStatus] = useState("");
   const [message, setMessage] = useState("");
   const [branch, setBranch] = useState("");
@@ -164,6 +227,55 @@ export function GitPanel({
     totals: diffStats(`${staged}\n${unstaged}`),
   }), [staged, unstaged]);
   const configuredPush = actions.find(({ command }) => command.trim() === "git push");
+  const surfaces = gitSurfaces({ isRepo: !!gitStatus?.isRepo, hasThread: !!thread, actionCount: actions.length, linkedReview: !!review });
+
+  useEffect(() => {
+    if (viewRequest) setView(viewRequest.view);
+  }, [viewRequest?.at]);
+
+  useEffect(() => {
+    if (!focusTarget) return;
+    const target = panel.current?.querySelector<HTMLElement>(`[data-surface-target="${focusTarget}"]`);
+    target?.scrollIntoView({ block: "nearest" });
+    (target?.matches("button, summary, a") ? target : target?.querySelector<HTMLElement>("button:not(:disabled), summary, a") ?? target)?.focus();
+    setFocusTarget(null);
+  }, [focusTarget, view]);
+
+  function openSurface(id: GitSurfaceId) {
+    const surface = surfaces.find((item) => item.id === id);
+    if (!surface || surface.disabled) return;
+    if (id === "diff") { setView("diff"); return; }
+    if (id === "review" && !review) { onOpenLinkReview(); return; }
+    setView("workspace");
+    if (id === "commit") setCommitOpen(true);
+    setFocusTarget(id);
+  }
+
+  // While the launcher shows, W/D/C/T/S/P open a surface unless the user is typing somewhere.
+  useEffect(() => {
+    if (view !== "surfaces") return;
+    function onKey(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+      const target = event.target instanceof HTMLElement ? event.target : null;
+      if (target && target !== document.body && !panel.current?.contains(target)) return;
+      if (target?.closest("input, textarea, select, [contenteditable='true']") || document.querySelector("dialog[open], [aria-modal='true']")) return;
+      const surface = surfaces.find(({ shortcut }) => shortcut.toLowerCase() === event.key.toLowerCase());
+      if (!surface || surface.disabled) return;
+      event.preventDefault();
+      openSurface(surface.id);
+    }
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  });
+
+  function onLauncherArrows(event: ReactKeyboardEvent<HTMLElement>) {
+    if (view !== "surfaces" || (event.key !== "ArrowDown" && event.key !== "ArrowUp")) return;
+    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>(".t3-surface-item:not(:disabled)")];
+    if (!items.length) return;
+    event.preventDefault();
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    items[(at + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+  }
 
   function toggleFile(key: string) {
     setExpandedFiles((previous) => {
@@ -203,7 +315,7 @@ export function GitPanel({
   }
 
   return (
-    <aside aria-label="Git-panel" className="t3-git-panel" data-view={view}>
+    <aside ref={panel} aria-label="Git-panel" className="t3-git-panel" data-view={view} onKeyDown={onLauncherArrows}>
       <header className="t3-git-header">
         <div className="t3-panel-actions">
           {diff && view === "diff" && <DiffStats {...diffs.totals} />}
@@ -220,6 +332,7 @@ export function GitPanel({
       <div className="t3-git-body">
         {error && <p role="alert" className={errorClass}>{error}</p>}
         {copyStatus && <p className="t3-muted" role="status">{copyStatus}</p>}
+        {view === "surfaces" && <SurfaceLauncher surfaces={surfaces} onOpen={openSurface} />}
         {view === "diff" && (
           <>
             {!gitStatus && <p className="t3-empty" role="status">{loading ? "Laster Git-status…" : "Git-status er ikke tilgjengelig."}</p>}
@@ -245,7 +358,7 @@ export function GitPanel({
                               <button type="button" aria-expanded={expanded} aria-controls={expanded ? diffId : undefined}
                                 className="t3-diff-toggle" onClick={() => toggleFile(key)}>
                                 <ChevronRight size={14} aria-hidden="true" />
-                                <FileCode size={15} aria-hidden="true" />
+                                <FileTypeIcon name={path} size={15} fallback={<FileCode size={15} aria-hidden="true" />} />
                                 <span title={path}>{path}</span>
                                 {patch && <DiffStats {...diffStats(patch)} />}
                               </button>
@@ -270,7 +383,7 @@ export function GitPanel({
         )}
 
         {view === "workspace" && <div className="t3-workspace-card">
-          <section aria-label="Miljø">
+          <section aria-label="Miljø" data-surface-target="workspace">
             <div className="t3-workspace-row">
               <Monitor size={15} aria-hidden="true" />
               <span className="t3-workspace-row-label t3-muted" title={activePath}>{project?.name ?? "Prosjektmappe"}</span>
@@ -291,7 +404,7 @@ export function GitPanel({
               <p className="t3-muted t3-workspace-path" title={activePath}>{activePath}</p>
             </details>}
             {actions.length > 0 && (
-              <ul className="t3-workspace-action-list" aria-label="Prosjekthandlinger">
+              <ul className="t3-workspace-action-list" aria-label="Prosjekthandlinger" data-surface-target="scripts">
                 {actions.map((action) => (
                   <li key={action.id}>
                     <button type="button" className="t3-workspace-files" disabled={busy || runningActionId !== null}
@@ -321,7 +434,7 @@ export function GitPanel({
                 </span>}
               </div>
               {review && reviewHost ? (
-                <div className="t3-workspace-review">
+                <div className="t3-workspace-review" data-surface-target="review">
                   <div className="t3-workspace-row">
                     <GitPullRequest size={15} aria-hidden="true" className="t3-review-icon" />
                     <ExternalGitLink url={review.url} className="t3-workspace-row-label t3-remote-link">
@@ -348,7 +461,8 @@ export function GitPanel({
                 {diff && <DiffStats {...diffs.totals} />}
                 <ChevronRight size={14} aria-hidden="true" />
               </button>
-              <details className="t3-workspace-disclosure">
+              <details className="t3-workspace-disclosure" data-surface-target="commit" open={commitOpen}
+                onToggle={(event) => setCommitOpen(event.currentTarget.open)}>
                 <summary><GitCommitHorizontal size={15} aria-hidden="true" /> Commit og push</summary>
                 <form onSubmit={commit} className="t3-workspace-commit">
                   <label className="t3-field">Commit-melding
@@ -372,7 +486,7 @@ export function GitPanel({
           )}
 
           {gitStatus?.isRepo && (
-            <section aria-labelledby={`${id}-worktrees`}>
+            <section aria-labelledby={`${id}-worktrees`} data-surface-target="worktrees">
               <div className="t3-section-heading">
                 <h3 id={`${id}-worktrees`} className="t3-workspace-caption">Arbeidstrær · {gitStatus.worktrees.length}</h3>
                 <button type="button" className="t3-icon-button" aria-expanded={showWorktreeForm}

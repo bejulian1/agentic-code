@@ -13,6 +13,8 @@ import { AgentBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
 
 const narrowQuery = "(width < 860px)";
+/** Smaller, quieter icon triggers for the top chrome. */
+const quietButton = "inline-grid size-6.5 shrink-0 place-items-center rounded-md text-faint hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground focus-visible:outline-2 focus-visible:outline-ring";
 const iconButton = "inline-grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
 const sidebarSurface = "h-dvh w-[264px] max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-sidebar text-foreground";
 
@@ -187,7 +189,7 @@ export function ThreadCard({
     <li className="min-w-0 rounded-lg bg-raised px-1.5 py-1.5"><RenameField title={title} onDone={onRename} /></li>
   );
   return (
-    <li className={`group relative min-w-0 rounded-lg ${selected ? "bg-raised" : "hover:bg-hover focus-within:bg-hover"}`}
+    <li className={`group relative min-w-0 rounded-lg transition-colors ${selected ? "bg-raised" : "hover:bg-hover/70 focus-within:bg-hover/70"}`}
       onContextMenu={onOpenMenu && ((event) => {
         event.preventDefault();
         onOpenMenu(menuPoint(event), event.currentTarget.querySelector("button") ?? event.currentTarget);
@@ -638,17 +640,28 @@ export function Sidebar({
 
   const contents = (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-center gap-2 px-3 pt-3.5 pb-2.5">
-        <span className="grid size-6 shrink-0 place-items-center rounded-md bg-raised text-accent-fg">
-          <SquareTerminal size={14} aria-hidden="true" />
+      <div className="flex items-center gap-1.5 py-3 pr-2 pl-3.5">
+        <span className="grid size-5 shrink-0 place-items-center rounded-[5px] bg-raised text-accent-fg">
+          <SquareTerminal size={12} aria-hidden="true" />
         </span>
-        <span id="workspace-sidebar-title" className="flex-1 truncate text-[0.84375rem] font-semibold tracking-tight">Agentic Code</span>
-        {narrow && <button type="button" onClick={onClose} className={iconButton} aria-label="Lukk sidepanelet"><X size={16} aria-hidden="true" /></button>}
+        <span id="workspace-sidebar-title" className="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold tracking-tight">Agentic Code</span>
+        <div role="group" aria-label="Snarveier" className="flex shrink-0 items-center">
+          <button type="button" className={quietButton} title="Ny tråd (Alt+N)" aria-label="Ny tråd" aria-keyshortcuts="Alt+N"
+            onClick={() => act(() => { newThread(filterProject?.id); onNavigate(); }, false)}><SquarePen size={14} aria-hidden="true" /></button>
+          <button type="button" className={quietButton} title="Nytt prosjekt" aria-label="Nytt prosjekt"
+            onClick={() => act(onAddProject, false)}><FolderPlus size={14} aria-hidden="true" /></button>
+          <button type="button" className={quietButton} aria-pressed={groupByProject}
+            title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
+            onClick={() => { void updateSettings({ sidebarGroupByProject: !groupByProject }).catch(reportError); }}>
+            <ListTree size={14} aria-hidden="true" />
+          </button>
+          {narrow && <button type="button" onClick={onClose} className={quietButton} aria-label="Lukk sidepanelet"><X size={15} aria-hidden="true" /></button>}
+        </div>
       </div>
-      <div className="space-y-0.5 px-2">
-        <div className="flex items-center gap-0.5">
-          <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 text-muted hover:bg-hover focus-within:bg-hover focus-within:text-foreground">
-            <Search size={14} aria-hidden="true" className="shrink-0" />
+      <div className="space-y-1 px-2">
+        <div className="flex items-center">
+          <label className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-lg border border-border px-2.5 text-faint transition-colors hover:border-border-strong focus-within:border-border-strong focus-within:text-foreground">
+            <Search size={13} aria-hidden="true" className="shrink-0" />
             <input ref={search} type="search" value={query} placeholder="Søk" aria-label="Søk i tråder" spellCheck={false} autoComplete="off"
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
@@ -657,12 +670,8 @@ export function Sidebar({
               className="h-full min-w-0 flex-1 bg-transparent text-[0.8125rem] text-foreground placeholder:text-muted focus:outline-none [&::-webkit-search-cancel-button]:hidden" />
             <button type="button" onClick={() => act(onOpenCommandPalette, false)} tabIndex={-1}
               title="Hurtigsøk (Ctrl+K)" aria-keyshortcuts="Control+k Meta+k"
-              className="shrink-0 rounded border border-border px-1 font-sans text-[0.65625rem] text-faint hover:text-foreground">Ctrl K</button>
+              className="shrink-0 rounded bg-hover px-1 font-sans text-[0.625rem] leading-4 text-faint hover:text-foreground">Ctrl K</button>
           </label>
-          <button type="button" className={iconButton} title="Nytt prosjekt" aria-label="Nytt prosjekt"
-            onClick={() => act(onAddProject, false)}><FolderPlus size={15} aria-hidden="true" /></button>
-          <button type="button" className={iconButton} title="Ny tråd (Alt+N)" aria-label="Ny tråd" aria-keyshortcuts="Alt+N"
-            onClick={() => act(() => { newThread(filterProject?.id); onNavigate(); }, false)}><SquarePen size={15} aria-hidden="true" /></button>
         </div>
         <div className="flex items-center gap-0.5">
           <div ref={filterMenu} className="relative min-w-0 flex-1" data-shortcut-scope=""
@@ -674,10 +683,10 @@ export function Sidebar({
               filterMenu.current?.querySelector<HTMLButtonElement>("button")?.focus();
             }}>
             <button type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(!menuOpen)}
-              className="flex h-8 w-full min-w-0 items-center gap-2 rounded-md px-2 text-left text-[0.8125rem] text-muted hover:bg-hover hover:text-foreground aria-expanded:bg-hover">
-              {filterProject ? <ProjectIcon project={filterProject} size={14} /> : <Folder size={14} aria-hidden="true" className="shrink-0" />}
+              className="flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-2.5 text-left text-[0.75rem] text-faint hover:bg-hover/60 hover:text-foreground aria-expanded:bg-hover/60">
+              {filterProject ? <ProjectIcon project={filterProject} size={13} /> : <Folder size={13} aria-hidden="true" className="shrink-0" />}
               <span className={`min-w-0 flex-1 truncate ${filterProject ? "text-foreground" : ""}`}>{filterProject?.name ?? "Alle prosjekter"}</span>
-              <ChevronDown size={13} aria-hidden="true" className="shrink-0 text-faint" />
+              <ChevronDown size={12} aria-hidden="true" className="shrink-0 text-faint" />
             </button>
             {menuOpen && (
               <div id={menuId} data-overflow="" role="group" aria-label="Velg prosjekt"
@@ -710,14 +719,9 @@ export function Sidebar({
               </div>
             )}
           </div>
-          <button type="button" className={iconButton} aria-pressed={groupByProject}
-            title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
-            onClick={() => { void updateSettings({ sidebarGroupByProject: !groupByProject }).catch(reportError); }}>
-            <ListTree size={15} aria-hidden="true" />
-          </button>
         </div>
       </div>
-      <nav aria-label="Innboks" className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
+      <nav aria-label="Innboks" className="mt-1 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
         {groupByProject ? <>
           {grouped}
           {!visibleProjects.length && <p className="px-2.5 py-2 text-xs text-muted">Ingen prosjekter ennå.</p>}

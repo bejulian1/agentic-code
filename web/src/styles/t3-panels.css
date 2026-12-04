@@ -681,6 +681,49 @@
 .t3-view-toggles .t3-icon-button { width: 1.8rem; height: 1.8rem; }
 .t3-view-toggles .t3-icon-button[aria-pressed="true"] { background: var(--selected); color: var(--t3-active); }
 
+/*
+ * «Åpne en flate»: a calm centred list, no cards or heavy borders. Each row is a 16 px glyph,
+ * a medium label and a quiet keycap on the right; unavailable surfaces fade back.
+ */
+.t3-git-panel[data-view="surfaces"] { background: var(--bg); }
+.t3-git-panel[data-view="surfaces"] .t3-git-header { background: var(--bg); border-bottom: 0; }
+.t3-git-panel[data-view="surfaces"] .t3-git-body { min-height: calc(100% - 3.2rem); align-content: center; padding-block: 1.5rem 3rem; }
+.t3-surface-launcher { display: grid; justify-items: center; gap: 1.1rem; width: 100%; max-width: 19rem; margin-inline: auto; }
+.t3-surface-title { font-size: .9375rem !important; font-weight: 500 !important; letter-spacing: -.005em; color: var(--text); }
+.t3-surface-list { display: grid; gap: .2rem; width: 100%; }
+.t3-surface-item {
+  display: grid;
+  grid-template-columns: 1rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .8rem;
+  width: 100%;
+  min-height: 2.35rem;
+  padding: .3rem .4rem .3rem .55rem;
+  border-radius: .55rem;
+  color: var(--text);
+  text-align: left;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+.t3-surface-item > svg { color: var(--text); opacity: .92; }
+.t3-surface-label { overflow: hidden; font-size: .875rem; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.t3-surface-item kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 1.45rem;
+  height: 1.45rem;
+  padding-inline: .3rem;
+  border-radius: .35rem;
+  background: var(--hover);
+  color: var(--muted);
+  font: 500 .75rem var(--font-sans);
+}
+.t3-surface-item:not(:disabled):hover { background: var(--hover); }
+.t3-surface-item:not(:disabled):hover kbd { color: var(--text); }
+.t3-surface-item:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.t3-surface-item:disabled { cursor: default; color: var(--faint); opacity: .55; }
+.t3-surface-item:disabled > svg { color: var(--faint); }
+.t3-surface-item:disabled kbd { background: transparent; box-shadow: inset 0 0 0 1px var(--border); }
+
 /* Arbeidsområde: a floating rounded card with hairline-separated sections, as in T3 Code. */
 .t3-git-panel[data-view="workspace"] { background: var(--bg); border-left: 0; }
 .t3-git-panel[data-view="workspace"] .t3-git-header { background: var(--bg); border-bottom: 0; padding: .55rem .75rem .15rem; }

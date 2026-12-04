@@ -40,6 +40,7 @@ export interface PreferenceFields {
   defaultReasoningEffort: ReasoningEffort;
   defaultPermissionMode: PermissionMode;
   autoFoldWork: boolean;
+  renderMath: boolean;
   enterToSend: boolean;
   notifyOnComplete: boolean;
   autoSettleOnMerge: boolean;
@@ -106,6 +107,7 @@ export const PREFERENCE_DEFAULTS: PreferenceFields = {
   defaultReasoningEffort: "high",
   defaultPermissionMode: "ask",
   autoFoldWork: true,
+  renderMath: true,
   enterToSend: true,
   notifyOnComplete: false,
   autoSettleOnMerge: false,
@@ -126,6 +128,7 @@ export function resolvePreferences(settings: Partial<ExtendedSettings> | null | 
     defaultReasoningEffort: oneOf(["low", "medium", "high", "xhigh", "max"], s.defaultReasoningEffort, d.defaultReasoningEffort),
     defaultPermissionMode: oneOf(["ask", "auto", "full"], s.defaultPermissionMode, d.defaultPermissionMode),
     autoFoldWork: typeof s.autoFoldWork === "boolean" ? s.autoFoldWork : d.autoFoldWork,
+    renderMath: typeof s.renderMath === "boolean" ? s.renderMath : d.renderMath,
     enterToSend: typeof s.enterToSend === "boolean" ? s.enterToSend : d.enterToSend,
     notifyOnComplete: typeof s.notifyOnComplete === "boolean" ? s.notifyOnComplete : d.notifyOnComplete,
     autoSettleOnMerge: typeof s.autoSettleOnMerge === "boolean" ? s.autoSettleOnMerge : d.autoSettleOnMerge,
@@ -364,8 +367,8 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
     "Grupper tråder etter prosjekt", "Flytt aktive tråder til «Arbeider»-seksjonen", "Standard tillatelsesnivå",
     "Start nye tråder i planmodus", "Varsel når et svar er ferdig", "Ferdigstill tråder automatisk",
   ], keywords: "innboks sidepanel tillatelse planmodus varsel lyd notifikasjon arkiver" },
-  { id: "appearance", group: "App", label: "Utseende", settings: ["Tema", "Tetthet", "Skriftstørrelse", "Komponiststil"],
-    keywords: "mørkt lyst system kompakt komfortabel romslig font skrift skrivefelt" },
+  { id: "appearance", group: "App", label: "Utseende", settings: ["Tema", "Tetthet", "Skriftstørrelse", "Komponiststil", "Vis matematikk (LaTeX)"],
+    keywords: "mørkt lyst system kompakt komfortabel romslig font skrift skrivefelt matematikk latex katex formler" },
   { id: "chat", group: "App", label: "Chat og tidslinje", settings: [
     "Standard tenkeinnsats", "Fold arbeidssteg automatisk", "Enter sender melding",
   ], keywords: "resonnering effort jobbet tidslinje ctrl enter send" },

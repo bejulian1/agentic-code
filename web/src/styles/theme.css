@@ -230,7 +230,8 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
     border-radius: 0.3rem; background: var(--inline-code-bg); padding: 0.08rem 0.32rem;
     font-family: var(--font-mono); font-size: 0.84em; color: var(--text); box-decoration-break: clone; -webkit-box-decoration-break: clone;
   }
-  .md-code-path { box-shadow: inset 0 0 0 1px var(--border); }
+  /* The file mark and the path stay together on one line. */
+  .md-code-path { box-shadow: inset 0 0 0 1px var(--border); white-space: nowrap; }
   .md-code-path-icon { display: inline-block; vertical-align: -0.1em; margin-right: 0.3em; color: var(--syn-function); }
 
   .md-codeblock { overflow: hidden; border: 1px solid var(--border); border-radius: 0.7rem; background: var(--code-bg); }
@@ -252,6 +253,25 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
   .md-pre { overflow-x: auto; padding: 0.75rem 0.9rem; font-family: var(--font-mono); font-size: 0.78125rem; line-height: 1.6; tab-size: 2; color: var(--text); }
   .md-pre code { font-family: inherit; }
   .md-preview { display: block; width: 100%; border: 0; background: light-dark(#ffffff, #111114); color-scheme: normal; }
+
+  /* File-type marks keep their own hue; the 16-unit glyph sits on the text's x-height. */
+  .file-type-icon { display: inline-block; vertical-align: -0.15em; }
+  .md-code-path-type { margin-right: 0.3em; }
+
+  /* Mermaid: the diagram sits centred on the code surface and scrolls sideways when wide. */
+  .md-mermaid {
+    display: flex; justify-content: center; overflow-x: auto; padding: 1rem 0.9rem;
+    background: light-dark(#ffffff, #111114); scrollbar-width: thin;
+  }
+  .md-mermaid svg { max-width: 100%; height: auto; }
+  .md-mermaid-loading { min-height: 6rem; align-items: center; font-size: 0.78125rem; color: var(--faint); }
+  .md-mermaid-error .md-pre { border-top: 1px solid var(--border); }
+  .md-mermaid-note {
+    display: flex; align-items: flex-start; gap: 0.45rem; padding: 0.55rem 0.9rem; font-size: 0.78125rem; color: var(--muted);
+  }
+  .md-mermaid-note > svg { flex: none; margin-top: 0.18rem; color: var(--warning); }
+  .md-mermaid-note strong { font-weight: 600; color: var(--text); }
+  .md-mermaid-detail { overflow-wrap: anywhere; }
 
   .tok-keyword { color: var(--syn-keyword); }
   .tok-string { color: var(--syn-string); }

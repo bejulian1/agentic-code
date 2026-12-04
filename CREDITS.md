@@ -38,11 +38,18 @@ Agentic Code was built with AI coding agents working under the author's directio
 |---|---|
 | **Claude Opus 5.5** (Anthropic) | The rich Markdown renderer: GFM tables, task lists, GitHub-style callouts, KaTeX maths, host-aware links and Git reference pills, a dependency-free syntax highlighter, copy buttons and the sandboxed HTML/SVG preview. Official marks in the ACP registry list (including Amp) and the quiet agent mark on finished turns. Tests and a dark and light check in headless Chrome. |
 
+### Mermaid, file-type icons and the surface launcher
+
+| Model | Contribution |
+|---|---|
+| **Claude Opus 5.5** (Anthropic) | Mermaid diagrams loaded on first use with a *Diagram \| Kode* toggle and a calm fallback for invalid syntax, block-level memoisation for streaming answers, the *Vis matematikk (LaTeX)* setting, theme variables in the sandboxed preview, local file-type icons for code blocks, file chips and diffs, the calmer sidebar top and the *Åpne en flate* launcher in the right panel. Tests and a dark and light check in headless Chrome. |
+
 ## Upstream
 
 - The Git host parser is adapted from [Agentic Desktop](https://github.com/bejulian1/agentic-desktop), the author's MIT-licensed desktop app.
 - Agent marks come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT, © LobeHub) and the official Augment Code favicon. Git host marks come from [Simple Icons](https://simpleicons.org) (CC0-1.0) and the official [Forgejo logo](https://codeberg.org/forgejo/meta/src/branch/readme/branding) (CC BY-SA 4.0). All are bundled locally in `web/src/components/brand-marks.ts`. The app makes no CDN requests for them.
 - Maths is rendered with [KaTeX](https://katex.org) (MIT, © Khan Academy and contributors). Its stylesheet and fonts are bundled locally, so rendering makes no CDN requests. The Amp mark also comes from @lobehub/icons.
+- Diagrams are drawn with [Mermaid](https://mermaid.js.org) (MIT), bundled locally and loaded on first use. File-type icons are drawn locally in `web/src/components/FileTypeIcon.tsx`, with colours inspired by [Catppuccin](https://catppuccin.com) and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). No icon files are copied from them.
 - Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.

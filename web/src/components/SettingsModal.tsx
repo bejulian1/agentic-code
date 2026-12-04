@@ -290,6 +290,9 @@ function SettingsContent({
                 options={[["compact", "Kompakt"], ["roomy", "Romslig"]]}
                 onChange={(composerStyle) => void save({ composerStyle })} />
             </SettingRow>
+            <SwitchRow label="Vis matematikk (LaTeX)" checked={preferences.renderMath} disabled={busy}
+              detail="Rendrer LaTeX-formler med KaTeX direkte i meldinger."
+              onChange={(renderMath) => void save({ renderMath })} />
           </SettingsCard>
         </div>
       );

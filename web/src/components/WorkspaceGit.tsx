@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import type { GitDiff, GitWorktree, Project } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
-import { GitPanel } from "./GitPanel.tsx";
+import { GitPanel, type GitPanelView } from "./GitPanel.tsx";
 import { GitHostBrandIcon } from "./BrandIcons.tsx";
 
-export function WorkspaceGit({ project, onLinkReview, notify, onRunProjectAction, runningActionId, onOpenWorktreeThread }: {
+export function WorkspaceGit({ project, onLinkReview, notify, onRunProjectAction, runningActionId, onOpenWorktreeThread, viewRequest }: {
   project: Project; onLinkReview: () => void; notify: (message: string) => void;
+  viewRequest?: { view: GitPanelView; at: number };
   onRunProjectAction: (id: string) => Promise<void>;
   runningActionId: string | null;
   onOpenWorktreeThread: (worktree: GitWorktree) => Promise<void>;
@@ -38,7 +39,7 @@ export function WorkspaceGit({ project, onLinkReview, notify, onRunProjectAction
   }
 
   return <GitPanel gitStatus={gitStatus} diff={diff} thread={thread} gitHosts={data?.gitHosts}
-    actions={project.actions} runningActionId={runningActionId} onRunProjectAction={onRunProjectAction}
+    actions={project.actions} runningActionId={runningActionId} onRunProjectAction={onRunProjectAction} viewRequest={viewRequest}
     onOpenWorktreeThread={onOpenWorktreeThread}
     customGitHosts={settings.customGitHosts} renderGitHostIcon={(icon, size) => <GitHostBrandIcon icon={icon} size={size} />}
     onRefresh={refreshGit} onStage={path => stage(path, "stage")} onUnstage={path => stage(path, "unstage")}

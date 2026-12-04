@@ -1,19 +1,66 @@
 // Markdown for assistant and user messages: GFM tables, task lists, callouts, KaTeX maths,
-// host-aware links and code blocks with colours, copy and a sandboxed HTML/SVG preview.
-// Message text is untrusted. It is only ever rendered as React text, except KaTeX output
-// (rendered with trust: false) and the bundled brand marks.
-import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+// Mermaid diagrams, host-aware links and code blocks with colours, copy and a sandboxed
+// HTML/SVG preview. Message text is untrusted. It is only ever rendered as React text, except
+// KaTeX output (rendered with trust: false), Mermaid SVG (securityLevel "strict", sanitised by
+// Mermaid) and the bundled brand and file-type marks.
+import {
+  createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode,
+} from "react";
 import katex from "katex";
 import {
   BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText,
   Image, Info, Lightbulb, Mail, MessageSquareWarning, OctagonAlert, Package, Palette, Server, Shapes, Sigma, Terminal,
-  TriangleAlert, type LucideIcon,
+  TriangleAlert, Workflow, type LucideIcon,
 } from "lucide-react";
 import { highlight, languageLabel, normalizeLanguage } from "../lib/highlight.ts";
 import { classifyLink, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, type LinkInfo } from "../lib/links.ts";
+import { cachedMermaid, isMermaidLanguage, renderMermaid, type MermaidResult } from "../lib/mermaid.ts";
 import { GitHostBrandIcon } from "./BrandIcons.tsx";
+import { FileTypeIcon } from "./FileTypeIcon.tsx";
 
 if (import.meta.env) void import("katex/dist/katex.min.css");
+
+/* ------------------------------------------------------------------ settings */
+
+export interface MarkdownOptions {
+  /** Render $…$, $$…$$, \(…\) and \[…\] with KaTeX. Off: the dollar signs stay plain text. */
+  math: boolean;
+}
+
+const defaultOptions: MarkdownOptions = { math: true };
+const MarkdownSettingsContext = createContext<MarkdownOptions>(defaultOptions);
+
+/** Message rendering preferences (Innstillinger › Utseende) for every Markdown below it. */
+export function MarkdownSettings({ math, children }: { math: boolean; children?: ReactNode }) {
+  const value = useMemo(() => ({ math }), [math]);
+  return <MarkdownSettingsContext value={value}>{children}</MarkdownSettingsContext>;
+}
+
+/* ------------------------------------------------------------------ colour scheme */
+
+export type ColorScheme = "light" | "dark";
+
+function documentScheme(): ColorScheme {
+  if (typeof document === "undefined") return "dark";
+  const root = document.documentElement;
+  if (root.dataset.theme === "dark" || root.classList.contains("dark")) return "dark";
+  if (root.dataset.theme === "light" || root.classList.contains("light")) return "light";
+  return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+}
+
+function subscribeScheme(onChange: () => void) {
+  if (typeof document === "undefined") return () => {};
+  const observer = new MutationObserver(onChange);
+  observer.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
+  const media = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: dark)") : null;
+  media?.addEventListener("change", onChange);
+  return () => { observer.disconnect(); media?.removeEventListener("change", onChange); };
+}
+
+/** The active app theme; follows Innstillinger › Tema and the system setting live. */
+export function useColorScheme(): ColorScheme {
+  return useSyncExternalStore(subscribeScheme, documentScheme, () => "dark");
+}
 
 /* ------------------------------------------------------------------ maths */
 
@@ -111,13 +158,14 @@ function InlineCode({ value }: { value: string }) {
   const path = looksLikeFilePath(value);
   return (
     <code className={path ? "md-code-inline md-code-path" : "md-code-inline"}>
-      {path && <FileCode size={11} strokeWidth={2.25} aria-hidden="true" className="md-code-path-icon" />}{value}
+      {path && <FileTypeIcon name={value} size={12} className="md-code-path-icon md-code-path-type"
+        fallback={<FileCode size={11} strokeWidth={2.25} aria-hidden="true" className="md-code-path-icon" />} />}{value}
     </code>
   );
 }
 
 /** Inline Markdown: code, maths, links, emphasis. Plain text stays text; HTML is never interpreted. */
-export function renderInline(text: string, depth = 0, links = true): ReactNode[] {
+export function renderInline(text: string, depth = 0, links = true, math = true): ReactNode[] {
   if (depth > 6) return [text];
   const parts: ReactNode[] = [];
   const pattern = new RegExp(inlinePattern.source, "g");
@@ -132,12 +180,13 @@ export function renderInline(text: string, depth = 0, links = true): ReactNode[]
       const body = groups.code;
       node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} />;
     } else if (groups.escaped !== undefined) node = groups.escaped;
+    else if (!math && (groups.displayMath ?? groups.parenMath ?? groups.math) !== undefined) node = match[0];
     else if (groups.displayMath !== undefined) node = <MathFormula key={at} tex={groups.displayMath.trim()} display />;
     else if (groups.parenMath !== undefined) node = <MathFormula key={at} tex={groups.parenMath.trim()} display={false} />;
     else if (groups.math !== undefined) node = <MathFormula key={at} tex={groups.math} display={false} />;
     else if (groups.label !== undefined) {
       const url = groups.url.replace(/^<(.*)>$/, "$1");
-      const label = renderInline(groups.label, depth + 1, false);
+      const label = renderInline(groups.label, depth + 1, false, math);
       node = links && safeUrl(url)
         ? <SmartLink key={at} href={url} bare={false}
           label={groups.image ? <><Image size={12} aria-hidden="true" className="md-link-icon" />{label}</> : label} />
@@ -148,9 +197,9 @@ export function renderInline(text: string, depth = 0, links = true): ReactNode[]
       consumed = url.length;
       node = links && safeUrl(url) ? <SmartLink key={at} href={url} bare /> : url;
     } else if (groups.bold !== undefined || groups.boldUnderscore !== undefined)
-      node = <strong key={at}>{renderInline(groups.bold ?? groups.boldUnderscore, depth + 1, links)}</strong>;
-    else if (groups.strike !== undefined) node = <del key={at}>{renderInline(groups.strike, depth + 1, links)}</del>;
-    else node = <em key={at}>{renderInline(groups.italic ?? groups.italicUnderscore, depth + 1, links)}</em>;
+      node = <strong key={at}>{renderInline(groups.bold ?? groups.boldUnderscore, depth + 1, links, math)}</strong>;
+    else if (groups.strike !== undefined) node = <del key={at}>{renderInline(groups.strike, depth + 1, links, math)}</del>;
+    else node = <em key={at}>{renderInline(groups.italic ?? groups.italicUnderscore, depth + 1, links, math)}</em>;
     if (at > previous) parts.push(text.slice(previous, at));
     parts.push(node);
     previous = at + consumed;
@@ -209,10 +258,10 @@ function isTableStart(lines: string[], i: number) {
   return splitRow(line).length === splitRow(next).length;
 }
 
-function startsBlock(lines: string[], i: number) {
+function startsBlock(lines: string[], i: number, math: boolean) {
   const line = lines[i];
   return !line.trim() || fence.test(line) || heading.test(line) || listItem.test(line) && /\S/.test(listItem.exec(line)![4])
-    || quote.test(line) || divider.test(line) || displayMathOpen.test(line) || isTableStart(lines, i);
+    || quote.test(line) || divider.test(line) || math && displayMathOpen.test(line) || isTableStart(lines, i);
 }
 
 const indentOf = (line: string) => line.match(/^\s*/)![0].replace(/\t/g, "    ").length;
@@ -227,12 +276,26 @@ function dedent(line: string, columns: number) {
   return line.slice(at);
 }
 
-export function parseBlocks(text: string): Block[] {
+/** A top-level block and the exact source lines it came from. */
+export interface BlockSpan { block: Block; raw: string }
+
+export function parseBlocks(text: string, options: Partial<MarkdownOptions> = {}): Block[] {
+  return splitBlocks(text, options).map(({ block }) => block);
+}
+
+/**
+ * Top-level blocks with their source slices. Each block's parse depends only on its own lines, so
+ * an unchanged slice means an unchanged block: the renderer skips it while the last block streams.
+ */
+export function splitBlocks(text: string, options: Partial<MarkdownOptions> = {}): BlockSpan[] {
+  const math = options.math ?? true;
   const lines = text.replace(/\r\n?/g, "\n").split("\n");
-  const blocks: Block[] = [];
+  const spans: BlockSpan[] = [];
   let i = 0;
+  let start = 0;
+  const blocks = { push(block: Block) { spans.push({ block, raw: lines.slice(start, i).join("\n") }); } };
   while (i < lines.length) {
-    const start = i;
+    start = i;
     const line = lines[i++];
     if (!line.trim()) continue;
     const code = fence.exec(line);
@@ -247,9 +310,9 @@ export function parseBlocks(text: string): Block[] {
       blocks.push({ type: "code", lang: code[3], code: contents, complete });
       continue;
     }
-    const math = displayMathOpen.exec(line);
-    if (math) {
-      const close = math[1] === "$$" ? "$$" : "\\]";
+    const display = math ? displayMathOpen.exec(line) : null;
+    if (display) {
+      const close = display[1] === "$$" ? "$$" : "\\]";
       const rest = line.trim().slice(2);
       const closeAt = rest.indexOf(close);
       if (closeAt >= 0) {
@@ -304,7 +367,7 @@ export function parseBlocks(text: string): Block[] {
             i++;
             continue;
           }
-          if (!blankRun && !startsBlock(lines, i)) { body.push(next.trim()); i++; continue; }
+          if (!blankRun && !startsBlock(lines, i, math)) { body.push(next.trim()); i++; continue; }
           break;
         }
         let itemText = body.join("\n");
@@ -334,10 +397,10 @@ export function parseBlocks(text: string): Block[] {
         : { type: "quote", callout: null, title: "", text: body.join("\n") });
       continue;
     }
-    while (i < lines.length && !startsBlock(lines, i)) i++;
+    while (i < lines.length && !startsBlock(lines, i, math)) i++;
     blocks.push({ type: "paragraph", text: lines.slice(start, i).join("\n") });
   }
-  return blocks;
+  return spans;
 }
 
 /* ------------------------------------------------------------------ code */
@@ -353,7 +416,14 @@ const languageIcons: Array<[RegExp, LucideIcon]> = [
   [/^(?:md|markdown|mdx|txt|text)$/, FileText],
   [/^(?:diff|patch)$/, FileDiff],
   [/^(?:tex|latex|math|katex)$/, Sigma],
+  [/^(?:mermaid|mmd)$/, Workflow],
 ];
+
+/** The header mark for a fence: a file-type icon when there is one, otherwise a calm glyph. */
+function LanguageIcon({ id }: { id: string }) {
+  const Icon = languageIcons.find(([pattern]) => pattern.test(id))?.[1] ?? FileCode;
+  return <FileTypeIcon name={id} size={14} className="md-codeblock-type" fallback={<Icon size={13} aria-hidden="true" />} />;
+}
 
 const previewLanguages = new Set(["html", "htm", "xhtml", "svg"]);
 
@@ -362,18 +432,52 @@ export function canPreview(lang: string, complete: boolean) {
 }
 
 /**
+ * Design tokens for previews, so inline charts and mock-ups can match the app with
+ * `var(--background)`, `var(--card)`, `var(--accent)` and friends. Names follow the common
+ * shadcn convention; values mirror theme.css for obsidian (dark) and paper (light).
+ */
+export function previewThemeTokens(scheme: ColorScheme): Record<string, string> {
+  const dark = scheme === "dark";
+  return {
+    "--background": dark ? "#111114" : "#ffffff",
+    "--foreground": dark ? "#f4f4f5" : "#09090b",
+    "--card": dark ? "#18181b" : "#fbfbfc",
+    "--card-foreground": dark ? "#f4f4f5" : "#09090b",
+    "--muted": dark ? "#1e1e22" : "#f1f1f4",
+    "--muted-foreground": dark ? "#a1a1aa" : "#52525b",
+    "--border": dark ? "rgb(255 255 255 / 10%)" : "rgb(9 9 11 / 11%)",
+    "--accent": dark ? "#3b82f6" : "#2563eb",
+    "--accent-foreground": "#ffffff",
+    "--primary": dark ? "#3b82f6" : "#2563eb",
+    "--primary-foreground": "#ffffff",
+    "--ring": dark ? "#60a5fa" : "#2563eb",
+    "--success": dark ? "#34d399" : "#047857",
+    "--warning": dark ? "#fbbf24" : "#b45309",
+    "--danger": dark ? "#fca5a5" : "#b91c1c",
+    "--chart-1": dark ? "#60a5fa" : "#2563eb",
+    "--chart-2": dark ? "#34d399" : "#059669",
+    "--chart-3": dark ? "#fbbf24" : "#d97706",
+    "--chart-4": dark ? "#f472b6" : "#db2777",
+    "--chart-5": dark ? "#a78bfa" : "#7c3aed",
+    "--radius": "10px",
+    "--font-sans": "Inter, Geist, system-ui, sans-serif",
+    "--font-mono": "\"JetBrains Mono\", ui-monospace, monospace",
+  };
+}
+
+/**
  * The document for a sandboxed preview. The frame runs without allow-same-origin, so it has an
  * opaque origin; the CSP blocks every network request, and the only message it sends is its height.
  */
-export function buildPreviewDocument(code: string, lang: string, scheme: "light" | "dark") {
+export function buildPreviewDocument(code: string, lang: string, scheme: ColorScheme) {
   const svg = normalizeLanguage(lang) === "svg";
-  const dark = scheme === "dark";
+  const tokens = Object.entries(previewThemeTokens(scheme)).map(([name, value]) => `${name}:${value}`).join(";");
   const head = [
     "<meta charset=\"utf-8\">",
     "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:\">",
     "<meta name=\"referrer\" content=\"no-referrer\">",
-    `<style>:root{color-scheme:${scheme}}html,body{margin:0;height:auto}body{padding:16px;font:14px/1.55 Inter,system-ui,sans-serif;`
-      + `background:${dark ? "#111114" : "#ffffff"};color:${dark ? "#f4f4f5" : "#09090b"}}`
+    `<style>:root{color-scheme:${scheme};${tokens}}html,body{margin:0;height:auto}body{padding:16px;font:14px/1.55 var(--font-sans);`
+      + "background:var(--background);color:var(--foreground)}"
       + (svg ? "body{display:flex;justify-content:center;align-items:center;min-height:120px}svg{max-width:100%;height:auto}" : "")
       + "img,video,canvas{max-width:100%}</style>",
     "<script>(()=>{let last=0;const post=()=>{const b=document.body;if(!b)return;const h=Math.ceil(b.getBoundingClientRect().height);"
@@ -385,18 +489,10 @@ export function buildPreviewDocument(code: string, lang: string, scheme: "light"
   return `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
 }
 
-function documentScheme(): "light" | "dark" {
-  if (typeof document === "undefined") return "dark";
-  const root = document.documentElement;
-  if (root.dataset.theme === "dark" || root.classList.contains("dark")) return "dark";
-  if (root.dataset.theme === "light" || root.classList.contains("light")) return "light";
-  return typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
 function PreviewFrame({ code, lang }: { code: string; lang: string }) {
   const frame = useRef<HTMLIFrameElement>(null);
   const [height, setHeight] = useState(normalizeLanguage(lang) === "svg" ? 200 : 260);
-  const [scheme] = useState(documentScheme);
+  const scheme = useColorScheme();
   const srcDoc = useMemo(() => buildPreviewDocument(code, lang, scheme), [code, lang, scheme]);
   useEffect(() => {
     function onMessage(event: MessageEvent) {
@@ -430,26 +526,48 @@ async function copyText(value: string) {
   }
 }
 
-export const CodeBlock = memo(function CodeBlock({ code, lang, complete, initialMode = "code" }: {
-  code: string; lang: string; complete: boolean; initialMode?: "code" | "preview";
-}) {
+function CopyButton({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
-  const [mode, setMode] = useState(initialMode);
-  const id = normalizeLanguage(lang);
-  const Icon = languageIcons.find(([pattern]) => pattern.test(id))?.[1] ?? FileCode;
-  const previewable = canPreview(lang, complete);
-  const showPreview = previewable && mode === "preview";
-  // Colours appear once the fence closes, so a half-streamed string never repaints the rest of the block.
-  const tokens = useMemo(() => complete ? highlight(code, id) : [{ text: code }], [code, id, complete]);
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 1600);
     return () => clearTimeout(timer);
   }, [copied]);
   return (
+    <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : "Kopier kode"}
+      onClick={() => { void copyText(code).then((ok) => setCopied(ok)); }}>
+      {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> Kopier</>}
+    </button>
+  );
+}
+
+function CodeLines({ code, id, complete }: { code: string; id: string; complete: boolean }) {
+  // Colours appear once the fence closes, so a half-streamed string never repaints the rest of the block.
+  const tokens = useMemo(() => complete ? highlight(code, id) : [{ text: code }], [code, id, complete]);
+  return (
+    <pre className="md-pre"><code>{tokens.length === 1 && !tokens[0].kind ? tokens[0].text
+      : tokens.map((token, index) => token.kind ? <span key={index} className={`tok-${token.kind}`}>{token.text}</span> : token.text)}</code></pre>
+  );
+}
+
+export const CodeBlock = memo(function CodeBlock({ code, lang, complete, initialMode }: {
+  code: string; lang: string; complete: boolean; initialMode?: "code" | "preview" | "diagram";
+}) {
+  if (complete && isMermaidLanguage(lang)) return <MermaidBlock code={code} initialMode={initialMode === "code" ? "code" : "diagram"} />;
+  return <PlainCodeBlock code={code} lang={lang} complete={complete} initialMode={initialMode === "preview" ? "preview" : "code"} />;
+});
+
+function PlainCodeBlock({ code, lang, complete, initialMode }: {
+  code: string; lang: string; complete: boolean; initialMode: "code" | "preview";
+}) {
+  const [mode, setMode] = useState(initialMode);
+  const id = normalizeLanguage(lang);
+  const previewable = canPreview(lang, complete);
+  const showPreview = previewable && mode === "preview";
+  return (
     <figure className="md-codeblock" data-lang={id || undefined}>
       <figcaption className="md-codeblock-head">
-        <span className="md-codeblock-lang"><Icon size={13} aria-hidden="true" />{id ? languageLabel(id) : "Kode"}</span>
+        <span className="md-codeblock-lang"><LanguageIcon id={id} />{id ? languageLabel(id) : "Kode"}</span>
         <span className="md-codeblock-actions">
           {previewable && (
             <span role="group" aria-label="Visning" className="md-segmented">
@@ -461,19 +579,71 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, complete, initial
               </button>
             </span>
           )}
-          <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : "Kopier kode"}
-            onClick={() => { void copyText(code).then((ok) => setCopied(ok)); }}>
-            {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> Kopier</>}
-          </button>
+          <CopyButton code={code} />
         </span>
       </figcaption>
-      {showPreview ? <PreviewFrame code={code} lang={id} /> : (
-        <pre className="md-pre"><code>{tokens.length === 1 && !tokens[0].kind ? tokens[0].text
-          : tokens.map((token, index) => token.kind ? <span key={index} className={`tok-${token.kind}`}>{token.text}</span> : token.text)}</code></pre>
-      )}
+      {showPreview ? <PreviewFrame code={code} lang={id} /> : <CodeLines code={code} id={id} complete={complete} />}
     </figure>
   );
-});
+}
+
+/* ------------------------------------------------------------------ mermaid */
+
+export type MermaidState = { status: "loading" } | MermaidResult;
+
+/** What a closed ```mermaid fence shows: the diagram, a calm note with the source, or a placeholder. */
+export function MermaidView({ code, state }: { code: string; state: MermaidState }) {
+  if ("ok" in state && state.ok) {
+    return <div className="md-mermaid" role="img" aria-label="Mermaid-diagram" dangerouslySetInnerHTML={{ __html: state.svg }} />;
+  }
+  if ("ok" in state) return (
+    <div className="md-mermaid-error">
+      <p role="note" className="md-mermaid-note">
+        <TriangleAlert size={13} aria-hidden="true" />
+        <span><strong>Diagrammet kunne ikke tegnes.</strong> <span className="md-mermaid-detail">{state.error}</span></span>
+      </p>
+      <CodeLines code={code} id="mermaid" complete />
+    </div>
+  );
+  return <div className="md-mermaid md-mermaid-loading" aria-busy="true"><span>Tegner diagram…</span></div>;
+}
+
+function MermaidBlock({ code, initialMode }: { code: string; initialMode: "diagram" | "code" }) {
+  const [mode, setMode] = useState(initialMode);
+  const scheme = useColorScheme();
+  const key = `${scheme}\n${code}`;
+  const [result, setResult] = useState<{ key: string; value: MermaidResult } | null>(() => {
+    const cached = cachedMermaid(code, scheme);
+    return cached ? { key, value: cached } : null;
+  });
+  useEffect(() => {
+    if (mode !== "diagram" || result?.key === key) return;
+    let current = true;
+    void renderMermaid(code, scheme).then((value) => { if (current) setResult({ key, value }); });
+    return () => { current = false; };
+  }, [code, scheme, key, mode, result?.key]);
+  // Keep the previous diagram on screen while a theme switch redraws it.
+  const state: MermaidState = result ? result.value : { status: "loading" };
+  return (
+    <figure className="md-codeblock md-mermaid-block" data-lang="mermaid">
+      <figcaption className="md-codeblock-head">
+        <span className="md-codeblock-lang"><LanguageIcon id="mermaid" />Mermaid</span>
+        <span className="md-codeblock-actions">
+          <span role="group" aria-label="Visning" className="md-segmented">
+            <button type="button" aria-pressed={mode === "diagram"} onClick={() => setMode("diagram")}>
+              <Workflow size={12} aria-hidden="true" /> Diagram
+            </button>
+            <button type="button" aria-pressed={mode === "code"} onClick={() => setMode("code")}>
+              <Code size={12} aria-hidden="true" /> Kode
+            </button>
+          </span>
+          <CopyButton code={code} />
+        </span>
+      </figcaption>
+      {mode === "diagram" ? <MermaidView code={code} state={state} /> : <CodeLines code={code} id="mermaid" complete />}
+    </figure>
+  );
+}
 
 /* ------------------------------------------------------------------ render */
 
@@ -485,65 +655,84 @@ const callouts: Record<CalloutKind, { label: string; Icon: LucideIcon }> = {
   caution: { label: "Forsiktig", Icon: OctagonAlert },
 };
 
-function renderBlocks(blocks: Block[], depth: number): ReactNode[] {
-  return blocks.map((block, key) => {
-    switch (block.type) {
-      case "code":
-        return <CodeBlock key={key} code={block.code} lang={block.lang} complete={block.complete} />;
-      case "math":
-        return block.complete
-          ? <div key={key} className="md-math-block"><MathFormula tex={block.tex} display /></div>
-          : <pre key={key} className="md-math-pending" aria-busy="true">{block.tex}</pre>;
-      case "heading": {
-        const Tag = block.level === 1 ? "h2" : block.level === 2 ? "h3" : "h4";
-        return <Tag key={key} className={`md-h md-${Tag}`}>{renderInline(block.text)}</Tag>;
-      }
-      case "hr":
-        return <hr key={key} className="md-hr" />;
-      case "list": {
-        const Tag = block.ordered ? "ol" : "ul";
-        const tasks = block.items.some((item) => item.task !== null);
-        return <Tag key={key} start={block.ordered && block.start !== 1 ? block.start : undefined}
-          className={`md-list ${block.ordered ? "md-ol" : "md-ul"}${tasks ? " md-tasks" : ""}`}>
-          {block.items.map((item, index) => {
-            const inner = parseBlocks(item.text);
-            const simple = inner.length <= 1 && (!inner[0] || inner[0].type === "paragraph");
-            const content = simple ? renderInline(inner[0]?.type === "paragraph" ? inner[0].text : "", depth)
-              : <div className="md-list-body">{depth >= 6 ? item.text : renderBlocks(inner, depth + 1)}</div>;
-            if (item.task === null) return <li key={index}>{content}</li>;
-            return <li key={index} className="md-task" data-checked={item.task}>
-              <input type="checkbox" className="md-checkbox" checked={item.task} readOnly disabled
-                aria-label={item.task ? "Fullført" : "Ikke fullført"} />
-              <span className="md-task-text">{content}</span>
-            </li>;
-          })}
-        </Tag>;
-      }
-      case "quote": {
-        const inner = depth >= 6 ? [<p key="0">{block.text}</p>] : renderBlocks(parseBlocks(block.text), depth + 1);
-        if (!block.callout) return <blockquote key={key} className="md-quote">{inner}</blockquote>;
-        const { label, Icon } = callouts[block.callout];
-        return <div key={key} role="note" className="md-callout" data-kind={block.callout} aria-label={block.title || label}>
-          <p className="md-callout-title"><Icon size={14} aria-hidden="true" />{block.title ? renderInline(block.title, depth) : label}</p>
-          {inner}
-        </div>;
-      }
-      case "table":
-        return <div key={key} className="md-table-wrap" role="region" aria-label="Tabell" tabIndex={0}>
-          <table className="md-table">
-            <thead><tr>{block.header.map((cell, column) =>
-              <th key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{renderInline(cell)}</th>)}</tr></thead>
-            <tbody>{block.rows.map((row, index) => <tr key={index}>{row.map((cell, column) =>
-              <td key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{renderInline(cell)}</td>)}</tr>)}</tbody>
-          </table>
-        </div>;
-      case "paragraph":
-        return <p key={key} className="md-p">{renderInline(block.text)}</p>;
+function renderBlock(block: Block, key: number, depth: number, math: boolean): ReactNode {
+  const inline = (text: string) => renderInline(text, 0, true, math);
+  switch (block.type) {
+    case "code":
+      return <CodeBlock key={key} code={block.code} lang={block.lang} complete={block.complete} />;
+    case "math":
+      return block.complete
+        ? <div key={key} className="md-math-block"><MathFormula tex={block.tex} display /></div>
+        : <pre key={key} className="md-math-pending" aria-busy="true">{block.tex}</pre>;
+    case "heading": {
+      const Tag = block.level === 1 ? "h2" : block.level === 2 ? "h3" : "h4";
+      return <Tag key={key} className={`md-h md-${Tag}`}>{inline(block.text)}</Tag>;
     }
-  });
+    case "hr":
+      return <hr key={key} className="md-hr" />;
+    case "list": {
+      const Tag = block.ordered ? "ol" : "ul";
+      const tasks = block.items.some((item) => item.task !== null);
+      return <Tag key={key} start={block.ordered && block.start !== 1 ? block.start : undefined}
+        className={`md-list ${block.ordered ? "md-ol" : "md-ul"}${tasks ? " md-tasks" : ""}`}>
+        {block.items.map((item, index) => {
+          const inner = parseBlocks(item.text, { math });
+          const simple = inner.length <= 1 && (!inner[0] || inner[0].type === "paragraph");
+          const content = simple ? renderInline(inner[0]?.type === "paragraph" ? inner[0].text : "", depth, true, math)
+            : <div className="md-list-body">{depth >= 6 ? item.text : renderBlocks(inner, depth + 1, math)}</div>;
+          if (item.task === null) return <li key={index}>{content}</li>;
+          return <li key={index} className="md-task" data-checked={item.task}>
+            <input type="checkbox" className="md-checkbox" checked={item.task} readOnly disabled
+              aria-label={item.task ? "Fullført" : "Ikke fullført"} />
+            <span className="md-task-text">{content}</span>
+          </li>;
+        })}
+      </Tag>;
+    }
+    case "quote": {
+      const inner = depth >= 6 ? [<p key="0">{block.text}</p>] : renderBlocks(parseBlocks(block.text, { math }), depth + 1, math);
+      if (!block.callout) return <blockquote key={key} className="md-quote">{inner}</blockquote>;
+      const { label, Icon } = callouts[block.callout];
+      return <div key={key} role="note" className="md-callout" data-kind={block.callout} aria-label={block.title || label}>
+        <p className="md-callout-title"><Icon size={14} aria-hidden="true" />{block.title ? renderInline(block.title, depth, true, math) : label}</p>
+        {inner}
+      </div>;
+    }
+    case "table":
+      return <div key={key} className="md-table-wrap" role="region" aria-label="Tabell" tabIndex={0}>
+        <table className="md-table">
+          <thead><tr>{block.header.map((cell, column) =>
+            <th key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{inline(cell)}</th>)}</tr></thead>
+          <tbody>{block.rows.map((row, index) => <tr key={index}>{row.map((cell, column) =>
+            <td key={column} style={block.align[column] ? { textAlign: block.align[column]! } : undefined}>{inline(cell)}</td>)}</tr>)}</tbody>
+        </table>
+      </div>;
+    case "paragraph":
+      return <p key={key} className="md-p">{inline(block.text)}</p>;
+  }
 }
 
-export function Markdown({ text }: { text: string }) {
-  const nodes = useMemo(() => renderBlocks(parseBlocks(text), 0), [text]);
-  return <div className="md">{nodes}</div>;
+function renderBlocks(blocks: Block[], depth: number, math: boolean): ReactNode[] {
+  return blocks.map((block, key) => renderBlock(block, key, depth, math));
 }
+
+/**
+ * One top-level block. While an answer streams, only the last block's source changes, so every
+ * earlier paragraph, table, formula, diagram and highlighted code block skips parsing and rendering.
+ */
+export const MarkdownBlock = memo(function MarkdownBlock({ block, math }: { raw: string; block: Block; math: boolean }) {
+  return renderBlock(block, 0, 0, math);
+}, sameBlock);
+
+/** MarkdownBlock's memo test: the same source slice and the same maths setting render the same. */
+export function sameBlock(previous: { raw: string; math: boolean }, next: { raw: string; math: boolean }) {
+  return previous.raw === next.raw && previous.math === next.math;
+}
+
+export const Markdown = memo(function Markdown({ text, math }: { text: string; math?: boolean }) {
+  const settings = useContext(MarkdownSettingsContext);
+  const withMath = math ?? settings.math;
+  const spans = useMemo(() => splitBlocks(text, { math: withMath }), [text, withMath]);
+  return <div className="md">{spans.map(({ block, raw }, index) =>
+    <MarkdownBlock key={index} raw={raw} block={block} math={withMath} />)}</div>;
+});
