@@ -26,9 +26,16 @@ Agentic Code was built with AI coding agents working under the author's directio
 | **Claude Fable 5.2** (Anthropic) | Final Playwright QA before the public update: 204 settings checks across all 11 sections, the setup wizard and both themes in headless Chrome. Found the prompt idle timer that did not reset while an ACP or Pi agent was streaming, and the missing remove action for custom ACP agents. |
 | **Gemini 4 Neon** (Google) | Planning and coordination of the waves, merging the parallel branches, verification between waves, and the fixes from the final QA (idle timer reset on agent updates, removing custom agents and the `!` prefix for merge requests). |
 
+### Official icons and the T3 prompt box
+
+| Model | Contribution |
+|---|---|
+| **Claude Opus 5.5** (Anthropic) | Replaced the hand-drawn agent and Git host marks with official SVGs bundled offline, rebuilt the prompt box, model picker footer and the compact four-icon *Tillatelser* popover (wired to permission and plan mode), and checked both themes in headless Chrome. |
+
 ## Upstream
 
 - The Git host parser is adapted from [Agentic Desktop](https://github.com/bejulian1/agentic-desktop), the author's MIT-licensed desktop app.
+- Agent marks come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT, © LobeHub) and the official Augment Code favicon. Git host marks come from [Simple Icons](https://simpleicons.org) (CC0-1.0) and the official [Forgejo logo](https://codeberg.org/forgejo/meta/src/branch/readme/branding) (CC BY-SA 4.0). All are bundled locally in `web/src/components/brand-marks.ts`. The app makes no CDN requests for them.
 - Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.

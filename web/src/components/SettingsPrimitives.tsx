@@ -103,8 +103,8 @@ export function BrandBadge({ name, accent = "var(--accent)", children }: {
   name: string; accent?: string; children?: ReactNode;
 }) {
   return (
-    <span aria-hidden="true" className="inline-grid size-8 shrink-0 place-items-center rounded-md bg-raised text-[0.6875rem] font-semibold"
-      style={{ color: accent }}>
+    <span aria-hidden="true" className="inline-grid size-8 shrink-0 place-items-center rounded-md bg-raised text-[0.6875rem] font-semibold text-foreground"
+      style={children ? undefined : { color: accent }}>
       {children ?? name.trim().slice(0, 2).toLocaleUpperCase("nb")}
     </span>
   );

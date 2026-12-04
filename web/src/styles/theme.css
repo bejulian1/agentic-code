@@ -31,6 +31,8 @@
   --success: light-dark(#047857, #34d399);
   --warning: light-dark(#b45309, #fbbf24);
   --coral: light-dark(#c2410c, #fb8a6a);
+  /* Favourite stars in the model picker. */
+  --star: light-dark(#d97706, #f5a524);
   --shadow-near: light-dark(rgb(9 9 11 / 5%), rgb(0 0 0 / 40%));
   --shadow-far: light-dark(rgb(9 9 11 / 14%), rgb(0 0 0 / 72%));
   --elev-float: 0 1px 2px var(--shadow-near), 0 12px 32px -16px var(--shadow-far);
@@ -73,6 +75,8 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
   --color-success: var(--success);
   --color-warning: var(--warning);
   --color-coral: var(--coral);
+  --color-star: var(--star);
+  --color-selected: var(--selected);
   --shadow-float: var(--elev-float);
   --shadow-popover: var(--elev-popover);
 }
