@@ -1,5 +1,5 @@
 // Official agent and Git host marks, bundled locally (no CDN calls).
-// Agent marks: @lobehub/icons (MIT, © LobeHub) and the Augment Code favicon. Git marks: simple-icons (CC0-1.0),
+// Agent marks: @lobehub/icons (MIT, © LobeHub), SVGL, and the Augment Code favicon. Git marks: simple-icons (CC0-1.0),
 // the Forgejo logo (CC BY-SA 4.0, Forgejo contributors) and the earlier Azure DevOps mark. See CREDITS.md.
 // Brand names and logos are trademarks of their respective owners and only identify compatible tools.
 import { useId } from "react";
@@ -77,7 +77,6 @@ const agentMarkPatterns: Array<[RegExp, KnownAgentMark]> = [
   [/\bamp(?:code)?\b|sourcegraph/, "amp"],
   [/\bcline\b/, "cline"],
   [/\bcursor\b/, "cursor"],
-  [/\bgemini\b/, "gemini"],
   [/\bgoose\b/, "goose"],
   [/\bjunie\b|jetbrains/, "junie"],
   [/\bkilo(?:code)?\b/, "kilo"],
@@ -95,7 +94,7 @@ const agentMarkPatterns: Array<[RegExp, KnownAgentMark]> = [
 ];
 
 /**
- * Matches an agent id, name or command («acp:gemini», «Amp», «npx @zed-industries/claude-code-acp»)
+ * Matches an agent id, name or command («acp:antigravity», «Amp», «npx @zed-industries/claude-code-acp»)
  * to an official mark. Returns null for unknown agents so callers can keep a neutral badge.
  */
 export function matchAgentMark(...hints: Array<string | null | undefined>): KnownAgentMark | null {

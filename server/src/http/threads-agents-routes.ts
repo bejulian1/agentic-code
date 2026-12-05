@@ -9,14 +9,14 @@ import type { McpBridge } from "../mcp-bridge.ts";
 import type { TurnRunner } from "../runner.ts";
 import { AppError, getProject, getThread, type AppStoreLike, type NewThread, type ThreadPatch } from "../store-types.ts";
 
-import { agentId, fields, invalid, reasoningEffort, settingsPatch, string } from "./settings-patch.ts";
+import { agentId, fields, invalid, reasoningEffort, settingsPatch, string, strings } from "./settings-patch.ts";
 
 export interface ThreadsAgentsContext {
   req: IncomingMessage;
   res: ServerResponse;
   url: URL;
-  store: AppStoreLike;
-  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "isRunning">;
+  store: AppStoreLike & { getPublicSettings?: () => ReturnType<AppStoreLike["getSettings"]> };
+  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
   mcpBridge: Pick<McpBridge, "assertAuthorized" | "handleMcpCall" | "revokeToken">;
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "autoDetectAgents">;
   auth?: AuthSessions;
@@ -28,7 +28,7 @@ export interface ThreadsAgentsContext {
   createThread?: (input: NewThread, project: Project) => Thread | Promise<Thread>;
 }
 
-const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil"]);
+const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil", "tags"]);
 const createFields = new Set([...threadFields, "projectId", "workspaceMode", "branch", "parentThreadId"]);
 function threadPatch(record: Record<string, unknown>, customAgents: ReturnType<AppStoreLike["getSettings"]>["customAgents"]): UpdateThread {
   const { title, modelId, permissionMode, snoozedUntil } = record;
@@ -38,6 +38,7 @@ function threadPatch(record: Record<string, unknown>, customAgents: ReturnType<A
   if (snoozedUntil !== undefined && snoozedUntil !== null &&
       (typeof snoozedUntil !== "number" || !Number.isSafeInteger(snoozedUntil) || snoozedUntil < 0)) invalid("Ugyldig tidspunkt for utsettelse.");
   const patch: UpdateThread = {
+    ...(record.tags !== undefined && { tags: strings(record.tags, "trådmerker") }),
     ...(title !== undefined && { title: string(title, "trådtittel", 512).trim() }),
     ...(record.agentId !== undefined && { agentId: agentId(record.agentId, customAgents) }),
     ...(modelId !== undefined && { modelId: modelId === null ? null : string(modelId, "modell-ID", 768) }),
@@ -92,16 +93,17 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
   };
   try {
     if (path === "/api/bootstrap" && method === "GET") {
-      const settings = store.getSettings();
+      const settings = store.getPublicSettings?.() ?? store.getSettings();
       json({
         version, settings, projects: store.listProjects(), threads: store.listThreads(),
         agents: registry.listAgents(settings.enabledAgents), gitHosts: [...GIT_HOST_CATALOG],
       } satisfies BootstrapPayload);
     } else if (path === "/api/settings" && method === "GET") {
-      json(store.getSettings());
+      json(store.getPublicSettings?.() ?? store.getSettings());
     } else if (path === "/api/settings" && method === "PATCH") {
       const patch = settingsPatch(await body(), store.getSettings());
-      const settings = store.patchSettings(patch);
+      const patched = store.patchSettings(patch);
+      const settings = store.getPublicSettings?.() ?? patched;
       json(settings);
       broadcast({ type: "settings.updated", settings });
       if (patch.enabledAgents || patch.agentConfigs || patch.customAgents) {
@@ -169,8 +171,8 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       if (!action && method === "PATCH") {
         patchThread(threadId, threadPatch(fields(await body(), threadFields), store.getSettings().customAgents));
       } else if (!action && method === "DELETE") {
-        getThread(store, threadId);
-        if (runner.isRunning(threadId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
+        const thread = getThread(store, threadId);
+        if (runner.isRunning(threadId) || runner.isProjectLocked?.(thread.projectId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
         store.deleteThread(threadId);
         mcpBridge.revokeToken(threadId);
         broadcast({ type: "thread.deleted", threadId });
@@ -186,8 +188,11 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
         getThread(store, threadId);
         json(store.getTimeline(threadId));
       } else if (action === "turns" && method === "POST") {
-        const { requestId, text, reasoningEffort: effort } = fields(await body(), new Set(["requestId", "text", "reasoningEffort"]));
-        const request = { requestId: string(requestId, "forespørsels-ID"), text: string(text, "melding", 256_000) };
+        const { requestId, text, reasoningEffort: effort, attachmentIds } = fields(await body(),
+          new Set(["requestId", "text", "reasoningEffort", "attachmentIds"]));
+        const ids = attachmentIds === undefined ? undefined : strings(attachmentIds, "vedleggs-ID");
+        const message = (text === undefined || text === "") && ids?.length ? "" : string(text, "melding", 256_000);
+        const request = { requestId: string(requestId, "forespørsels-ID"), text: message, attachmentIds: ids };
         if (effort !== undefined) {
           const level = reasoningEffort(effort);
           if (getThread(store, threadId).reasoningEffort !== level && !runner.isRunning(threadId)) {

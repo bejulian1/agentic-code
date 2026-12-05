@@ -67,6 +67,7 @@ export interface AcpClientOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   promptTimeoutMs?: number;
+  onOutput?: (line: string) => void;
   onUpdate?: (update: Fields, sessionId?: string) => void;
   onPermission?: (request: Fields) => Promise<string | null>;
 }
@@ -106,6 +107,7 @@ class AgentProcess {
     child.stdin.on("error", () => this.stop(new AcpFailure("crash")));
     child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
       this.stderr = (this.stderr + chunk).slice(-maxStderr);
+      this.reportOutput(this.stderr, options);
     });
     child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
       if (this.signal.aborted) return;
@@ -119,6 +121,7 @@ class AgentProcess {
         try {
           message = asRecord(JSON.parse(line));
         } catch {
+          this.reportOutput(line + "\n", options);
           continue;
         }
         try {
@@ -129,6 +132,14 @@ class AgentProcess {
       }
       if (this.remainder.length > maxFrame) this.stop(new AcpFailure("protocol"));
     });
+  }
+
+  private reportOutput(output: string, options: AcpClientOptions) {
+    try {
+      options.onOutput?.(output);
+    } catch (error) {
+      this.stop(error instanceof AcpFailure ? error : new AcpFailure("protocol"));
+    }
   }
 
   stderrTail(): string { return this.stderr; }
@@ -209,6 +220,14 @@ export class AcpClient {
     });
   }
 
+  authenticate(methodId: string): Promise<Fields> {
+    return this.call("authenticate", { methodId }, 10 * 60_000);
+  }
+
+  logout(): Promise<Fields> {
+    return this.call("logout", {}, 15_000);
+  }
+
   async newSession(cwd: string, mcpServers: readonly AcpMcpServer[] = []): Promise<Fields & { sessionId: string }> {
     const value = await this.call("session/new", { cwd, mcpServers });
     const sessionId = value.sessionId;
@@ -229,8 +248,9 @@ export class AcpClient {
     else await this.call("session/set_mode", { sessionId: this.sessionId, modeId });
   }
 
-  prompt(text: string): Promise<Fields> {
-    return this.call("session/prompt", { sessionId: this.sessionId, prompt: [{ type: "text", text }] },
+  prompt(input: string | Fields[]): Promise<Fields> {
+    const prompt = typeof input === "string" ? [{ type: "text", text: input }] : input;
+    return this.call("session/prompt", { sessionId: this.sessionId, prompt },
       this.options.promptTimeoutMs ?? 10 * 60_000, true);
   }
 

@@ -53,3 +53,5 @@ Agentic Code was built with AI coding agents working under the author's directio
 - Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.
+
+The Google Antigravity brand mark comes from [SVGL](https://svgl.app/library/antigravity.svg).

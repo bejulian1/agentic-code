@@ -2,12 +2,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Check, ExternalLink, RefreshCw, ScanSearch, Search, Terminal } from "lucide-react";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
+import { ANTIGRAVITY_API_KEY } from "../../../shared/protocol.ts";
 import type { AgentStatus, AppSettings, Project } from "../../../shared/protocol.ts";
 import { api } from "../lib/api.ts";
 import {
   agentConfigFor, formatLaunchArgs, parseLaunchArgs, patchAgentConfig,
 } from "../lib/settings-compat.ts";
 import type { AgentConfig, CustomAgent, ExtendedSettings, SettingsPatch } from "../lib/settings-compat.ts";
+import { AntigravitySetup } from "./AntigravitySetup.tsx";
 import { KnownAgentIcon, matchAgentMark, type KnownAgentMark } from "./BrandIcons.tsx";
 import { AgentLoginPanel, catalogBinary, customAgentId, EnvVarEditor, findCustomStatus, isCodex } from "./ProviderSettings.tsx";
 import {
@@ -21,7 +23,7 @@ if (import.meta.env) void import("../styles/t3-panels.css");
 const steps = ["Leverandør", "Identitet", "Oppsett og innlogging"] as const;
 const registryUrl = "https://agentclientprotocol.com/registry";
 export const FEATURED_AGENTS = [
-  ["acp:codex", "Codex"], ["acp:claude-code", "Claude"], ["acp:antigravity", "Antigravity"], ["acp:gemini", "Gemini CLI"],
+  ["acp:codex", "Codex"], ["acp:claude-code", "Claude"], ["acp:antigravity", "Antigravity"],
   ["acp:opencode", "OpenCode"], ["acp:cursor", "Cursor"], ["pi", "Pi"],
 ] as const;
 type Step = 0 | 1 | 2;
@@ -391,12 +393,14 @@ function SetupSteps({
                 <div className="t3-form-grid">
                   {field(custom ? "Kommando" : "Binærsti", "binaryPath", {
                     mono: true, placeholder: custom ? "min-agent" : catalogBinary(selectedId ?? "") || "kommando",
-                    detail: custom ? undefined : "La stå tomt for å finne kommandoen i PATH.",
+                    detail: custom ? undefined : selected?.brand === "antigravity"
+                      ? "La stå tomt for å bruke et administrert kjøremiljø eller søke i PATH."
+                      : "La stå tomt for å finne kommandoen i PATH.",
                   })}
                   {field("Startargumenter", "args", { mono: true,
                     placeholder: AGENT_CATALOG.find(({ id }) => id === selectedId)?.args?.join(" ") ?? "--acp" })}
                 </div>
-                {selected && !selected.installed && selected.installCommand && !custom && (
+                {selected && selected.brand !== "antigravity" && !selected.installed && selected.installCommand && !custom && (
                   <>
                     <CopyCommand command={selected.installCommand} label="Kopier installasjonskommando" />
                     {onTerminalInstall && selected.canTerminalInstall && selected.brand !== "mistral" && (
@@ -420,6 +424,9 @@ function SetupSteps({
                     ? <p className="t3-muted">{(selected as { accountLabel?: string }).accountLabel
                       ? `Innlogget som ${(selected as { accountLabel?: string }).accountLabel}.` : "Du er allerede innlogget."}</p>
                     : <p className="t3-muted">Logg inn for å bruke {selectedName}. Innloggingen lagres av agentens eget verktøy på denne maskinen.</p>}
+                  {selected.brand === "antigravity" && <AntigravitySetup agent={selected}
+                    config={agentConfigFor(settings ?? {}, selected.id)} secret={settings?.secretMetadata?.[ANTIGRAVITY_API_KEY]}
+                    onSave={config => onUpdateSettings(patchAgentConfig(settings ?? {}, selected.id, config))} onProbe={onProbeAgent} />}
                   <AgentLoginPanel agent={selected} onProbe={onProbeAgent} showProbe={false} />
                 </section>
               )}

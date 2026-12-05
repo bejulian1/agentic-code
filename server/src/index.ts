@@ -6,17 +6,21 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
-import type { ApiError, Project } from "../../shared/protocol.ts";
+import { ANTIGRAVITY_API_KEY, type ApiError, type Project, type WsServerEvent } from "../../shared/protocol.ts";
+import { AntigravityRuntime } from "./agents/antigravity.ts";
 import { AuthSessions } from "./agents/auth-sessions.ts";
 import { AgentRegistry } from "./agents.ts";
 import { AppStore } from "./db.ts";
-import { createGitWorktree, GitConflictError, GitInputError } from "./git.ts";
+import { createGitWorktree, GitConflictError, GitInputError, removeGitWorktree } from "./git.ts";
+import { handlePlatformRoute } from "./http/platform-routes.ts";
+import { handleThreadPowerRoute } from "./http/thread-power-routes.ts";
 import { handleProjectsAndGitRoute } from "./http/projects-git-routes.ts";
 import { handleStorageRoute } from "./http/storage-routes.ts";
 import { handleThreadsAndAgentsRoute } from "./http/threads-agents-routes.ts";
 import { McpBridge } from "./mcp-bridge.ts";
 import { TurnRunner } from "./runner.ts";
 import { AppError, type NewThread } from "./store-types.ts";
+import { Terminals } from "./terminal.ts";
 import { WebSocketHub } from "./ws.ts";
 
 const webDist = fileURLToPath(new URL("../../web/dist", import.meta.url));
@@ -87,6 +91,7 @@ interface ServerOptions {
   host?: string;
   webDistDir?: string;
   skipStartupAutoDetect?: boolean;
+  antigravityFetcher?: typeof fetch;
 }
 
 export function createAppServer(options: ServerOptions | string = {}) {
@@ -98,29 +103,67 @@ export function createAppServer(options: ServerOptions | string = {}) {
     (process.env.NODE_TEST_CONTEXT || process.env.NODE_ENV === "test") ? mkdtempSync(join(tmpdir(), "agentic-code-")) : null;
   const dbPath = options.dbPath ?? join(process.env.AGENTIC_CODE_DATA_DIR || testDir || join(homedir(), ".local/share/agentic-code"), "agentic-code.db");
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
-  const store = new AppStore(dbPath);
-  const agents = new AgentRegistry(() => store.getSettings());
+  const memoryDir = dbPath === ":memory:" ? mkdtempSync(join(tmpdir(), "agentic-code-")) : undefined;
+  const dataDir = memoryDir ?? dirname(dbPath);
+  const store = new AppStore(dbPath, dataDir);
+  const antigravity = new AntigravityRuntime({
+    managedRoot: join(dataDir, "tools", "antigravity-acp"), profileRoot: join(dataDir, "profiles", "antigravity"),
+    fetcher: options.antigravityFetcher,
+    onStatus: runtime => {
+      if (closing) return;
+      if (!runtime.installing && !runtime.installError) {
+        agents.invalidate("acp:antigravity");
+        if (!closing) void agents.probeAgent("acp:antigravity", store.getSettings().enabledAgents).then(agent => {
+          if (!closing) hub.broadcastGlobal({ type: "agent.updated", agent });
+        }).catch(() => {});
+      }
+      hub.broadcastGlobal({ type: "antigravity.runtime", runtime });
+    },
+  });
+  const agents: AgentRegistry = new AgentRegistry(() => store.getRuntimeSettings(), antigravity, () => store.secrets.get(ANTIGRAVITY_API_KEY));
   const server = createServer();
+  const terminals = new Terminals((event, threadId) => hub.broadcastTerminal(event, threadId));
   const runner: TurnRunner = new TurnRunner(store, {
-    agents, broadcastGlobal: event => hub.broadcastGlobal(event),
+    agents, onError: () => console.warn("Kunne ikke fullføre en operasjon i den aktive turen."),
+    broadcastGlobal: event => hub.broadcastGlobal(event),
     broadcastThread: (id, event) => hub.broadcastThread(id, event),
+    attachments: store.attachments,
+    saveCheckpoint: checkpoint => store.saveCheckpoint(checkpoint),
     mcpServers: id => {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("HTTP-serveren lytter ikke.");
       const hostname = address.family === "IPv6" ? "[::1]" : "127.0.0.1";
-      return [mcpBridge.serverForThread(id, `http://${hostname}:${address.port}`)];
+      const thread = store.getThread(id);
+      if (!thread) return [];
+      const project = store.getProject(thread.projectId);
+      const configured = project ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
+      return [mcpBridge.serverForThread(id, `http://${hostname}:${address.port}`), ...configured];
     },
   });
   const mcpBridge = new McpBridge(store, runner);
-  const hub = new WebSocketHub(server, store, runner);
+  const hub = new WebSocketHub(server, store, runner, terminals);
+  const broadcast = (event: WsServerEvent) => {
+    if (event.type === "thread.deleted") {
+      void terminals.removeWhere(session => session.threadId === event.threadId).catch(() => {});
+    } else if (event.type === "project.deleted") {
+      void terminals.removeWhere(session => session.projectId === event.projectId).catch(() => {});
+    }
+    hub.broadcastGlobal(event);
+  };
   const auth = new AuthSessions(agents, () => store.getSettings().enabledAgents, agent => hub.broadcastGlobal({ type: "agent.updated", agent }));
   const creatingWorktrees = new Map<string, number>();
-  async function createThread(input: NewThread, project: Project) {
+  async function createThread(input: NewThread, project: Project, base?: string) {
     if (input.workspaceMode !== "worktree") return store.createThread(input);
     creatingWorktrees.set(project.id, (creatingWorktrees.get(project.id) ?? 0) + 1);
     try {
-      const { path, branch } = await createGitWorktree(project.path, input.branch ?? (store.getSettings().worktreePrefix ?? "ac/") + randomUUID());
-      const thread = store.createThread({ ...input, branch, worktreePath: path });
+      const { path, branch } = await createGitWorktree(base ?? project.path, input.branch ?? (store.getSettings().worktreePrefix ?? "ac/") + randomUUID());
+      let thread;
+      try {
+        thread = store.createThread({ ...input, branch, worktreePath: path });
+      } catch (error) {
+        await removeGitWorktree(project.path, path, true).catch(() => {});
+        throw error;
+      }
       hub.broadcastGlobal({ type: "git.changed", projectId: project.id });
       return thread;
     } catch (error) {
@@ -154,7 +197,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
           autoEnabledAgents: [...settings.autoEnabledAgents, ...fresh],
           ...(settings.defaultAgentId === "demo" && { defaultAgentId: fresh[0] }),
         });
-        hub.broadcastGlobal({ type: "settings.updated", settings: updated });
+        hub.broadcastGlobal({ type: "settings.updated", settings: store.getPublicSettings() });
         for (const agent of agents.listAgents(updated.enabledAgents)) {
           if (fresh.includes(agent.id)) hub.broadcastGlobal({ type: "agent.updated", agent });
         }
@@ -181,17 +224,28 @@ export function createAppServer(options: ServerOptions | string = {}) {
           throw new AppError(403, "invalid_origin", "API-et krever lokal opprinnelse.");
         }
         if (path === "/api/health" && (req.method === "GET" || req.method === "HEAD")) return sendJson(res, 200, { ok: true, version: metadata.version });
-        const ctx = { req, res, url: new URL(raw, "http://localhost"), store, readJson, sendJson, sendError, broadcast: hub.broadcastGlobal };
-        if (await handleProjectsAndGitRoute({ ...ctx, projectBusy: id => creatingWorktrees.has(id) || store.listThreads(id).some(t => runner.isRunning(t.id)) })) return;
+        const ctx = { req, res, url: new URL(raw, "http://localhost"), store, readJson, sendJson, sendError, broadcast };
         const version = metadata.version;
-        if (handleStorageRoute({ ...ctx, version, isRunning: id => runner.isRunning(id), revokeToken: id => mcpBridge.revokeToken(id) })) return;
+        if (await handleProjectsAndGitRoute({ ...ctx,
+          projectBusy: id => creatingWorktrees.has(id) || runner.isProjectLocked(id) || store.listThreads(id).some(t => runner.isRunning(t.id)),
+          withIdleProject: (id, action) => runner.withIdleProject(id, action),
+          onWorktreeRemoved: path => terminals.removeWhere(session => session.cwd === path),
+        })) return;
+        if (await handlePlatformRoute({ ...ctx, agents, auth, terminals, runner, version, wsClients: hub.clientCount })) return;
+        if (await handleThreadPowerRoute({ ...ctx, runner, createThread, broadcastThread: hub.broadcastThread })) return;
+        if (handleStorageRoute({ ...ctx, version, isRunning: id => {
+          const thread = store.getThread(id);
+          return runner.isRunning(id) || Boolean(thread && runner.isProjectLocked(thread.projectId));
+        }, revokeToken: id => mcpBridge.revokeToken(id) })) return;
         if (await handleThreadsAndAgentsRoute({ ...ctx, agents, auth, runner, mcpBridge, createThread, version })) return;
       } else if (!/^\/ws(?:\/|$)/.test(path)) {
         return await serveWeb(req, res, root, path);
       }
       sendError(res, 404, "not_found", "Ukjent endepunkt.");
     } catch (error) {
-      if (error instanceof AppError) sendError(res, error.status, error.code, error.message);
+      if (res.headersSent) return res.destroy();
+      if (error instanceof SyntaxError) sendError(res, 400, "invalid_json", "Ugyldig JSON i forespørselen.");
+      else if (error instanceof AppError) sendError(res, error.status, error.code, error.message);
       else sendError(res, 500, "internal_error", "Kunne ikke fullføre forespørselen.");
     }
   });
@@ -202,9 +256,9 @@ export function createAppServer(options: ServerOptions | string = {}) {
       hub.close();
       const drained = new Promise<void>((resolve, reject) => closeHttp(error =>
         error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));
-      closing = Promise.all([runner.close(), auth.close(), agents.close(), drained]).then(() => {
+      closing = Promise.all([runner.close(), auth.close(), agents.close(), antigravity.close(), terminals.close(), drained]).then(() => {
         store.close();
-        if (testDir) rmSync(testDir, { recursive: true, force: true });
+        for (const directory of [testDir, memoryDir]) if (directory) rmSync(directory, { recursive: true, force: true });
       });
     }
     if (callback) void closing.then(() => callback(), callback);

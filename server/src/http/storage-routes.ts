@@ -36,7 +36,7 @@ export function handleStorageRoute(ctx: StorageContext): boolean {
   } else if (req.method === "GET" && url.pathname === "/api/export/threads") {
     const format = url.searchParams.get("format") ?? "json";
     if (format !== "json" && format !== "markdown") throw new AppError(400, "invalid_format", "Velg json eller markdown.");
-    const redact = redactCredentials(store.getSettings());
+    const redact = redactCredentials(store.getRuntimeSettings());
     const threads = store.listThreads().map(({ id, projectId, title, agentId, modelId, archived, createdAt, updatedAt }) => ({
       id, projectId, title: redact(title), agentId, modelId: modelId && redact(modelId), archived, createdAt, updatedAt,
       messages: store.getTimeline(id).filter((item): item is ExportedMessage => item.type === "user" || item.type === "assistant")

@@ -1,13 +1,23 @@
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
-import { basename } from "node:path";
+import { chmodSync, closeSync, openSync, statSync } from "node:fs";
+import { basename, dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
-import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, USAGE_PERIOD_MS, USAGE_PERIODS } from "../../shared/protocol.ts";
+import { ANTIGRAVITY_API_KEY, DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, USAGE_PERIOD_MS, USAGE_PERIODS } from "../../shared/protocol.ts";
 import type {
   AppSettings, ReasoningEffort, CreateProject, CreateThread, LinkedReview, Project, Thread, TimelineItem,
-  AgentUsageWindow, StorageStats, TurnReceipt, UpdateProject, UpdateThread, UsagePeriod, UsageSummary, UsageWindow,
+  ThreadSearchResult, AgentUsageWindow, StorageStats, TurnReceipt, UpdateProject, UpdateThread, UsagePeriod, UsageSummary, UsageWindow,
 } from "../../shared/protocol.ts";
+
+import { Attachments } from "./attachments.ts";
+import { releaseCheckpoint, type StoredCheckpoint } from "./checkpoints.ts";
+import { AppError } from "./store-types.ts";
+import { canonicalAgentId } from "./agents.ts";
+import { McpServers } from "./mcp-servers.ts";
+import { Secrets } from "./secrets.ts";
+
+const sensitiveEnvironment = /(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)(?:$|_)/i;
+const envSecretKey = (kind: "agent" | "custom", id: string, name: string) => `env.${kind}.${id}.${name}`;
 
 export const DEFAULT_SETTINGS: AppSettings = {
   theme: "dark",
@@ -33,6 +43,13 @@ export const DEFAULT_SETTINGS: AppSettings = {
   worktreePrefix: "ac/",
   agentConfigs: {},
   customAgents: [],
+  themePreset: "obsidian", accentColor: "", fontFamily: "", monoFontFamily: "", panelAnimations: true,
+  timestampFormat: "locale", diffLayout: "stacked", diffWordWrap: false, diffHideTestFiles: false,
+  showTokenCounts: false, threadTitleInstructions: "", idleCompactionMinutes: 0,
+  sidebarAutoSettleDays: 0, sidebarProjectSortOrder: "updated_at", sidebarThreadSortOrder: "updated_at",
+  snoozePresets: [60, 240, 1440], threadTagsCatalog: [], mergeMethod: "merge",
+  branchNamingTemplate: "", worktreeAutoPrune: false, worktreeSetupScript: "", keybindings: {},
+  disabledSkills: [], labs: {},
 };
 
 const FIVE_HOURS = 5 * 60 * 60 * 1000;
@@ -44,7 +61,7 @@ const PROJECT_FIELDS = `
   fallback_agent_id AS fallbackAgentId, default_workspace_mode AS defaultWorkspaceMode,
   actions_json AS actions, created_at AS createdAt, updated_at AS updatedAt`;
 const THREAD_FIELDS = `
-  id, project_id AS projectId, title, agent_id AS agentId, model_id AS modelId,
+  id, project_id AS projectId, title, tags_json AS tags, agent_id AS agentId, model_id AS modelId,
   permission_mode AS permissionMode, plan_mode AS planMode, reasoning_effort AS reasoningEffort,
   worktree_path AS worktreePath,
   branch, pinned, archived, unread, snoozed_until AS snoozedUntil, running,
@@ -57,9 +74,10 @@ type ProjectRow = Omit<Project, "pinned" | "archived" | "actions"> & {
   archived: number;
   actions: string;
 };
-type ThreadRow = Omit<Thread, "planMode" | "reasoningEffort" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus"> & {
+type ThreadRow = Omit<Thread, "planMode" | "reasoningEffort" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus" | "tags"> & {
   reasoningEffort: string | null;
   planMode: number;
+  tags: string | null;
   pinned: number;
   archived: number;
   unread: number;
@@ -74,13 +92,16 @@ type ThreadPatch = UpdateThread & Partial<Pick<Thread,
 >>;
 
 function toProject(row: ProjectRow): Project {
-  return { ...row, pinned: !!row.pinned, archived: !!row.archived, actions: JSON.parse(row.actions) as Project["actions"] };
+  return { ...row, defaultAgentId: row.defaultAgentId && canonicalAgentId(row.defaultAgentId),
+    fallbackAgentId: row.fallbackAgentId && canonicalAgentId(row.fallbackAgentId), pinned: !!row.pinned, archived: !!row.archived, actions: JSON.parse(row.actions) as Project["actions"] };
 }
 
 function toThread(row: ThreadRow): Thread {
   const { lastStatus, reasoningEffort, ...fields } = row;
   return {
     ...fields,
+    agentId: canonicalAgentId(fields.agentId),
+    tags: fields.tags ? JSON.parse(fields.tags) as string[] : [],
     reasoningEffort: REASONING_EFFORTS.includes(reasoningEffort as ReasoningEffort)
       ? reasoningEffort as ReasoningEffort : DEFAULT_REASONING_EFFORT,
     planMode: !!fields.planMode,
@@ -102,9 +123,21 @@ export class AppStore {
   private readonly db: DatabaseSync;
 
   private readonly dbPath: string;
+  readonly secrets: Secrets;
+  readonly attachments: Attachments;
+  readonly mcpServers: McpServers;
 
-  constructor(dbPath: string) {
+  constructor(dbPath: string, dataDir = dirname(dbPath)) {
     this.dbPath = dbPath;
+    if (dbPath !== ":memory:") {
+      const fd = openSync(dbPath, "a", 0o600);
+      closeSync(fd);
+      chmodSync(dbPath, 0o600);
+      for (const suffix of ["-wal", "-shm"]) {
+        try { chmodSync(dbPath + suffix, 0o600); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+      }
+    }
     this.db = new DatabaseSync(dbPath);
     try {
       this.db.exec(`
@@ -150,6 +183,19 @@ export class AppStore {
       if (!threadColumns.some(({ name }) => name === "reasoning_effort")) {
         this.db.exec("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT");
       }
+      if (!threadColumns.some(({ name }) => name === "tags_json")) this.db.exec("ALTER TABLE threads ADD COLUMN tags_json TEXT");
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS turn_checkpoints (
+          id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+          checkpoint_json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS checkpoints_by_thread ON turn_checkpoints(thread_id);
+      `);
+      this.db.function("fold_search", { deterministic: true }, value => typeof value === "string" ? value.toLocaleLowerCase("nb") : "");
+      this.secrets = new Secrets(this.db);
+      this.attachments = new Attachments(this.db, dataDir);
+      this.mcpServers = new McpServers(this.db, this.secrets);
+      this.migrateProviderSettings();
     } catch (error) {
       this.db.close();
       throw error;
@@ -160,25 +206,122 @@ export class AppStore {
     this.db.close();
   }
 
+  getPublicSettings(): AppSettings {
+    return { ...this.getSettings(), secretMetadata: this.secrets.list() };
+  }
+
+  sqliteVersion(): string {
+    return (this.db.prepare("SELECT sqlite_version() AS version").get() as { version: string }).version;
+  }
+
+  getRuntimeSettings(): AppSettings {
+    const settings = this.getSettings();
+    const rows = this.db.prepare("SELECT key, value FROM secrets WHERE key GLOB 'env.*'").all() as { key: string; value: string }[];
+    const credentials = new Map<string, Record<string, string>>();
+    for (const { key, value } of rows) {
+      const separator = key.lastIndexOf(".");
+      const scope = key.slice(0, separator);
+      const name = key.slice(separator + 1);
+      if (!/^[a-z_][a-z0-9_]*$/i.test(name) || Object.hasOwn(Object.prototype, name)) continue;
+      if (!credentials.has(scope)) credentials.set(scope, {});
+      credentials.get(scope)![name] = value;
+    }
+    const configs = settings.agentConfigs ?? {};
+    const ids = new Set([
+      ...Object.keys(configs), ...[...credentials.keys()].filter(key => key.startsWith("env.agent.")).map(key => key.slice("env.agent.".length)),
+    ]);
+    settings.agentConfigs = Object.fromEntries([...ids].map(id => {
+      const config = Object.hasOwn(configs, id) ? configs[id] : undefined;
+      return [id, { ...config, envVars: { ...config?.envVars, ...credentials.get(`env.agent.${id}`) } }];
+    }));
+    settings.customAgents = settings.customAgents?.map(agent => ({
+      ...agent, envVars: { ...agent.envVars, ...credentials.get(`env.custom.${agent.id}`) },
+    }));
+    return settings;
+  }
+
+  private extractEnvironmentSecrets(settings: AppSettings, write: boolean): AppSettings {
+    const clean = (kind: "agent" | "custom", id: string, vars?: Record<string, string>) => {
+      if (!vars) return undefined;
+      const values = Object.entries(vars);
+      for (const [name, value] of values) {
+        if (!write || !sensitiveEnvironment.test(name) || typeof value !== "string") continue;
+        const key = id === "acp:antigravity" && /^(?:GEMINI|GOOGLE)_API_KEY$/i.test(name)
+          ? ANTIGRAVITY_API_KEY : envSecretKey(kind, id, name);
+        if (value.trim()) this.secrets.put(key, value);
+        else this.secrets.remove(key);
+      }
+      return Object.fromEntries(values.filter(([name]) => !sensitiveEnvironment.test(name)));
+    };
+    const { secretMetadata: _metadata, ...stored } = settings;
+    return {
+      ...stored,
+      agentConfigs: Object.fromEntries(Object.entries(settings.agentConfigs ?? {}).map(([id, config]) =>
+        [id, { ...config, envVars: clean("agent", id, config.envVars) }])),
+      customAgents: settings.customAgents?.map(agent => ({ ...agent, envVars: clean("custom", agent.id, agent.envVars) })),
+    };
+  }
+
+  private migrateProviderSettings() {
+    const legacy = "acp:gemini";
+    const primary = canonicalAgentId(legacy);
+    const row = this.db.prepare("SELECT value FROM kv WHERE key = 'settings'").get() as { value: string } | undefined;
+    const saved = row ? JSON.parse(row.value) as Partial<AppSettings> : undefined;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("UPDATE threads SET agent_id = ?, model_id = NULL WHERE agent_id = ?").run(primary, legacy);
+      this.db.prepare("UPDATE projects SET default_agent_id = ?, default_model_id = NULL WHERE default_agent_id = ?").run(primary, legacy);
+      this.db.prepare("UPDATE projects SET fallback_agent_id = ? WHERE fallback_agent_id = ?").run(primary, legacy);
+      if (saved) {
+        const settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
+        settings.defaultAgentId = canonicalAgentId(settings.defaultAgentId);
+        settings.fallbackAgentId = settings.fallbackAgentId && canonicalAgentId(settings.fallbackAgentId);
+        settings.enabledAgents = [...new Set(settings.enabledAgents.map(canonicalAgentId))];
+        settings.autoEnabledAgents = [...new Set(settings.autoEnabledAgents.map(canonicalAgentId))];
+        settings.favoriteModels = settings.favoriteModels.filter(model => !model.startsWith(legacy + "/"));
+        if (settings.agentConfigs) delete settings.agentConfigs[legacy];
+        const clean = this.extractEnvironmentSecrets(settings, true);
+        if (JSON.stringify(clean) !== JSON.stringify(saved)) this.db.prepare("UPDATE kv SET value = ? WHERE key = 'settings'").run(JSON.stringify(clean));
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
   getSettings(): AppSettings {
     const row = this.db.prepare("SELECT value FROM kv WHERE key = 'settings'").get() as { value: string } | undefined;
     const saved = row ? JSON.parse(row.value) as Partial<AppSettings> : {};
-    return { ...structuredClone(DEFAULT_SETTINGS), ...saved };
+    return this.extractEnvironmentSecrets({ ...structuredClone(DEFAULT_SETTINGS), ...saved }, false);
   }
 
   patchSettings(patch: Partial<AppSettings>): AppSettings {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const settings = this.getSettings();
+      if (patch.customAgents) {
+        const keep = new Set(patch.customAgents.map(agent => agent.id));
+        const remove = this.db.prepare("DELETE FROM secrets WHERE substr(key, 1, ?) = ? AND instr(substr(key, ?), '.') = 0");
+        for (const { id } of settings.customAgents ?? []) {
+          if (keep.has(id)) continue;
+          for (const kind of ["agent", "custom"]) {
+            const prefix = `env.${kind}.${id}.`;
+            // The final dotted segment is the environment-variable name, so only remove keys for this exact agent.
+            remove.run(prefix.length, prefix, prefix.length + 1);
+          }
+        }
+      }
       for (const key of Object.keys(settings) as (keyof AppSettings)[]) {
         if (patch[key] !== undefined) Object.assign(settings, { [key]: patch[key] });
       }
+      const safe = this.extractEnvironmentSecrets(settings, true);
       this.db.prepare(`
         INSERT INTO kv (key, value) VALUES ('settings', ?)
         ON CONFLICT(key) DO UPDATE SET value = excluded.value
-      `).run(JSON.stringify(settings));
+      `).run(JSON.stringify(safe));
       this.db.exec("COMMIT");
-      return settings;
+      return safe;
     } catch (error) {
       this.db.exec("ROLLBACK");
       throw error;
@@ -206,11 +349,14 @@ export class AppStore {
       const remove = this.db.prepare("DELETE FROM threads WHERE id = ?");
       const clearReceipts = this.db.prepare("DELETE FROM turn_receipts WHERE thread_id = ?");
       const deleted = rows.map(({ id }) => id).filter(id => !isRunning(id));
+      const checkpoints = deleted.flatMap(id => this.listCheckpoints(id));
       for (const id of deleted) {
         remove.run(id);
         clearReceipts.run(id);
       }
       this.db.exec("COMMIT");
+      for (const id of deleted) this.clearThreadFiles(id);
+      for (const checkpoint of checkpoints) void releaseCheckpoint(checkpoint);
       return deleted;
     } catch (error) {
       this.db.exec("ROLLBACK");
@@ -266,7 +412,23 @@ export class AppStore {
   }
 
   deleteProject(id: string): boolean {
-    return this.db.prepare("DELETE FROM projects WHERE id = ?").run(id).changes !== 0;
+    const threads = this.listThreads(id);
+    const checkpoints = threads.flatMap(thread => this.listCheckpoints(thread.id));
+    this.db.exec("BEGIN IMMEDIATE");
+    let deleted;
+    try {
+      this.db.prepare("DELETE FROM turn_receipts WHERE thread_id IN (SELECT id FROM threads WHERE project_id = ?)").run(id);
+      deleted = this.db.prepare("DELETE FROM projects WHERE id = ?").run(id).changes !== 0;
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    if (deleted) {
+      for (const thread of threads) this.clearThreadFiles(thread.id);
+      for (const checkpoint of checkpoints) void releaseCheckpoint(checkpoint);
+    }
+    return deleted;
   }
 
   listThreads(projectId?: string): Thread[] {
@@ -287,16 +449,16 @@ export class AppStore {
     const now = Date.now();
     const row = this.db.prepare(`
       INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, plan_mode, reasoning_effort,
-        worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, created_at, updated_at)
-      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, tags_json, created_at, updated_at)
+      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM projects WHERE id = ?
       RETURNING ${THREAD_FIELDS}
     `).get(
-      input.id ?? randomUUID(), input.title ?? "Ny tråd", input.agentId, input.modelId ?? null,
+      input.id ?? randomUUID(), input.title ?? "Ny tråd", canonicalAgentId(input.agentId), input.modelId ?? null,
       input.permissionMode ?? null, Number(input.planMode ?? false),
       input.reasoningEffort ?? this.getSettings().defaultReasoningEffort ?? DEFAULT_REASONING_EFFORT, input.worktreePath ?? null,
       input.branch ?? null, Number(input.pinned ?? false), Number(input.archived ?? false),
-      Number(input.unread ?? false), input.snoozedUntil ?? null, input.parentThreadId ?? null,
+      Number(input.unread ?? false), input.snoozedUntil ?? null, input.parentThreadId ?? null, JSON.stringify(input.tags ?? []),
       now, now, input.projectId,
     ) as ThreadRow | undefined;
     if (!row) throw new Error("Fant ikke prosjektet.");
@@ -306,7 +468,8 @@ export class AppStore {
   updateThread(id: string, patch: ThreadPatch): Thread | null {
     const row = this.update<ThreadRow>("threads", THREAD_FIELDS, id, {
       title: patch.title,
-      agent_id: patch.agentId,
+      agent_id: patch.agentId && canonicalAgentId(patch.agentId),
+      tags_json: patch.tags === undefined ? undefined : JSON.stringify(patch.tags),
       model_id: patch.modelId,
       permission_mode: patch.permissionMode,
       plan_mode: flag(patch.planMode),
@@ -326,7 +489,125 @@ export class AppStore {
   }
 
   deleteThread(id: string): boolean {
-    return this.db.prepare("DELETE FROM threads WHERE id = ?").run(id).changes !== 0;
+    const checkpoints = this.listCheckpoints(id);
+    this.db.exec("BEGIN IMMEDIATE");
+    let deleted;
+    try {
+      this.db.prepare("DELETE FROM turn_receipts WHERE thread_id = ?").run(id);
+      deleted = this.db.prepare("DELETE FROM threads WHERE id = ?").run(id).changes !== 0;
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+    if (deleted) {
+      this.clearThreadFiles(id);
+      for (const checkpoint of checkpoints) void releaseCheckpoint(checkpoint);
+    }
+    return deleted;
+  }
+
+  private clearThreadFiles(id: string) {
+    try { this.attachments.removeFiles(id); }
+    catch { console.warn("Kunne ikke rydde opp i vedleggsfilene."); }
+  }
+
+  searchThreads(query: string, filters: { projectId?: string; archived?: boolean; tag?: string }): ThreadSearchResult[] {
+    const needle = query.toLocaleLowerCase("nb");
+    const contentMatch = `json_extract(item_json, '$.type') IN ('user', 'assistant') AND
+      instr(fold_search(json_extract(item_json, '$.text')), ?) > 0`;
+    const rows = this.db.prepare(`SELECT ${THREAD_FIELDS} FROM threads
+      WHERE (? IS NULL OR project_id = ?) AND (? IS NULL OR archived = ?)
+        AND (? IS NULL OR EXISTS (SELECT 1 FROM json_each(tags_json) WHERE value = ?))
+        AND (? = '' OR instr(fold_search(title), ?) > 0 OR EXISTS (
+          SELECT 1 FROM timeline_items WHERE thread_id = threads.id AND ${contentMatch}
+        ))
+      ORDER BY updated_at DESC, rowid DESC LIMIT 100`)
+      .all(filters.projectId ?? null, filters.projectId ?? null, filters.archived === undefined ? null : Number(filters.archived),
+        Number(filters.archived ?? false), filters.tag ?? null, filters.tag ?? null, needle, needle, needle) as ThreadRow[];
+    const matches = this.db.prepare(`SELECT id, json_extract(item_json, '$.text') AS text FROM timeline_items
+      WHERE thread_id = ? AND ${contentMatch} ORDER BY seq DESC LIMIT 5`);
+    return rows.map(row => ({
+      thread: toThread(row), matches: needle ? (matches.all(row.id, needle) as { id: string; text: string }[]).map(item => {
+        const index = item.text.toLocaleLowerCase("nb").indexOf(needle);
+        const start = Math.max(0, index - 55);
+        const end = Math.min(item.text.length, index + needle.length + 90);
+        return { itemId: item.id, snippet: `${start ? "…" : ""}${item.text.slice(start, end)}${end < item.text.length ? "…" : ""}` };
+      }) : [],
+    }));
+  }
+
+  copyTimeline(source: string, target: string, items: TimelineItem[]) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const turnIds = new Map<string, string>();
+      const attachmentIds = new Map<string, string>();
+      for (const original of items) {
+        if (original.turnId && !turnIds.has(original.turnId)) turnIds.set(original.turnId, randomUUID());
+        const item = { ...original, id: randomUUID(), threadId: target, turnId: original.turnId ? turnIds.get(original.turnId)! : null };
+        if (item.type === "user" && item.attachmentIds?.length) {
+          item.attachmentIds = this.attachments.forThread(source, item.attachmentIds).map(metadata => {
+            const existing = attachmentIds.get(metadata.id);
+            if (existing) return existing;
+            const cloned = this.attachments.clone(metadata, target).id;
+            attachmentIds.set(metadata.id, cloned);
+            return cloned;
+          });
+        }
+        if (item.type === "assistant" || item.type === "thinking") item.streaming = false;
+        if (item.type === "tool" && item.status === "running") item.status = "error";
+        if (item.type === "approval" && item.status === "pending") item.status = "cancelled";
+        this.upsertTimelineItem(item);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      this.clearThreadFiles(target);
+      throw error;
+    }
+  }
+
+  truncateTimeline(threadId: string, itemId: string) {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const from = this.db.prepare("SELECT seq FROM timeline_items WHERE id = ? AND thread_id = ?").get(itemId, threadId) as { seq: number } | undefined;
+      if (!from) throw new AppError(404, "timeline_item_not_found", "Fant ikke elementet i tidslinjen.");
+      const turns = this.db.prepare(`SELECT DISTINCT turn_id AS id FROM timeline_items WHERE thread_id = ? AND seq >= ? AND turn_id IS NOT NULL`)
+        .all(threadId, from.seq) as { id: string }[];
+      this.db.prepare("DELETE FROM timeline_items WHERE thread_id = ? AND seq >= ?").run(threadId, from.seq);
+      const receipts = this.db.prepare("DELETE FROM turn_receipts WHERE thread_id = ? AND turn_id = ?");
+      const checkpoints = this.db.prepare("DELETE FROM turn_checkpoints WHERE thread_id = ? AND id = ? RETURNING checkpoint_json");
+      const removed = [];
+      for (const { id } of turns) {
+        receipts.run(threadId, id);
+        const row = checkpoints.get(threadId, id) as { checkpoint_json: string } | undefined;
+        if (row) removed.push(JSON.parse(row.checkpoint_json) as StoredCheckpoint);
+      }
+      const thread = this.updateThread(threadId, { lastStatus: "idle", unread: false });
+      this.db.exec("COMMIT");
+      return { thread, removed };
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  listCheckpoints(threadId: string): StoredCheckpoint[] {
+    const rows = this.db.prepare("SELECT checkpoint_json FROM turn_checkpoints WHERE thread_id = ? ORDER BY rowid DESC")
+      .all(threadId) as { checkpoint_json: string }[];
+    return rows.map(row => JSON.parse(row.checkpoint_json) as StoredCheckpoint);
+  }
+
+  getCheckpoint(threadId: string, id: string): StoredCheckpoint | undefined {
+    const row = this.db.prepare("SELECT checkpoint_json FROM turn_checkpoints WHERE thread_id = ? AND id = ?").get(threadId, id) as
+      { checkpoint_json: string } | undefined;
+    return row && JSON.parse(row.checkpoint_json) as StoredCheckpoint;
+  }
+
+  saveCheckpoint(checkpoint: StoredCheckpoint) {
+    this.db.prepare(`INSERT INTO turn_checkpoints VALUES (?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json`)
+      .run(checkpoint.id, checkpoint.threadId, JSON.stringify(checkpoint));
   }
 
   getTimeline(threadId: string): TimelineItem[] {
