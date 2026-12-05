@@ -1,10 +1,13 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGENT_CATALOG, type AgentAuthMethod, type AgentCatalogEntry } from "../../shared/agents.ts";
 import type { AgentModelOption, AgentRuntimeConfig, AgentStatus, AppSettings, CustomAgentDefinition } from "../../shared/protocol.ts";
 import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, type AcpFailureKind } from "./acp-client.ts";
-import { findCommands, nativeAccount, nativeProviders, runtimeEnvironment, versionOf, type AgentCommand } from "./agents/runtime.ts";
+import { findCommands, nativeAccount, nativeProviders, runtimeEnvironment, runProbe, versionOf, type AgentCommand } from "./agents/runtime.ts";
+import { AntigravityRuntime, antigravityAuthIssue, antigravityEnvironment, antigravityProfile, clearAntigravityLogin,
+  compareVersions, minVersion, prepareAntigravityProfile } from "./agents/antigravity.ts";
 import { AppError } from "./store-types.ts";
 
 const catalog = new Map(AGENT_CATALOG.map(agent => [agent.id, agent]));
@@ -35,16 +38,13 @@ const unprobed: Probe = { installed: false, authenticated: false, ready: false, 
 const demo: Probe = { installed: true, authenticated: true, ready: true, models: [...demoModels], driverMode: "demo" };
 
 export function canonicalAgentId(id: string): string {
-  return id === "acp:claude" ? "acp:claude-code" : id;
+  if (id === "acp:claude") return "acp:claude-code";
+  if (id === "acp:gemini") return "acp:antigravity";
+  return id;
 }
 
 export function isAgentId(id: string, custom?: readonly CustomAgentDefinition[]): boolean {
   return catalog.has(canonicalAgentId(id)) || custom?.some(agent => agent.id === id) === true;
-}
-
-function runtimeKey({ config, custom }: Entry): string {
-  return JSON.stringify([config.binaryPath, config.homePath, config.shadowHomePath, config.launchArgs, config.envVars,
-    custom?.command, custom?.args, custom?.envVars]);
 }
 
 function configuredModels(models: AgentModelOption[], { hiddenModels = [], modelOrder = [] }: AgentRuntimeConfig) {
@@ -54,11 +54,27 @@ function configuredModels(models: AgentModelOption[], { hiddenModels = [], model
     .map(model => ({ ...model }));
 }
 
-async function checkAdapter(entry: Entry, commands: string[], env: NodeJS.ProcessEnv, secrets: string[], signal: AbortSignal): Promise<Probe> {
+const antigravityClientOptions = {
+  timeoutMs: 30_000,
+  onOutput(output: string) {
+    if (/https:\/\/accounts\.google\.com\/o\/oauth2\//.test(output)) throw new AcpFailure("auth");
+  },
+};
+
+async function checkAdapter(entry: Entry, commands: string[], env: NodeJS.ProcessEnv, secrets: string[], signal: AbortSignal,
+  antigravity?: { version: string | null; args: string[]; issue?: string },
+): Promise<Probe> {
   const { agent, config, custom } = entry;
-  const runtime: AgentCommand = { command: commands[0], args: [...agent.args ?? [], ...config.launchArgs ?? []], env };
+  const runtime: AgentCommand = { command: commands[0], args: [...antigravity?.args ?? agent.args ?? [], ...config.launchArgs ?? []], env,
+    ...(antigravity && antigravityClientOptions) };
   const installed: Probe = { ...unprobed, installed: true, runtime, driverMode: "acp" };
-  if (!custom) {
+  if (antigravity) {
+    installed.version = antigravity.version;
+    if (!antigravity.version || compareVersions(antigravity.version, minVersion) < 0) {
+      return { ...installed, failure: "crash", error: `Antigravity krever versjon ${minVersion} eller nyere.` };
+    }
+    if (antigravity.issue) return { ...installed, failure: "auth", error: antigravity.issue };
+  } else if (!custom) {
     const versionSignal = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
     for (const command of commands) {
       const version = await versionOf(command, env, versionSignal, secrets).catch(() => undefined);
@@ -77,7 +93,7 @@ async function checkAdapter(entry: Entry, commands: string[], env: NodeJS.Proces
     const pi = agent.id === "pi";
     client = new AcpClient({
       ...runtime, args: pi ? [...runtime.args ?? [], "--no-session"] : runtime.args, cwd,
-      signal: AbortSignal.any([signal, AbortSignal.timeout(5_000)]),
+      signal: AbortSignal.any([signal, AbortSignal.timeout(antigravity ? 35_000 : 5_000)]),
     }, pi ? "pi" : "acp");
     let models: AgentModelOption[];
     if (pi) {
@@ -121,8 +137,84 @@ export class AgentRegistry {
 
   private readonly getSettings: () => Pick<AppSettings, "agentConfigs" | "customAgents">;
 
-  constructor(getSettings: AgentRegistry["getSettings"] = () => ({})) {
+  readonly antigravity: AntigravityRuntime;
+  private readonly antigravityKey: () => string | undefined;
+
+  constructor(getSettings: AgentRegistry["getSettings"] = () => ({}), antigravity = new AntigravityRuntime(), key = () => undefined as string | undefined) {
     this.getSettings = getSettings;
+    this.antigravity = antigravity;
+    this.antigravityKey = key;
+  }
+
+  private runtimeKey({ agent, config, custom }: Entry): string {
+    const key = agent.id === "acp:antigravity" && this.antigravityKey();
+    const digest = key ? createHash("sha256").update(key).digest("hex") : null;
+    return JSON.stringify([digest, config.binaryPath, config.homePath, config.shadowHomePath, config.launchArgs,
+      config.envVars, config.authMethod, config.gcpProject, config.gcpLocation,
+      custom?.command, custom?.args, custom?.envVars]);
+  }
+
+  antigravityStatus(checkUpdate = true) {
+    const { config } = this.requireEntry("acp:antigravity");
+    return this.antigravity.status(config, runtimeEnvironment("acp:antigravity", config), checkUpdate);
+  }
+
+  installAntigravity() {
+    const { config } = this.requireEntry("acp:antigravity");
+    this.antigravity.install(config, runtimeEnvironment("acp:antigravity", config));
+  }
+
+  invalidate(agentId: string) { this.states.delete(canonicalAgentId(agentId)); }
+
+  private antigravityContext(config: AgentRuntimeConfig) {
+    const profile = antigravityProfile(this.antigravity.profileRoot, config);
+    const key = this.antigravityKey();
+    const env = antigravityEnvironment(runtimeEnvironment("acp:antigravity", config), profile, config, key);
+    return { profile, key, env };
+  }
+
+  async logout(agentId: string) {
+    const id = canonicalAgentId(agentId);
+    const { config, custom } = this.requireEntry(id);
+    if (id === "acp:antigravity") {
+      const { profile, env } = this.antigravityContext(config);
+      if (!config.authMethod || config.authMethod === "google-account" || config.authMethod === "gemini-enterprise") {
+        const runtime = await this.antigravity.locate(config, env);
+        let loggedOut = false;
+        let client: AcpClient | undefined;
+        const cwd = await mkdtemp(join(tmpdir(), "agentic-code-logout-"));
+        try {
+          if (runtime.executablePath) {
+            const args = await prepareAntigravityProfile(profile, config);
+            client = new AcpClient({ command: runtime.executablePath, args, env, cwd,
+              signal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(15_000)]) });
+            await client.initialize();
+            await client.logout();
+            loggedOut = true;
+          }
+        } catch {
+          // Older runtimes can still log out by deleting the local token.
+        } finally {
+          await client?.close();
+          await rm(cwd, { recursive: true, force: true });
+        }
+        if (!await clearAntigravityLogin(profile) && !loggedOut) {
+          throw new AppError(409, "logout_failed", "Kunne ikke bekrefte utloggingen. Fant ingen lagret pålogging i Antigravity-profilen.");
+        }
+      }
+    } else {
+      const native = nativeProviders.get(id);
+      const env = runtimeEnvironment(id, config, custom);
+      const [path] = await findCommands(native ? [config.binaryPath || native] : [], env);
+      if (!native || !path) throw new AppError(409, "logout_unavailable", "Fant ingen utloggingskommando for agenten.");
+      try {
+        await runProbe(path, native === "codex" ? ["logout"] : ["auth", "logout"], env, this.shutdown.signal);
+      } catch {
+        throw new AppError(409, "logout_failed", "Agenten kunne ikke fullføre utloggingen.");
+      }
+    }
+    this.invalidate(id);
+    return id === "acp:antigravity" && (config.authMethod === "gemini-api-key" || config.authMethod === "vertex-ai");
   }
 
   listAgents(enabledIds: readonly string[]): AgentStatus[] {
@@ -133,7 +225,7 @@ export class AgentRegistry {
     const id = canonicalAgentId(agentId);
     const entry = this.requireEntry(id);
     if (id === "demo") return this.status(entry, enabledIds);
-    const key = runtimeKey(entry);
+    const key = this.runtimeKey(entry);
     let state = this.states.get(id);
     if (state?.key !== key || !state.pending) {
       const current: ProbeState = { key, result: state?.key === key ? state.result : undefined };
@@ -142,6 +234,20 @@ export class AgentRegistry {
       const probe = this.schedule(async () => {
         signal.throwIfAborted();
         const { agent, config, custom } = entry;
+        if (id === "acp:antigravity") {
+          const { env, profile, key: apiKey } = this.antigravityContext(config);
+          const located = await this.antigravity.locate(config, env);
+          if (!located.executablePath) {
+            current.result = { ...unprobed, failure: "crash", error: "Fant ikke Antigravity. Installer kjøremiljøet eller oppgi en binærfil." };
+          } else {
+            const args = await prepareAntigravityProfile(profile, config);
+            current.result = { ...unprobed, installed: true, version: located.version };
+            onInstalled?.(this.status(entry, enabledIds));
+            current.result = await checkAdapter(entry, [located.executablePath], env, [apiKey ?? ""], signal,
+              { version: located.version, args, issue: antigravityAuthIssue(config, apiKey) });
+          }
+          return;
+        }
         const env = runtimeEnvironment(id, config, custom);
         const native = nativeProviders.get(id);
         const adapterCommands = config.binaryPath && !native ? [config.binaryPath] : [agent.command, ...agent.fallbackCommands ?? []];
@@ -169,7 +275,7 @@ export class AgentRegistry {
     }
     await state.pending;
     const latest = this.requireEntry(id);
-    if (runtimeKey(latest) !== key) return this.probeAgent(agentId, enabledIds, onInstalled);
+    if (this.runtimeKey(latest) !== key || this.states.get(id) !== state) return this.probeAgent(agentId, enabledIds, onInstalled);
     return this.status(latest, enabledIds);
   }
 
@@ -205,8 +311,26 @@ export class AgentRegistry {
     if (entry) return this.cached(entry)?.failure;
   }
 
-  async loginFor(agentId: string): Promise<AgentCommand & { method: AgentAuthMethod }> {
+  async loginFor(agentId: string): Promise<AgentCommand & { method: AgentAuthMethod; antigravityAcp?: boolean }> {
     const { agent, config, custom } = this.requireEntry(canonicalAgentId(agentId));
+    if (agent.id === "acp:antigravity") {
+      const { profile, key, env } = this.antigravityContext(config);
+      const issue = antigravityAuthIssue(config, key);
+      if (issue) throw new AppError(400, "auth_config_missing", issue);
+      const located = await this.antigravity.locate(config, env);
+      if (!located.executablePath || !located.version || compareVersions(located.version, minVersion) < 0) {
+        throw new AppError(409, "login_helper_missing", `Installer Antigravity ${minVersion} eller nyere før du logger inn.`);
+      }
+      const args = await prepareAntigravityProfile(profile, config);
+      const personal = !config.authMethod || config.authMethod === "google-account";
+      const browser = personal || config.authMethod === "gemini-enterprise";
+      if (browser) {
+        delete env.DISPLAY;
+        delete env.WAYLAND_DISPLAY;
+      }
+      return { command: located.executablePath, args: personal ? [...args, "--login"] : args, env,
+        method: browser ? "google-code" : "cli", antigravityAcp: !personal };
+    }
     const [name, ...args] = agent.loginCommand;
     if (!name) throw new AppError(400, "auth_unavailable", "Denne agenten har ingen innloggingskommando.");
     const env = runtimeEnvironment(agent.id, config, custom);
@@ -243,7 +367,7 @@ export class AgentRegistry {
 
   private cached(entry: Entry): Probe | undefined {
     const state = this.states.get(entry.agent.id);
-    if (state?.key === runtimeKey(entry)) return state.result;
+    if (state?.key === this.runtimeKey(entry)) return state.result;
   }
 
   private status(entry: Entry, enabledIds: readonly string[]): AgentStatus {
@@ -252,8 +376,10 @@ export class AgentRegistry {
     return {
       id: agent.id, name: config.displayName || agent.name, tier: agent.tier,
       installCommand: agent.installCommand, canTerminalInstall: agent.canTerminalInstall,
-      loginCommand: [...agent.loginCommand], accent: agent.accent, brand: agent.brand,
-      authMethod: agent.authMethod ?? (agent.loginCommand.length ? "cli" : undefined), description: custom?.description,
+      loginCommand: agent.id === "acp:antigravity" && config.authMethod &&
+        config.authMethod !== "google-account" ? [] : [...agent.loginCommand], accent: agent.accent, brand: agent.brand,
+      authMethod: agent.id === "acp:antigravity" && (config.authMethod === "gemini-api-key" || config.authMethod === "vertex-ai")
+        ? "cli" : agent.authMethod ?? (agent.loginCommand.length ? "cli" : undefined), description: custom?.description,
       ...probe, models: configuredModels(probe.models, config),
       enabled: enabledIds.some(id => canonicalAgentId(id) === agent.id),
     };

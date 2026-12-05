@@ -4,26 +4,17 @@
  * declares them, and it falls back to the documented defaults when an older server leaves them out.
  */
 import type {
-  AgentStatus, AppSettings, PermissionMode, ReasoningEffort,
+  AgentRuntimeConfig, AgentStatus, AppSettings, PermissionMode, ReasoningEffort,
 } from "../../../shared/protocol.ts";
 
 export type Density = "compact" | "comfortable";
 export type FontSize = "sm" | "md" | "lg";
-export type EditorId = "vscode" | "cursor" | "zed" | "terminal";
+export type EditorId = NonNullable<AppSettings["defaultEditor"]>;
 export type DriverMode = "native-cli" | "acp" | "demo";
 export type AuthMethod = "chatgpt-oauth" | "claude-oauth" | "google-code" | "cli";
 export type AuthSessionStatus = "pending" | "awaiting-code" | "completed" | "failed";
 
-export interface AgentConfig {
-  displayName?: string;
-  binaryPath?: string;
-  homePath?: string;
-  shadowHomePath?: string;
-  launchArgs?: string[];
-  envVars?: Record<string, string>;
-  hiddenModels?: string[];
-  modelOrder?: string[];
-}
+export type AgentConfig = AgentRuntimeConfig;
 
 export interface CustomAgent {
   id: string;
@@ -132,7 +123,7 @@ export function resolvePreferences(settings: Partial<ExtendedSettings> | null | 
     enterToSend: typeof s.enterToSend === "boolean" ? s.enterToSend : d.enterToSend,
     notifyOnComplete: typeof s.notifyOnComplete === "boolean" ? s.notifyOnComplete : d.notifyOnComplete,
     autoSettleOnMerge: typeof s.autoSettleOnMerge === "boolean" ? s.autoSettleOnMerge : d.autoSettleOnMerge,
-    defaultEditor: oneOf(["vscode", "cursor", "zed", "terminal"], s.defaultEditor, d.defaultEditor),
+    defaultEditor: oneOf(["vscode", "cursor", "zed", "terminal", "antigravity", "neovim"], s.defaultEditor, d.defaultEditor),
     worktreePrefix: typeof s.worktreePrefix === "string" ? s.worktreePrefix : d.worktreePrefix,
   };
 }
@@ -183,7 +174,7 @@ export function authMethodFor(agent: Pick<AgentStatusCompat, "brand" | "authMeth
   switch (agent.brand) {
     case "codex": return "chatgpt-oauth";
     case "claude": return "claude-oauth";
-    case "gemini": case "antigravity": return "google-code";
+    case "antigravity": return "google-code";
     default: return "cli";
   }
 }
@@ -303,24 +294,25 @@ export function worktreeBranchName(prefix: string, text: string, suffix: string)
 }
 
 export const EDITOR_OPTIONS: readonly (readonly [EditorId, string])[] = [
-  ["vscode", "VS Code"], ["cursor", "Cursor"], ["zed", "Zed"], ["terminal", "Terminal"],
+  ["vscode", "VS Code"], ["cursor", "Cursor"], ["zed", "Zed"], ["antigravity", "Antigravity"], ["neovim", "Neovim"], ["terminal", "Terminal"],
 ];
 
 export function openInEditorLabel(editor: EditorId) {
   return editor === "terminal" ? "Åpne mappe" : `Åpne i ${EDITOR_OPTIONS.find(([id]) => id === editor)?.[1]}`;
 }
 
-const EDITOR_SCHEMES: Record<Exclude<EditorId, "terminal">, string> = { vscode: "vscode", cursor: "cursor", zed: "zed" };
-const EDITOR_BINARIES: Record<Exclude<EditorId, "terminal">, string> = { vscode: "code", cursor: "cursor", zed: "zed" };
+const EDITOR_SCHEMES: Partial<Record<EditorId, string>> = { vscode: "vscode", cursor: "cursor", zed: "zed", antigravity: "antigravity" };
+const EDITOR_BINARIES: Record<Exclude<EditorId, "terminal">, string> = { vscode: "code", cursor: "cursor", zed: "zed", antigravity: "antigravity", neovim: "nvim" };
 
 /** A deep link for the chosen editor, or undefined for the terminal and relative paths. */
 export function editorLink(path: string, editor: EditorId = "vscode") {
-  if (editor === "terminal") return;
+  const scheme = EDITOR_SCHEMES[editor];
+  if (!scheme) return;
   const normalized = path.replace(/\\/g, "/");
   if (!normalized.startsWith("/") && !/^[A-Za-z]:\//.test(normalized)) return;
   const encoded = normalized.split("/").map((segment, index) =>
     index === 0 && /^[A-Za-z]:$/.test(segment) ? segment : encodeURIComponent(segment)).join("/");
-  return `${EDITOR_SCHEMES[editor]}://file${encoded.startsWith("/") ? "" : "/"}${encoded}`;
+  return `${scheme}://file${encoded.startsWith("/") ? "" : "/"}${encoded}`;
 }
 
 export function editorShellCommand(path: string, editor: EditorId = "vscode") {
@@ -377,7 +369,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   { id: "providers", group: "Agenter", label: "Leverandører", settings: [
     "Status", "Visningsnavn", "Binærsti", "CODEX_HOME", "Skyggemappe (Shadow home)", "Startargumenter",
     "Variabler", "Modeller",
-  ], keywords: "agent codex claude gemini antigravity innlogging chatgpt google miljø env acp cli" },
+  ], keywords: "agent codex claude antigravity innlogging chatgpt google miljø env acp cli" },
   { id: "threads", group: "Agenter", label: "Tråder og standarder", settings: ["Standardagent", "Reserveagent"],
     keywords: "fallback kvote feil" },
   { id: "projects", group: "Kode", label: "Prosjekter", settings: ["Prosjektliste", "Tillatelsesnivå per prosjekt"],

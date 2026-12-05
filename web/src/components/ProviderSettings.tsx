@@ -4,6 +4,7 @@ import {
   ArrowDown, ArrowUp, Eye, EyeOff, ExternalLink, KeyRound, LogIn, Plus, RefreshCw, ScanSearch, Star, Trash2,
 } from "lucide-react";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
+import { ANTIGRAVITY_API_KEY } from "../../../shared/protocol.ts";
 import type { AgentStatus } from "../../../shared/protocol.ts";
 import { api, isUnsupportedEndpoint, UNSUPPORTED_ENDPOINT_MESSAGE } from "../lib/api.ts";
 import {
@@ -17,6 +18,7 @@ import {
   BrandBadge, CopyCommand, Highlight, PanelSwitch, SettingRow, actionError, buttonClass, inputClass,
   orderProviderModels, outlineButtonClass, primaryButtonClass, readProviderProfiles,
 } from "./SettingsPrimitives.tsx";
+import { AntigravitySetup } from "./AntigravitySetup.tsx";
 import type { ActionResult, RenderAgentIcon } from "./SettingsPrimitives.tsx";
 
 type Client = Pick<typeof api, "startAgentAuth" | "submitAgentAuthCode" | "getAgentAuthStatus" | "cancelAgentAuth">;
@@ -74,7 +76,7 @@ export interface AgentLoginPanelProps {
 }
 
 /**
- * ChatGPT and Claude logins open the provider's page; Google logins (Antigravity, Gemini CLI) also
+ * ChatGPT and Claude logins open the provider's page; Google logins for Antigravity also
  * take the code the browser shows back. Other agents use a live connection test.
  */
 export function AgentLoginPanel({ agent: base, onProbe, onAuthenticated, showProbe = true, initialSession, client = api }: AgentLoginPanelProps) {
@@ -213,7 +215,7 @@ export function AgentLoginPanel({ agent: base, onProbe, onAuthenticated, showPro
           )}
           {showCodeField && (
             <form className="t3-inline-field" onSubmit={submitCode}>
-              <label className="t3-field" htmlFor={codeId}>Kode fra nettleseren
+              <label className="t3-field" htmlFor={codeId}>Kode eller returadresse fra nettleseren
                 <input id={codeId} className={`${inputClass} t3-number`} value={code} autoComplete="off" spellCheck={false}
                   placeholder="Lim inn kode fra Chrome/nettleser…" onChange={(event) => setCode(event.target.value)} />
               </label>
@@ -397,7 +399,7 @@ export function RuntimeFields({ agent, config, onSave, disabled }: {
   return (
     <>
       <ConfigInput label="Binærsti" mono value={config.binaryPath ?? ""} placeholder={binary || "kommando"}
-        detail={`Sti til ${agent.name}-binæren denne leverandøren bruker. La stå tomt for å finne «${binary || "kommandoen"}» i PATH.`}
+        detail={agent.brand === "antigravity" ? "La stå tomt for å bruke et administrert kjøremiljø eller søke i PATH." : `Sti til ${agent.name}-binæren denne leverandøren bruker. La stå tomt for å finne «${binary || "kommandoen"}» i PATH.`}
         onSave={(binaryPath) => onSave({ binaryPath })} />
       {isCodex(agent) && (
         <>
@@ -604,7 +606,9 @@ function ProviderDetails({ agent: base, settings, busy, save, onProbe, onSetup, 
         <SettingRow label="Status" detail={<span data-state={agent.ready ? "ready" : "pending"}>{statusText}</span>}>
           <span className="t3-driver-tag">{driverLabel(agent)}</span>
         </SettingRow>
-        {!agent.installed && agent.installCommand && <CopyCommand command={agent.installCommand} label="Kopier installasjonskommando" />}
+        {agent.brand === "antigravity" && <AntigravitySetup agent={agent} config={config}
+          secret={settings.secretMetadata?.[ANTIGRAVITY_API_KEY]} onSave={saveConfig} onProbe={onProbe} />}
+        {agent.brand !== "antigravity" && !agent.installed && agent.installCommand && <CopyCommand command={agent.installCommand} label="Kopier installasjonskommando" />}
         <AgentLoginPanel agent={agent} onProbe={onProbe} client={authClient} />
         {agent.error && <p className="t3-muted">{agent.error}</p>}
       </section>

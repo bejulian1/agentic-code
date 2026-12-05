@@ -7,7 +7,7 @@
 ![React 19](https://img.shields.io/badge/react-19-149eca.svg)
 ![Status: preview](https://img.shields.io/badge/status-preview-f59e0b.svg)
 
-Agentic Code runs the coding agents you already have installed (Claude Code, Codex, Gemini CLI, OpenCode, Cursor, GitHub Copilot, Antigravity and more) behind one calm interface. Each agent runs as a local process on your machine. Most agents connect over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Codex and Claude Code can also run through their official `codex` and `claude` CLIs. A small Node.js server binds to loopback, keeps your threads in a local SQLite file and streams every turn to a React UI in the browser or an optional Electron window.
+Agentic Code runs the coding agents you already have installed (Claude Code, Codex, OpenCode, Cursor, GitHub Copilot, Antigravity and more) behind one calm interface. Each agent runs as a local process on your machine. Most agents connect over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Codex and Claude Code can also run through their official `codex` and `claude` CLIs. A small Node.js server binds to loopback, keeps your threads in a local SQLite file and streams every turn to a React UI in the browser or an optional Electron window.
 
 > The interface is in Norwegian Bokmål. The code, protocol and documentation are in English.
 
@@ -35,7 +35,7 @@ Agentic Code runs the coding agents you already have installed (Claude Code, Cod
 
 - **17 agents.** 16 ACP adapters plus Pi. The six most common come first, and the rest are one click away. A built-in demo agent works without installing or signing in.
 - **Native Codex and Claude Code.** When the ACP adapter is not installed, turns run through the official `codex` and `claude` CLIs. Sign in with ChatGPT or with your Claude account from the setup wizard. Codex supports a custom `CODEX_HOME` and a separate *Skyggemappe* (shadow home), which keeps `auth.json` per account and shares the rest.
-- **Google sign-in for Antigravity and Gemini.** The wizard opens Google's sign-in page and gives you a field to paste the authorization code back in.
+- **Google sign-in for Antigravity.** The wizard opens Google's sign-in page and gives you a field to paste the authorization code back in.
 - **ACP registry and your own ACP commands.** The setup wizard lists the supported ACP registry agents with search. You can also add any local ACP agent with its command, arguments and environment variables. Built-in providers accept a binary path, start arguments and environment variables too.
 - **Ready on first launch.** Installed CLIs are detected in the background at startup. A newly detected agent that answers a session handshake is enabled automatically. If you turn it off later, it stays off.
 - **Automatic fallback.** When a provider hits a rate or usage limit before it has produced any output, the turn retries on your fallback agent.

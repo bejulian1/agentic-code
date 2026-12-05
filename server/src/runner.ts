@@ -1,11 +1,15 @@
 import { randomUUID } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  AgentStatus, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
+  AgentStatus, Attachment, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
 } from "../../shared/protocol.ts";
-import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, type AcpClientOptions, type AcpMcpServer } from "./acp-client.ts";
+import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, type AcpMcpServer } from "./acp-client.ts";
 import { canonicalAgentId, defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
+import { findCommands, type AgentCommand } from "./agents/runtime.ts";
 import { runNativeTurn } from "./agents/native-cli.ts";
+import type { Attachments } from "./attachments.ts";
+import { beginCheckpoint, finishCheckpoint, releaseCheckpoint, type StoredCheckpoint } from "./checkpoints.ts";
 import { AppError, asRecord, getProject, getThread, type AppStoreLike, type ThreadPatch } from "./store-types.ts";
 
 type Store = Pick<AppStoreLike, "getThread" | "getProject" | "getSettings" | "updateThread" | "getTimeline" |
@@ -20,11 +24,16 @@ export interface TurnRunnerOptions {
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "commandFor"> & Partial<Pick<AgentRegistry, "failureFor">>;
   broadcastGlobal?: (event: WsServerEvent) => void;
   broadcastThread?: (threadId: string, event: WsServerEvent) => void;
+  bridgeServer?: (threadId: string) => AcpMcpServer;
   mcpServers?: (threadId: string) => readonly AcpMcpServer[];
+  attachments?: Attachments;
+  saveCheckpoint?: (checkpoint: StoredCheckpoint) => void;
   onError?: (error: unknown) => void;
 }
 
 interface Run {
+  attachments: Attachment[];
+  agentId: string;
   thread: Thread;
   project: Project;
   receipt: TurnReceipt;
@@ -88,6 +97,7 @@ export class TurnRunner {
   private readonly options: TurnRunnerOptions;
   private readonly agents: NonNullable<TurnRunnerOptions["agents"]>;
   private readonly active = new Map<string, Run>();
+  private readonly lockedProjects = new Set<string>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private closing = false;
 
@@ -99,10 +109,27 @@ export class TurnRunner {
 
   isRunning(threadId: string): boolean { return this.active.has(threadId); }
 
+  get runningCount() { return this.active.size; }
+
+  isAgentRunning(agentId: string) {
+    return [...this.active.values()].some(run => canonicalAgentId(run.agentId) === canonicalAgentId(agentId));
+  }
+
+  isProjectLocked(projectId: string) { return this.lockedProjects.has(projectId); }
+
+  async withIdleProject<T>(projectId: string, action: () => Promise<T>) {
+    if (this.lockedProjects.has(projectId) || [...this.active.values()].some(run => run.project.id === projectId)) {
+      throw new AppError(409, "workspace_busy", "Stopp aktive turer før du endrer arbeidsområdet.");
+    }
+    this.lockedProjects.add(projectId);
+    try { return await action(); }
+    finally { this.lockedProjects.delete(projectId); }
+  }
+
   startTurn(threadId: string, input: StartTurnRequest): TurnReceipt {
     const thread = getThread(this.store, threadId);
     if (typeof input.requestId !== "string" || !input.requestId.trim() || input.requestId.length > 256 ||
-        typeof input.text !== "string" || !input.text.trim() || input.text.length > 256_000) {
+        typeof input.text !== "string" || (!input.text.trim() && !input.attachmentIds?.length) || input.text.length > 256_000) {
       throw new AppError(400, "invalid_turn", "Oppgi en forespørsels-ID og en melding.");
     }
     const previous = this.store.getTurnReceipt(threadId, input.requestId);
@@ -110,12 +137,17 @@ export class TurnRunner {
     if (this.closing) throw new AppError(503, "server_stopping", "Serveren avsluttes.");
     if (this.isRunning(threadId)) throw new AppError(409, "turn_running", "Det pågår allerede en tur i denne tråden.");
     const project = getProject(this.store, thread.projectId);
+    if (this.isProjectLocked(project.id)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");
+    const attachments = this.options.attachments?.forThread(threadId, input.attachmentIds ?? []) ?? [];
+    if (attachments.reduce((count, attachment) => count + attachment.size, 0) > 32 * 1024 * 1024) {
+      throw new AppError(413, "attachments_too_large", "Vedleggene kan til sammen være opptil 32 MiB per melding.");
+    }
     const receipt = { threadId, requestId: input.requestId, turnId: randomUUID() };
-    const run: Run = { thread, project, receipt, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
+    const run: Run = { thread, project, receipt, attachments, agentId: thread.agentId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
     this.active.set(threadId, run);
     try {
       this.store.saveTurnReceipt(receipt);
-      this.write(this.item(run, { type: "user", text: input.text }));
+      this.write(this.item(run, { type: "user", text: input.text, ...(attachments.length && { attachmentIds: attachments.map(({ id }) => id) }) }));
       const title = thread.title === "Ny tråd" || thread.title === "New thread"
         ? cleanTitle(input.text, 64) || "Kodeforespørsel"
         : thread.title;
@@ -170,6 +202,13 @@ export class TurnRunner {
     let agentId = thread.agentId;
     let status: "done" | "error" | "stopped" = "done";
     const streams = this.itemStreams(run);
+    let reportedSkippedFiles = false;
+    const onSkippedFiles = () => {
+      if (reportedSkippedFiles) return;
+      reportedSkippedFiles = true;
+      this.notice(run, "info", "Enkelte usporede filer ble utelatt fra Git-sjekkpunktet.");
+    };
+    const checkpoint = await this.captureCheckpoint(run, onSkippedFiles);
     try {
       let usage: Usage;
       try {
@@ -190,6 +229,7 @@ export class TurnRunner {
           ? `Agenten nådde bruksgrensen. Byttet til ${ready.name}.`
           : `${initial.message} Prøver på nytt med ${ready.name}.` });
         agentId = selection.agentId;
+        run.agentId = agentId;
         usage = await this.drive(run, agentId, selection.modelId, prompt, streams);
       }
       controller.signal.throwIfAborted();
@@ -206,12 +246,42 @@ export class TurnRunner {
       }));
     } finally {
       try {
+        if (checkpoint) {
+          try {
+            const complete = await finishCheckpoint(checkpoint, onSkippedFiles);
+            this.options.saveCheckpoint?.(complete);
+            this.options.broadcastGlobal?.({ type: "git.changed", projectId: project.id, threadId: thread.id });
+          } catch (error) {
+            this.notice(run, "info", "Kunne ikke fullføre Git-sjekkpunktet for denne turen.");
+            this.options.onError?.(error);
+          }
+        }
         for (const approvalId of run.approvals) this.pendingApprovals.get(approvalId)?.decide(null);
         streams.finish(status !== "done");
         this.patchThread(thread.id, { running: false, awaitingApproval: false, lastStatus: status });
       } finally {
         this.active.delete(thread.id);
       }
+    }
+  }
+
+  private notice(run: Run, level: "info" | "warning", text: string) {
+    this.write(this.item(run, { type: "notice", level, text }));
+  }
+
+  private async captureCheckpoint(run: Run, onSkippedFiles: () => void) {
+    const { thread, project, receipt } = run;
+    if (!this.options.saveCheckpoint) return;
+    let checkpoint: StoredCheckpoint | undefined;
+    try {
+      checkpoint = await beginCheckpoint(thread.worktreePath ?? project.path, thread.id, receipt.turnId, onSkippedFiles);
+      if (checkpoint) this.options.saveCheckpoint(checkpoint);
+      else this.notice(run, "info", "Arbeidsområdet er utenfor Git. Turen har derfor ikke noe sjekkpunkt.");
+      return checkpoint;
+    } catch (error) {
+      if (checkpoint) await releaseCheckpoint(checkpoint);
+      this.notice(run, "info", "Kunne ikke opprette et Git-sjekkpunkt for denne turen.");
+      this.options.onError?.(error);
     }
   }
 
@@ -243,7 +313,7 @@ export class TurnRunner {
     if (!agent.ready) throw new AcpFailure(this.agents.failureFor?.(agentId) ?? "protocol", agent.error ?? `${agent.name} er ikke klar. Test agenten og prøv igjen.`);
     if (command.native) {
       return runNativeTurn(command, run.thread.worktreePath ?? run.project.path, run.thread, modelId,
-        this.turnPrompt(run, prompt), run.controller.signal, streams);
+        this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams);
     }
     return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
   }
@@ -301,8 +371,38 @@ export class TurnRunner {
     return `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
   }
 
+  private withAttachmentPaths(run: Run, prompt: string, attachments = run.attachments) {
+    if (!attachments.length || !this.options.attachments) return prompt;
+    const store = this.options.attachments;
+    return `${prompt}\n\nVedleggsfiler:\n${attachments.map(file => `- ${file.name}: ${store.path(file)}`).join("\n")}`;
+  }
+
+  private async acpPrompt(run: Run, prompt: string, capabilities: unknown) {
+    const store = this.options.attachments;
+    const blocks: Record<string, unknown>[] = [];
+    const paths: Attachment[] = [];
+    const formats = asRecord(capabilities);
+    for (const file of run.attachments) {
+      if (!store) break;
+      if (file.mimeType.startsWith("image/") && formats?.image === true) {
+        blocks.push({ type: "image", mimeType: file.mimeType, data: (await store.read(file)).toString("base64") });
+      } else if (formats?.embeddedContext === true && !file.mimeType.startsWith("image/")) {
+        const content = await store.read(file);
+        blocks.push({ type: "resource", resource: {
+          uri: pathToFileURL(store.path(file)).href, mimeType: file.mimeType,
+          ...(file.mimeType === "text/plain" ? { text: content.toString("utf8") } : { blob: content.toString("base64") }),
+        } });
+      } else if (file.mimeType === "text/plain" && file.size <= 128 * 1024) {
+        blocks.push({ type: "text", text: `Vedlegg ${file.name}:\n${(await store.read(file)).toString("utf8")}` });
+      } else {
+        paths.push(file);
+      }
+    }
+    return [{ type: "text", text: this.turnPrompt(run, this.withAttachmentPaths(run, prompt, paths)) }, ...blocks];
+  }
+
   private async externalTurn(
-    run: Run, pi: boolean, command: Pick<AcpClientOptions, "command" | "args" | "env">,
+    run: Run, pi: boolean, command: AgentCommand,
     modelId: string | null, prompt: string, streams: ItemStreams,
   ): Promise<Usage> {
     const { thread } = run;
@@ -316,7 +416,7 @@ export class TurnRunner {
         outputTokens: tokenCount(reported.outputTokens ?? reported.output_tokens ?? reported.output),
       };
     };
-    const client = new AcpClient({
+    const createClient = () => new AcpClient({
       ...command, cwd, signal,
       ...(pi && { args: [...command.args ?? [], "--no-session", ...(thread.planMode || thread.permissionMode === "ask" ? ["--tools", "read"] : [])] }),
       onUpdate: (update) => {
@@ -366,9 +466,10 @@ export class TurnRunner {
         return choice === "allow" ? allow : choice === "deny" ? reject() : null;
       },
     }, pi ? "pi" : "acp");
+    let client = createClient();
     try {
-      const message = this.turnPrompt(run, prompt);
       if (pi) {
+        const message = this.turnPrompt(run, this.withAttachmentPaths(run, prompt));
         if (modelId) {
           const separator = modelId.indexOf("/");
           if (separator < 1) throw new AcpFailure("protocol", "Velg en av de tilgjengelige Pi-modellene.");
@@ -409,11 +510,24 @@ export class TurnRunner {
         });
         if (failure) throw failure;
       } else {
-        const peer = await client.initialize();
-        const canUseHttp = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.http === true;
-        const mcpServers = this.options.mcpServers?.(thread.id) ?? [];
-        const session = await client.newSession(cwd, mcpServers.filter((server) => !("type" in server) || (server.type === "http" && canUseHttp)
-          || (server.type === "sse" && asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.sse === true)));
+        let peer = await client.initialize();
+        const capabilities = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities);
+        const { builtIn, servers } = await this.sessionServers(run, capabilities, command.env);
+        let session;
+        try {
+          session = await client.newSession(cwd, [...builtIn, ...servers]);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!servers.length || client.signal.aborted && client.signal.reason?.kind === "auth") throw error;
+          const reported = error instanceof AcpFailure ? error.mcpServerNames : undefined;
+          const names = (reported?.length ? reported : servers.map(server => server.name)).map(name => `«${name}»`).join(", ");
+          this.notice(run, "warning", `Kunne ikke starte økten med følgende MCP-servere: ${names}. Prøver igjen uten de konfigurerte serverne.`);
+          await client.close();
+          signal.throwIfAborted();
+          client = createClient();
+          peer = await client.initialize();
+          session = await client.newSession(cwd, builtIn);
+        }
         const model = findSessionConfig(session, "model");
         const currentModel = model?.currentValue ?? asRecord(session.models)?.currentModelId;
         if (modelId && modelId !== currentModel) await client.setModel(modelId, textValue(model?.id) || undefined);
@@ -427,7 +541,7 @@ export class TurnRunner {
             await client.setMode(selected, textValue(config?.id) || undefined);
           }
         }
-        const result = await client.prompt(message);
+        const result = await client.prompt(await this.acpPrompt(run, prompt, asRecord(peer.agentCapabilities)?.promptCapabilities));
         setUsage(result.usage ?? result);
         if (result.stopReason === "cancelled") throw new AcpFailure("aborted");
         if (result.stopReason === "refusal") throw new AcpFailure("protocol", "Agenten avslo forespørselen.");
@@ -437,6 +551,26 @@ export class TurnRunner {
     } finally {
       await client.close();
     }
+  }
+
+  private async sessionServers(run: Run, capabilities?: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
+    const supports = (server: AcpMcpServer) => !("type" in server) || capabilities?.[server.type] === true;
+    const bridge = this.options.bridgeServer?.(run.thread.id);
+    const builtIn = bridge && supports(bridge) ? [bridge] : [];
+    const configured = this.options.mcpServers?.(run.thread.id) ?? [];
+    const servers: AcpMcpServer[] = [];
+    for (const server of configured.filter(supports)) {
+      if ("command" in server) {
+        const environment = { ...env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) };
+        const [command] = await findCommands([server.command], environment);
+        if (!command) {
+          this.notice(run, "warning", `Fant ikke kommandoen for MCP-serveren «${server.name}». Økten fortsetter uten denne serveren.`);
+          continue;
+        }
+        servers.push({ ...server, command });
+      } else servers.push(server);
+    }
+    return { builtIn, servers };
   }
 
   private requestApproval(run: Run, title: string, detail?: string): Promise<Decision | null> {

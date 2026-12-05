@@ -1,16 +1,21 @@
 import { spawn } from "node:child_process";
 import { realpathSync, statSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { resolve } from "node:path";
 import { constants } from "node:os";
 import type { Project, ProjectAction, ProjectActionRunResult, UpdateProject, WsServerEvent } from "../../../shared/protocol.ts";
 import type { AppStore } from "../db.ts";
 import {
-  GitConflictError, GitInputError, commitStaged, createGitWorktree, getGitDiff, getGitStatus, stageFiles, unstageFiles,
+  GitConflictError, GitInputError, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
+  getGitDiff, getGitStatus, gitLog, listGitBranches, removeGitWorktree, stageFiles, syncGit, unstageFiles,
 } from "../git.ts";
+import { workspaceFor } from "./workspace.ts";
 import { AppError } from "../store-types.ts";
 
 interface ProjectsGitContext {
   projectBusy?: (projectId: string) => boolean;
+  withIdleProject?: <T>(projectId: string, action: () => Promise<T>) => Promise<T>;
+  onWorktreeRemoved?: (path: string) => Promise<void>;
   req: IncomingMessage;
   res: ServerResponse;
   url: URL;
@@ -166,11 +171,12 @@ async function body(ctx: ProjectsGitContext): Promise<Record<string, unknown>> {
 export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promise<boolean> {
   const { req, res, url, store, sendJson, sendError, broadcast } = ctx;
   const collection = url.pathname === "/api/projects" && (req.method === "GET" || req.method === "POST");
-  const resource = /^\/api\/projects\/([^/]+)(?:\/git\/(status|diff|stage|commit|worktree)|\/actions\/([^/]+)\/run)?$/.exec(url.pathname);
+  const resource = /^\/api\/projects\/([^/]+)(?:\/git\/(status|diff|stage|commit|worktree|branches|checkout|discard|sync|log|pr)|\/actions\/([^/]+)\/run)?$/.exec(url.pathname);
   const rawActionId = resource?.[3];
   const operation = resource?.[2] ?? (rawActionId ? "run" : undefined);
-  const method = operation === "status" || operation === "diff" ? "GET" : "POST";
-  if (!collection && (!resource || (operation ? req.method !== method : req.method !== "PATCH" && req.method !== "DELETE"))) {
+  const method = ["status", "diff", "branches", "log"].includes(operation ?? "") ? "GET" : "POST";
+  const removingWorktree = operation === "worktree" && req.method === "DELETE";
+  if (!collection && (!resource || (operation ? req.method !== method && !removingWorktree : req.method !== "PATCH" && req.method !== "DELETE"))) {
     return false;
   }
 
@@ -227,14 +233,9 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
       return true;
     }
 
-    let cwd = project.path;
-    const threadId = operation === "worktree" ? null : url.searchParams.get("threadId");
-    if (threadId !== null) {
-      if (!threadId) return fail(400, "invalid_thread_id", "Tråd-ID kan ikke være tom.");
-      const thread = store.getThread(threadId);
-      if (thread?.projectId !== projectId) return fail(404, "thread_not_found", "Fant ikke tråden i dette prosjektet.");
-      cwd = thread.worktreePath ?? cwd;
-    }
+    const threadId = url.searchParams.get("threadId");
+    const cwd = workspaceFor(store, project, threadId);
+    const idle = <T>(action: () => Promise<T>) => ctx.withIdleProject ? ctx.withIdleProject(projectId, action) : action();
 
     switch (operation) {
       case "run": {
@@ -268,10 +269,80 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
         sendJson(res, 201, await commitStaged(cwd, message));
         break;
       }
+      case "branches":
+        sendJson(res, 200, await listGitBranches(cwd));
+        return true;
+      case "log": {
+        const limit = Number(url.searchParams.get("limit") ?? 30);
+        if (!Number.isInteger(limit) || limit < 1 || limit > 200) throw new GitInputError("Oppgi mellom 1 og 200 committer.");
+        sendJson(res, 200, await gitLog(cwd, limit));
+        return true;
+      }
+      case "checkout": {
+        const { branch, create = false, startPoint } = await body(ctx);
+        if (!nonempty(branch) || typeof create !== "boolean" || (startPoint !== undefined && !nonempty(startPoint))) {
+          throw new GitInputError("Oppgi et grennavn og eventuelt et startpunkt.");
+        }
+        await idle(async () => {
+          await checkoutGitBranch(cwd, branch, create, startPoint);
+          for (const thread of store.listThreads(projectId).filter(thread => thread.worktreePath === cwd)) {
+            const updated = store.updateThread(thread.id, { branch });
+            if (updated) broadcast({ type: "thread.updated", thread: updated });
+          }
+        });
+        res.writeHead(204).end();
+        break;
+      }
+      case "discard": {
+        const { paths, untracked = false } = await body(ctx);
+        if (!Array.isArray(paths) || paths.length > 512 || !paths.every(path => nonempty(path) && path.length <= 4_096) ||
+            typeof untracked !== "boolean") throw new GitInputError("Oppgi Git-stier som en liste med tekstverdier.");
+        await idle(() => discardGitChanges(cwd, paths, untracked));
+        res.writeHead(204).end();
+        break;
+      }
+      case "sync": {
+        const { action, setUpstream = false } = await body(ctx);
+        if ((action !== "fetch" && action !== "pull" && action !== "push") || typeof setUpstream !== "boolean" ||
+            (setUpstream && action !== "push")) throw new GitInputError("Velg fetch, pull eller push. Bare push kan sette opp en sporingsgren.");
+        await (action === "pull" ? idle(() => syncGit(cwd, action)) : syncGit(cwd, action, setUpstream));
+        res.writeHead(204).end();
+        break;
+      }
+      case "pr": {
+        const { title, body: description, base, draft } = await body(ctx);
+        if (!nonempty(title) || title.length > 512 || (description !== undefined && (typeof description !== "string" ||
+            description.length > 64_000 || description.includes("\0"))) || (base !== undefined && !nonempty(base)) ||
+            (draft !== undefined && typeof draft !== "boolean")) throw new GitInputError("Oppgi en tittel og gyldige valg for pull requesten.");
+        const { gitHost } = await getGitStatus(cwd, store.getSettings().customGitHosts);
+        const host = gitHost && new URL(gitHost.remoteWebUrl).hostname;
+        const token = host && (gitHost?.hostId === "github" || gitHost?.hostId === "github-enterprise")
+          ? store.secrets.get(`git.${host}.token`) : undefined;
+        const result = await createPullRequest(cwd, { title, body: description, base, draft }, token, gitHost?.hostId === "github-enterprise");
+        if (!result) return fail(501, "gh_unavailable", "Installer GitHub CLI (gh) for å opprette en pull request.");
+        sendJson(res, 201, result);
+        return true;
+      }
       case "worktree": {
-        const { branch } = await body(ctx);
-        if (!nonempty(branch)) throw new GitInputError("Oppgi et grennavn.");
-        sendJson(res, 201, await createGitWorktree(cwd, branch));
+        if (removingWorktree) {
+          const { path, force = false } = await body(ctx);
+          if (!nonempty(path) || typeof force !== "boolean") throw new GitInputError("Oppgi stien til arbeidstreet.");
+          await idle(async () => {
+            const destination = resolve(path);
+            const attached = store.listThreads(projectId).filter(thread => thread.worktreePath === destination);
+            await removeGitWorktree(cwd, path, force, attached.length > 0);
+            await ctx.onWorktreeRemoved?.(destination);
+            for (const thread of attached) {
+              const updated = store.updateThread(thread.id, { worktreePath: null, branch: null });
+              if (updated) broadcast({ type: "thread.updated", thread: updated });
+            }
+          });
+          res.writeHead(204).end();
+        } else {
+          const { branch } = await body(ctx);
+          if (!nonempty(branch)) throw new GitInputError("Oppgi et grennavn.");
+          sendJson(res, 201, await createGitWorktree(cwd, branch));
+        }
         break;
       }
     }

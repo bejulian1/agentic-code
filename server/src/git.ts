@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
-import { mkdir } from "node:fs/promises";
+import { mkdir, realpath, writeFile } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { buildCompareUrl, detectGitRemote } from "../../shared/git-hosts.ts";
 import type { CustomGitHostConfig } from "../../shared/git-hosts.ts";
-import type { CommitResult, GitDiff, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
+import type { CommitResult, GitBranches, GitCommit, GitDiff, GitPullRequestInput, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_BRANCHES = ["main", "master", "trunk", "develop"];
@@ -16,12 +16,13 @@ export class GitConflictError extends Error {}
 
 type GitError = NodeJS.ErrnoException & { stdout?: string; stderr?: string };
 
-async function git(cwd: string, args: string[]): Promise<string> {
+export async function git(cwd: string, args: string[], options: { env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {}): Promise<string> {
   const { stdout } = await execFileAsync("git", args, {
     cwd,
-    timeout: 10_000,
+    signal: options.signal,
+    timeout: options.timeout ?? 10_000,
     maxBuffer: 4 * 1024 * 1024,
-    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0" },
+    env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", ...options.env },
   });
   return stdout;
 }
@@ -30,7 +31,7 @@ function withoutFinalNewline(value: string): string {
   return value.replace(/\r?\n$/, "");
 }
 
-async function gitIfExit(cwd: string, args: string[], exitCode: number): Promise<string | null> {
+export async function gitIfExit(cwd: string, args: string[], exitCode: number): Promise<string | null> {
   try {
     return await git(cwd, args);
   } catch (error) {
@@ -39,7 +40,7 @@ async function gitIfExit(cwd: string, args: string[], exitCode: number): Promise
   }
 }
 
-async function isWorkTree(cwd: string): Promise<boolean> {
+export async function isWorkTree(cwd: string): Promise<boolean> {
   try {
     return (await git(cwd, ["rev-parse", "--is-inside-work-tree"])).trim() === "true";
   } catch (error) {
@@ -117,7 +118,7 @@ export async function getGitStatus(cwd: string, customHosts?: readonly CustomGit
   return { isRepo: true, ...status, worktrees: parseWorktrees(worktrees), gitHost, compareUrl };
 }
 
-async function readDiff(cwd: string, args: string[]): Promise<string> {
+export async function readDiff(cwd: string, args: string[]): Promise<string> {
   let output: string;
   try {
     output = await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, "--"]);
@@ -147,7 +148,7 @@ function validatePaths(paths: string[]): void {
   }
 }
 
-async function repoRoot(cwd: string): Promise<string> {
+export async function repoRoot(cwd: string): Promise<string> {
   return withoutFinalNewline(await git(cwd, ["rev-parse", "--show-toplevel"]));
 }
 
@@ -183,11 +184,155 @@ export async function createGitWorktree(repo: string, branchName: string, baseDi
       !branchName.split("/").every(part => /^[a-z0-9][a-z0-9._-]*$/i.test(part) && !part.endsWith(".") && !part.endsWith(".lock"))) {
     throw new GitInputError("Velg et grennavn med bokstaver, tall, punktum, bindestrek, understrek eller skråstrek.");
   }
-  const root = await repoRoot(repo);
-  const directory = baseDir === undefined ? join(dirname(root), `${basename(root)}-worktrees`) : resolve(baseDir);
+  const root = await mainCheckout(repo);
+  const directory = baseDir === undefined ? managedDirectory(root) : resolve(baseDir);
   const path = join(directory, branchName.replace(/[^a-zA-Z0-9._-]+/g, "-"));
   await mkdir(directory, { recursive: true });
   if (lstatSync(path, { throwIfNoEntry: false })) throw new GitConflictError("Mappen for arbeidstreet finnes allerede.");
-  await git(root, ["worktree", "add", "-b", branchName, "--", path]);
+  await git(repo, ["worktree", "add", "-b", branchName, "--", path]);
+  try {
+    await writeFile(await worktreeMarker(path), "Agentic Code\n", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    await git(root, ["worktree", "remove", "--force", "--", path]).catch(() => {});
+    await git(root, ["branch", "-D", "--", branchName]).catch(() => {});
+    throw error;
+  }
   return { path, branch: branchName };
+}
+
+async function mainCheckout(cwd: string) {
+  const [main] = parseWorktrees(await git(cwd, ["worktree", "list", "--porcelain", "-z"]));
+  if (!main) throw new GitConflictError("Fant ikke hovedutsjekkingen for repoet.");
+  return main.path;
+}
+
+function managedDirectory(root: string) {
+  return join(dirname(root), `${basename(root)}-worktrees`);
+}
+
+async function worktreeMarker(cwd: string) {
+  return withoutFinalNewline(await git(cwd, ["rev-parse", "--path-format=absolute", "--git-path", "agentic-code-worktree"]));
+}
+
+export async function removeGitWorktree(cwd: string, path: string, force = false, legacyManaged = false) {
+  if (!isAbsolute(path)) throw new GitInputError("Oppgi hele stien til arbeidstreet.");
+  const [main, ...trees] = parseWorktrees(await git(cwd, ["worktree", "list", "--porcelain", "-z"]));
+  const target = resolve(path);
+  if (!main || !trees.some(tree => resolve(tree.path) === target) || dirname(target) !== managedDirectory(main.path) ||
+      lstatSync(dirname(target), { throwIfNoEntry: false })?.isSymbolicLink() ||
+      lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    throw new GitConflictError("Velg et administrert arbeidstre i dette repoet. Hovedutsjekkingen kan ikke fjernes.");
+  }
+  if (!legacyManaged) {
+    const marker = await worktreeMarker(target).catch(() => undefined);
+    if (!marker || !lstatSync(marker, { throwIfNoEntry: false })?.isFile()) {
+      throw new GitConflictError("Arbeidstreet ble ikke opprettet av Agentic Code.");
+    }
+  }
+  await git(main.path, ["worktree", "remove", ...(force ? ["--force"] : []), "--", target]);
+}
+
+export async function listGitBranches(cwd: string): Promise<GitBranches> {
+  if (!await isWorkTree(cwd)) return { local: [], remote: [], current: null, ahead: 0, behind: 0, defaultBranch: null };
+  const [output, status, base] = await Promise.all([
+    git(cwd, ["for-each-ref", "--format=%(refname)%00%(symref)", "refs/heads", "refs/remotes"]),
+    git(cwd, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-b", "--untracked-files=no"]),
+    defaultBranch(cwd),
+  ]);
+  const { branch, ahead, behind } = parseStatus(status);
+  const local = [];
+  const remote = [];
+  for (const line of output.trimEnd().split("\n")) {
+    const [ref, symbol] = line.split("\0");
+    if (symbol) continue;
+    if (ref.startsWith("refs/heads/")) local.push(ref.slice("refs/heads/".length));
+    if (ref.startsWith("refs/remotes/")) remote.push(ref.slice("refs/remotes/".length));
+  }
+  return { local, remote, current: branch, ahead, behind, defaultBranch: base ?? branch };
+}
+
+export async function checkoutGitBranch(cwd: string, branch: string, create = false, startPoint?: string) {
+  if (branch.startsWith("-") || branch.startsWith("@{") || !branch.trim() || branch.length > 256) {
+    throw new GitInputError("Oppgi et gyldig grennavn.");
+  }
+  if (startPoint !== undefined && !create) throw new GitInputError("Startpunkt kan bare angis ved opprettelse av en gren.");
+  await git(cwd, ["check-ref-format", "--branch", branch]).catch(() => { throw new GitInputError("Ugyldig Git-gren."); });
+  const reference = startPoint === undefined ? undefined : (
+    await git(cwd, ["rev-parse", "--verify", "--end-of-options", startPoint + "^{commit}"])
+  ).trim();
+  await git(cwd, create ? ["switch", "-c", branch, ...(reference ? [reference] : [])] : ["switch", "--", branch]);
+}
+
+export async function discardGitChanges(cwd: string, paths: string[], untracked = false): Promise<void> {
+  validatePaths(paths);
+  if (!paths.length) return;
+  const root = await repoRoot(cwd);
+  const head = await gitIfExit(root, ["rev-parse", "--verify", "--quiet", "HEAD"], 1);
+  const indexed = (await git(root, ["--literal-pathspecs", "ls-files", "-z", "--", ...paths])).split("\0").filter(Boolean);
+  const selected = new Set(indexed);
+  if (head) {
+    const tracked = (await git(root, ["--literal-pathspecs", "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", ...paths])).split("\0");
+    for (const file of tracked) if (file) selected.add(file);
+    // Restore paths currently in HEAD or the index. Remove freshly staged additions.
+    for (const batch of batches([...selected])) {
+      await git(root, ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", ...batch]);
+    }
+  } else {
+    for (const batch of batches(indexed)) await git(root, ["--literal-pathspecs", "rm", "-f", "--ignore-unmatch", "--", ...batch]);
+  }
+  if (untracked) await git(root, ["--literal-pathspecs", "clean", "-fd", "--", ...paths]);
+}
+
+function* batches(paths: string[]) {
+  for (let start = 0; start < paths.length; start += 100) yield paths.slice(start, start + 100);
+}
+
+export async function syncGit(cwd: string, action: "fetch" | "pull" | "push", setUpstream = false) {
+  if (action === "fetch") await git(cwd, ["fetch", "--prune"], { timeout: 90_000 });
+  if (action === "pull") await git(cwd, ["pull", "--ff-only"], { timeout: 90_000 });
+  if (action === "push") await git(cwd, setUpstream ? ["push", "--set-upstream", "origin", "HEAD"] : ["push"], { timeout: 90_000 });
+}
+
+export async function gitLog(cwd: string, limit: number): Promise<GitCommit[]> {
+  if (!await isWorkTree(cwd) || !await gitIfExit(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"], 1)) return [];
+  const output = await git(cwd, ["log", "-z", "-n", String(limit), "--format=%H%x00%h%x00%s%x00%an%x00%aI%x00%D"]);
+  const values = output.split("\0");
+  const commits: GitCommit[] = [];
+  for (let i = 0; i + 5 < values.length; i += 6) {
+    const [sha, shortSha, subject, author, date, refs] = values.slice(i, i + 6);
+    commits.push({ sha, shortSha, subject, author, date, refs: refs ? refs.split(", ") : [] });
+  }
+  return commits;
+}
+
+export async function cliVersion(tool: "git" | "gh", cwd?: string) {
+  try {
+    const { stdout } = await execFileAsync(tool, ["--version"], { cwd, timeout: 3_000, maxBuffer: 8_192 });
+    return stdout.trim().split(/\r?\n/, 1)[0] || null;
+  } catch {
+    return null;
+  }
+}
+
+export async function createPullRequest(cwd: string, input: GitPullRequestInput, token?: string, enterprise = false) {
+  try {
+    const { stdout } = await execFileAsync("gh", ["pr", "create", "--title", input.title, "--body", input.body ?? "",
+      ...(input.base ? ["--base", input.base] : []), ...(input.draft ? ["--draft"] : [])], {
+      cwd, timeout: 90_000, maxBuffer: 64 * 1024,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0",
+        ...(token && { [enterprise ? "GH_ENTERPRISE_TOKEN" : "GH_TOKEN"]: token }) },
+    });
+    const url = stdout.trim().split(/\r?\n/).map(line => URL.parse(line)).find(value =>
+      value?.protocol === "https:" && !value.username && !value.password && /\/pull\/\d+$/.test(value.pathname));
+    if (!url) throw new GitConflictError("GitHub CLI oppga ingen lenke til pull requesten.");
+    return { url: url.toString() };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    if (error instanceof GitConflictError) throw error;
+    throw new GitConflictError("GitHub CLI kunne ikke opprette pull requesten. Kontroller innlogging, gren og Git-vert.");
+  }
+}
+
+export async function canonicalGitRoot(cwd: string) {
+  return realpath(await repoRoot(cwd));
 }

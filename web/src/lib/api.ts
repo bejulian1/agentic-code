@@ -1,5 +1,5 @@
 import type {
-  AgentStatus, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
+  AgentStatus, AntigravityRuntimeStatus, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
   CommitRequest, CommitResult, CreateProject, CreateThread, GitDiff, GitStatusSummary,
   HealthResponse, LinkReviewRequest, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt,
   UpdateProject, UpdateThread, UsageSummary, WsClientMessage, WsServerEvent,
@@ -70,6 +70,13 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     bootstrap: (signal?: AbortSignal) => request<BootstrapPayload>("/bootstrap", "GET", undefined, signal),
     getSettings: () => request<AppSettings & ExtendedSettings>("/settings"),
     updateSettings: (patch: SettingsPatch) => request<AppSettings & ExtendedSettings>("/settings", "PATCH", patch),
+    getAntigravityRuntime: (signal?: AbortSignal) =>
+      request<AntigravityRuntimeStatus>("/agents/antigravity/runtime", "GET", undefined, signal),
+    installAntigravity: () => request<AntigravityRuntimeStatus>("/agents/antigravity/install", "POST"),
+    removeAntigravity: () => request<AntigravityRuntimeStatus>("/agents/antigravity/runtime", "DELETE"),
+    logoutAgent: (id: string) => request<void>(`/agents/${segment(id)}/auth/logout`, "POST"),
+    putSecret: (key: string, value: string) => request<SecretMetadata>(`/secrets/${segment(key)}`, "PUT", { value }),
+    deleteSecret: (key: string) => request<void>(`/secrets/${segment(key)}`, "DELETE"),
     listAgents: () => request<AgentStatus[]>("/agents"),
     probeAgent: (id: string) => request<AgentStatus>(`/agents/${segment(id)}/probe`, "POST"),
     autoDetectAgents: () => request<{ agents: AgentStatus[]; detectedIds: string[]; readyIds: string[] }>("/agents/auto-detect", "POST"),

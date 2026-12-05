@@ -15,6 +15,8 @@ export interface AgentCommand {
   command: string;
   args?: readonly string[];
   env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  onOutput?: (line: string) => void;
   native?: "codex" | "claude";
 }
 
@@ -32,8 +34,6 @@ export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custo
   } else if (id === "acp:claude-code") {
     if (configuredHome) env.CLAUDE_CONFIG_DIR = expandHome(configuredHome, home);
     env.ANTHROPIC_API_KEY ??= process.env.ANTHROPIC_API_KEY;
-  } else if (id === "acp:gemini") {
-    if (configuredHome) env.GEMINI_CLI_HOME = expandHome(configuredHome, home);
   }
   return env;
 }

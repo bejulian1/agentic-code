@@ -1,7 +1,7 @@
 /**
  * Agentic Code v1 wire contract. All REST paths below start at /api. Parameters
  * are single URL-encoded path segments. Request and response bodies are JSON
- * except for the attachment returned by the thread export endpoint.
+ * except for file uploads and downloads.
  * Lists are bare arrays. Timestamps are Unix milliseconds. Errors use ApiError
  * (400 invalid input, 404 missing resource, 409 conflict, 500 internal error).
  * PATCH merges supplied properties, replaces arrays and honors explicit null.
@@ -21,6 +21,21 @@
  * GET     /export/threads?format=json|markdown      — → download
  * POST    /storage/purge-archived                   — → { deletedThreads }
  * GET     /usage                                    — → UsageSummary
+ * GET     /agents/antigravity/runtime               — → AntigravityRuntimeStatus
+ * POST    /agents/antigravity/install               — → AntigravityRuntimeStatus (202)
+ * DELETE  /agents/antigravity/runtime               — → AntigravityRuntimeStatus
+ * POST    /agents/:agentId/auth/logout              — → void (204)
+ * GET     /secrets                                  — → Record<string, SecretMetadata>
+ * PUT     /secrets/:key                             { value } → SecretMetadata
+ * DELETE  /secrets/:key                             — → void (204)
+ * GET     /mcp-servers?projectId=…                   — → McpServerConfig[]
+ * POST    /mcp-servers                              McpServerInput → McpServerConfig (201)
+ * PATCH   /mcp-servers/:id                          Partial<McpServerInput> → McpServerConfig
+ * DELETE  /mcp-servers/:id                          — → void (204)
+ * POST    /mcp-servers/:id/test                     — → { ok, status?, message }
+ * GET     /skills?projectId=…                        — → Skill[]
+ * PATCH   /skills/disabled                         { disabledSkills } → { disabledSkills }
+ * GET     /diagnostics                              — → Diagnostics
  * GET     /projects                                 — → Project[]
  * POST    /projects                                 CreateProject → Project (201)
  * PATCH   /projects/:projectId                      UpdateProject → Project
@@ -28,6 +43,22 @@
  * GET     /projects/:projectId/git/status           — → GitStatusSummary
  * GET     /projects/:projectId/git/diff             — → GitDiff
  * POST    /projects/:projectId/git/commit           CommitRequest → CommitResult (201)
+ * GET     /projects/:projectId/git/branches        — → GitBranches
+ * POST    /projects/:projectId/git/checkout         GitCheckoutRequest → void (204)
+ * POST    /projects/:projectId/git/discard          GitDiscardRequest → void (204)
+ * POST    /projects/:projectId/git/sync             GitSyncRequest → void (204)
+ * GET     /projects/:projectId/git/log?limit=…       — → GitCommit[]
+ * DELETE  /projects/:projectId/git/worktree         GitWorktreeRemoveRequest → void (204)
+ * POST    /projects/:projectId/git/pr               GitPullRequestInput → { url } (201)
+ * GET     /projects/:projectId/files?path=…         — → WorkspaceEntry[]
+ * GET     /projects/:projectId/files/search?q=…      — → WorkspaceEntry[]
+ * GET     /projects/:projectId/file?path=…           — → WorkspaceFile
+ * GET     /terminal/sessions?threadId=…              — → TerminalSession[]
+ * POST    /terminal/sessions                        CreateTerminalSession → TerminalSession (201)
+ * POST    /terminal/sessions/:id/input               { data } → void (204)
+ * POST    /terminal/sessions/:id/resize              { cols, rows } → { resized }
+ * POST    /terminal/sessions/:id/interrupt          — → void (204)
+ * DELETE  /terminal/sessions/:id                    — → void (204)
  * GET     /threads?projectId=:projectId             — → Thread[] (filter optional)
  * POST    /threads                                  CreateThread → Thread (201)
  * PATCH   /threads/:threadId                        UpdateThread → Thread
@@ -36,8 +67,15 @@
  * POST    /threads/:threadId/turns                  StartTurnRequest → TurnReceipt (202)
  * POST    /threads/:threadId/cancel                 CancelRequest → void (204)
  * POST    /threads/:threadId/approvals/:approvalId  ApprovalResponse → void (204)
+ * GET     /threads/search?q=…                       — → ThreadSearchResult[]
+ * POST    /threads/:threadId/fork                   ForkThreadRequest → Thread (201)
+ * POST    /threads/:threadId/rewind                 RewindThreadRequest → RewindThreadResult
+ * GET     /threads/:threadId/checkpoints            — → TurnCheckpoint[]
+ * GET     /threads/:threadId/checkpoints/:id/diff   — → CheckpointDiffResult
+ * POST    /threads/:threadId/attachments            AttachmentUpload or multipart → Attachment (201)
+ * GET     /attachments/:id                         — → download
  *
- * Unmarked success responses use 200. Project actions and Git status/diff/commit accept an optional
+ * Unmarked success responses use 200. Project actions, Git operations and file browsing accept an optional
  * threadId query parameter to target that project's thread worktree. Commit uses
  * the index. Send {url:null} to unlink a review. Project/thread lists include
  * archived records. Server assigns all IDs except client-assigned requestId.
@@ -158,6 +196,7 @@ export interface Thread {
   id: string;
   projectId: string;
   title: string;
+  tags: string[];
   agentId: string;
   modelId: string | null;
   permissionMode: PermissionMode;
@@ -192,7 +231,7 @@ export interface PlanStep {
 }
 
 export type TimelineItem = TimelineBase & (
-  | { type: "user"; text: string }
+  | { type: "user"; text: string; attachmentIds?: string[] }
   | { type: "assistant"; text: string; streaming: boolean }
   | { type: "thinking"; text: string; streaming: boolean }
   | { type: "tool"; name: string; status: "running" | "done" | "error"; input?: string; output?: string }
@@ -257,6 +296,11 @@ export interface GitStatusSummary {
 }
 
 export interface AgentRuntimeConfig {
+  /** Redacted environment entries to retain when round-tripping a public configuration. */
+  envSecretKeys?: string[];
+  authMethod?: AntigravityAuthMethod;
+  gcpProject?: string;
+  gcpLocation?: string;
   displayName?: string;
   binaryPath?: string;
   homePath?: string;
@@ -301,10 +345,35 @@ export interface AppSettings {
   enterToSend?: boolean;
   notifyOnComplete?: boolean;
   autoSettleOnMerge?: boolean;
-  defaultEditor?: "vscode" | "cursor" | "zed" | "terminal";
+  defaultEditor?: "vscode" | "cursor" | "zed" | "terminal" | "antigravity" | "neovim";
   worktreePrefix?: string;
   agentConfigs?: Record<string, AgentRuntimeConfig>;
   customAgents?: CustomAgentDefinition[];
+  themePreset?: "obsidian" | "paper" | "midnight" | "nord" | "high-contrast";
+  accentColor?: string;
+  fontFamily?: string;
+  monoFontFamily?: string;
+  panelAnimations?: boolean;
+  timestampFormat?: "locale" | "12-hour" | "24-hour";
+  diffLayout?: "stacked" | "split";
+  diffWordWrap?: boolean;
+  diffHideTestFiles?: boolean;
+  showTokenCounts?: boolean;
+  threadTitleInstructions?: string;
+  idleCompactionMinutes?: number;
+  sidebarAutoSettleDays?: number;
+  sidebarProjectSortOrder?: "updated_at" | "created_at" | "manual";
+  sidebarThreadSortOrder?: "updated_at" | "created_at";
+  snoozePresets?: number[];
+  threadTagsCatalog?: string[];
+  mergeMethod?: "merge" | "squash" | "rebase";
+  branchNamingTemplate?: string;
+  worktreeAutoPrune?: boolean;
+  worktreeSetupScript?: string;
+  keybindings?: Record<string, string>;
+  disabledSkills?: string[];
+  labs?: Record<string, boolean>;
+  secretMetadata?: Record<string, SecretMetadata>;
 }
 
 export interface BootstrapPayload {
@@ -322,7 +391,7 @@ export type UpdateProject = Partial<Omit<Project, "id" | "createdAt" | "updatedA
 export type CreateProject = Pick<Project, "path"> & UpdateProject;
 export type UpdateThread = Partial<Pick<Thread,
   "title" | "agentId" | "modelId" | "permissionMode" | "planMode" | "reasoningEffort" |
-  "pinned" | "archived" | "unread" | "snoozedUntil"
+  "pinned" | "archived" | "unread" | "snoozedUntil" | "tags"
 >>;
 export type CreateThread = Pick<Thread, "projectId"> & UpdateThread & {
   workspaceMode?: WorkspaceMode;
@@ -334,18 +403,22 @@ export interface GitDiff { staged: string; unstaged: string }
 export interface CommitRequest { message: string }
 export interface CommitResult { sha: string }
 /** reasoningEffort, when given, is saved on the thread before the turn starts. */
-export interface StartTurnRequest { requestId: string; text: string; reasoningEffort?: ReasoningEffort }
+export interface StartTurnRequest { requestId: string; text: string; reasoningEffort?: ReasoningEffort; attachmentIds?: string[] }
 export interface TurnReceipt { turnId: string; threadId: string; requestId: string }
 export interface CancelRequest { turnId: string }
 export interface ApprovalResponse { decision: "allow" | "deny" }
 
 export type WsClientMessage =
+  | { type: "terminal.subscribe" | "terminal.unsubscribe"; sessionId: string }
   | { type: "subscribe"; threadId: string }
   | { type: "unsubscribe"; threadId: string }
   | ({ type: "cancel"; threadId: string } & CancelRequest)
   | ({ type: "approval"; threadId: string; approvalId: string } & ApprovalResponse);
 
 export type WsServerEvent =
+  | { type: "antigravity.runtime"; runtime: AntigravityRuntimeStatus }
+  | { type: "terminal.output"; sessionId: string; data: string; replay?: boolean }
+  | { type: "terminal.exit"; sessionId: string; exitCode: number | null; signal: string | null }
   | { type: "timeline.snapshot"; threadId: string; items: TimelineItem[] }
   | { type: "timeline.upsert"; threadId: string; item: TimelineItem }
   | { type: "thread.deleted"; threadId: string }
@@ -357,3 +430,122 @@ export type WsServerEvent =
   | { type: "git.changed"; projectId: string; threadId?: string }
   | { type: "usage.updated"; usage: UsageSummary }
   | { type: "error"; threadId?: string; error: ApiError["error"] };
+
+export const ANTIGRAVITY_AUTH_METHODS = ["google-account", "gemini-enterprise", "gemini-api-key", "vertex-ai"] as const;
+export type AntigravityAuthMethod = typeof ANTIGRAVITY_AUTH_METHODS[number];
+export const ANTIGRAVITY_API_KEY = "antigravity.apiKey";
+export interface AntigravityRuntimeStatus {
+  source: "override" | "managed" | "t3-managed" | "path" | "missing";
+  version: string | null;
+  latestVersion: string | null;
+  updateAvailable: boolean;
+  installing: boolean;
+  installError: string | null;
+  executablePath: string | null;
+  minimumVersion: string;
+  recommendedVersion: string;
+  supportedVersion: boolean;
+  phase: "idle" | "checking" | "downloading" | "extracting" | "verifying";
+  bytesDownloaded: number;
+  canRemove: boolean;
+}
+
+export interface SecretMetadata { configured: true; hint: string }
+export interface McpServerInput {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  command?: string;
+  args?: string[];
+  url?: string;
+  headers?: Record<string, string | null>;
+  env?: Record<string, string | null>;
+  enabled?: boolean;
+  projectId?: string | null;
+}
+export interface McpServerConfig extends Omit<McpServerInput, "headers" | "env" | "enabled"> {
+  id: string;
+  headers: Record<string, SecretMetadata>;
+  env: Record<string, SecretMetadata>;
+  enabled: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+export interface Skill { id: string; path: string; scope: "project" | "global"; name: string; description: string; enabled: boolean }
+export interface GitBranches {
+  local: string[];
+  remote: string[];
+  current: string | null;
+  ahead: number;
+  behind: number;
+  defaultBranch: string | null;
+}
+export interface GitCheckoutRequest { branch: string; create?: boolean; startPoint?: string }
+export interface GitDiscardRequest { paths: string[]; untracked?: boolean }
+export interface GitSyncRequest { action: "fetch" | "pull" | "push"; setUpstream?: boolean }
+export interface GitWorktreeRemoveRequest { path: string; force?: boolean }
+export interface GitPullRequestInput { title: string; body?: string; base?: string; draft?: boolean }
+export interface GitCommit { sha: string; shortSha: string; subject: string; author: string; date: string; refs: string[] }
+
+export interface WorkspaceEntry {
+  name: string;
+  relativePath: string;
+  kind: "file" | "dir";
+  size: number;
+  mtime: number;
+}
+export interface WorkspaceFile {
+  relativePath: string;
+  kind: "text" | "binary" | "image";
+  size: number;
+  truncated: boolean;
+  text?: string;
+  language?: string;
+  lineCount?: number;
+}
+export type CreateTerminalSession = ({ projectId: string; threadId?: string } | { projectId?: string; threadId: string }) & {
+  command?: string;
+};
+export interface TerminalSession {
+  id: string;
+  projectId: string;
+  threadId: string | null;
+  cwd: string;
+  shell: string;
+  createdAt: number;
+  exitCode: number | null;
+  signal: string | null;
+  exited: boolean;
+}
+export interface ThreadSearchResult { thread: Thread; matches: { itemId: string; snippet: string }[] }
+export interface ForkThreadRequest { upToItemId?: string; title?: string; workspaceMode?: WorkspaceMode }
+export interface RewindThreadRequest { itemId: string; restoreCheckpoint?: boolean }
+export interface RewindThreadResult { thread: Thread; restoredCheckpoint: boolean }
+export interface CheckpointDiffResult { diff: string; checkpoint: TurnCheckpoint }
+export interface TurnCheckpoint {
+  id: string;
+  threadId: string;
+  turnId: string;
+  head: string | null;
+  createdAt: number;
+  completedAt: number | null;
+  changedFiles: string[];
+  insertions: number;
+  deletions: number;
+}
+export interface AttachmentUpload { name: string; mimeType: string; data: string }
+export interface Attachment { id: string; threadId: string; name: string; mimeType: string; size: number; createdAt: number }
+export interface Diagnostics {
+  appVersion: string;
+  nodeVersion: string;
+  os: string;
+  arch: string;
+  sqliteVersion: string;
+  storage: StorageStats;
+  wsClients: number;
+  runningTurns: number;
+  terminalSessions: number;
+  gitVersion: string | null;
+  gh: { available: boolean; version: string | null };
+  antigravity: AntigravityRuntimeStatus;
+  agents: Pick<AgentStatus, "id" | "enabled" | "installed" | "authenticated" | "ready" | "version" | "error">[];
+}

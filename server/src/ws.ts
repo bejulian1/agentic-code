@@ -2,6 +2,7 @@ import type { IncomingMessage, Server } from "node:http";
 import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import type { WsClientMessage, WsServerEvent } from "../../shared/protocol.ts";
+import type { Terminals } from "./terminal.ts";
 import type { TurnRunner } from "./runner.ts";
 import { AppError, asRecord, getThread, type AppStoreLike } from "./store-types.ts";
 
@@ -12,6 +13,9 @@ const isIdentifier = (value: unknown): value is string => typeof value === "stri
 function parseMessage(value: unknown): WsClientMessage {
   const message = asRecord(value);
   const threadId = message?.threadId;
+  if ((message?.type === "terminal.subscribe" || message?.type === "terminal.unsubscribe") && isIdentifier(message.sessionId)) {
+    return { type: message.type, sessionId: message.sessionId };
+  }
   if (message && isIdentifier(threadId)) {
     switch (message.type) {
       case "subscribe":
@@ -45,13 +49,13 @@ function allowedOrigin(req: IncomingMessage): boolean {
 export class WebSocketHub {
   private readonly hub = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
   private readonly server: Server;
-  private readonly subscriptions = new Map<WebSocket, Set<string>>();
+  private readonly subscriptions = new Map<WebSocket, { threads: Set<string>; terminals: Set<string> }>();
   private readonly onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;
 
-  constructor(server: Server, store: Store, runner: Runner) {
+  constructor(server: Server, store: Store, runner: Runner, terminals?: Terminals) {
     this.server = server;
     this.hub.on("connection", (socket) => {
-      const subscriptions = new Set<string>();
+      const subscriptions = { threads: new Set<string>(), terminals: new Set<string>() };
       this.subscriptions.set(socket, subscriptions);
       socket.on("close", () => this.subscriptions.delete(socket));
       socket.on("error", () => socket.terminate());
@@ -66,14 +70,28 @@ export class WebSocketHub {
             throw new AppError(400, "invalid_message", "Send WebSocket-meldinger som JSON-tekst.");
           }
           const message = parseMessage(value);
+          if ("sessionId" in message) {
+            if (!terminals) throw new AppError(404, "terminal_not_found", "Fant ikke terminaløkten.");
+            if (message.type === "terminal.subscribe") {
+              const replay = terminals.replay(message.sessionId);
+              subscriptions.terminals.add(message.sessionId);
+              for (const event of replay) this.send(socket, event);
+            } else {
+              subscriptions.terminals.delete(message.sessionId);
+            }
+            return;
+          }
           threadId = message.threadId;
           switch (message.type) {
             case "subscribe":
               getThread(store, threadId);
               this.send(socket, { type: "timeline.snapshot", threadId, items: store.getTimeline(threadId) });
-              subscriptions.add(threadId);
+              subscriptions.threads.add(threadId);
+              for (const session of terminals?.list(threadId) ?? []) {
+                for (const event of terminals!.replay(session.id)) this.send(socket, event);
+              }
               break;
-            case "unsubscribe": subscriptions.delete(threadId); break;
+            case "unsubscribe": subscriptions.threads.delete(threadId); break;
             case "approval": runner.resolveApproval(threadId, message.approvalId, message.decision); break;
             case "cancel": runner.cancel(threadId, message.turnId); break;
           }
@@ -101,8 +119,17 @@ export class WebSocketHub {
   };
 
   broadcastThread = (threadId: string, event: WsServerEvent): void => {
-    for (const [socket, threads] of this.subscriptions) {
+    for (const [socket, { threads }] of this.subscriptions) {
       if (threads.has(threadId)) this.send(socket, event);
+    }
+  };
+
+  get clientCount() { return this.subscriptions.size; }
+
+  broadcastTerminal = (event: Extract<WsServerEvent, { type: "terminal.output" | "terminal.exit" }>, threadId: string | null): void => {
+    for (const [socket, { threads, terminals }] of this.subscriptions) {
+      if (terminals.has(event.sessionId) || (threadId !== null && threads.has(threadId))) this.send(socket, event);
+      if (event.type === "terminal.exit") terminals.delete(event.sessionId);
     }
   };
 

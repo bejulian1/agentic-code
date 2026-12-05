@@ -1,9 +1,9 @@
 export const PRIMARY_AGENT_IDS = [
-  "acp:claude-code", "acp:codex", "acp:gemini", "acp:opencode", "acp:cursor", "acp:copilot",
+  "acp:claude-code", "acp:codex", "acp:antigravity", "acp:opencode", "acp:cursor", "acp:copilot",
 ] as const;
 
 export type AgentBrandId =
-  | "claude" | "codex" | "gemini" | "opencode" | "cursor" | "copilot"
+  | "claude" | "codex" | "opencode" | "cursor" | "copilot"
   | "antigravity" | "goose" | "qwen" | "mistral" | "auggie" | "cline"
   | "kilo" | "junie" | "kimi" | "kiro" | "pi" | "demo";
 
@@ -46,12 +46,12 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     accent: "#799bbb", brand: "codex",
   },
   {
-    id: "acp:gemini", name: "Gemini CLI", tier: "primary",
-    command: "gemini", args: ["--acp"],
-    installCommand: "npm install -g @google/gemini-cli",
-    canTerminalInstall: true, loginCommand: ["gemini"], authMethod: "google-code",
-    authHint: "Logg inn med Gemini CLI på denne maskinen.",
-    accent: "#8d9bfa", brand: "gemini",
+    id: "acp:antigravity", name: "Antigravity", tier: "primary",
+    command: "agy", args: ["acp"],
+    installCommand: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+    canTerminalInstall: false, loginCommand: ["agy", "acp", "--login"], authMethod: "google-code",
+    authHint: "Logg inn med Antigravity CLI på denne maskinen.",
+    accent: "#75aaff", brand: "antigravity",
   },
   {
     id: "acp:opencode", name: "OpenCode", tier: "primary",
@@ -76,14 +76,6 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     canTerminalInstall: true, loginCommand: ["copilot", "login"],
     authHint: "Logg inn med GitHub Copilot CLI på denne maskinen.",
     accent: "#7ba1cc", brand: "copilot",
-  },
-  {
-    id: "acp:antigravity", name: "Antigravity", tier: "extra",
-    command: "agy", args: ["acp"],
-    installCommand: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
-    canTerminalInstall: false, loginCommand: ["agy"], authMethod: "google-code",
-    authHint: "Logg inn med Antigravity CLI på denne maskinen.",
-    accent: "#75aaff", brand: "antigravity",
   },
   {
     id: "acp:goose", name: "Goose", tier: "extra",
