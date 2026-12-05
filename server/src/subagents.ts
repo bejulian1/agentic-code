@@ -5,14 +5,14 @@ import { REASONING_EFFORTS, type DelegateTaskRequest, type DelegateTaskResult, t
 import { canonicalAgentId, type AgentRegistry } from "./agents.ts";
 import { publicCheckpoint } from "./checkpoints.ts";
 import type { AppStore } from "./db.ts";
-import { removeGitWorktree } from "./git.ts";
+import { rollbackGitWorktree } from "./git.ts";
 import type { TurnRunner } from "./runner.ts";
 import { AppError, getProject, getThread, type NewThread } from "./store-types.ts";
 import { fields, invalid, string } from "./http/settings-patch.ts";
 
 type SubagentItem = Extract<TimelineItem, { type: "subagent" }>;
 type Store = Pick<AppStore, "getProject" | "getThread" | "listThreads" | "listChildThreads" | "getSettings" | "getTimeline" |
-  "getTimelineItem" | "upsertTimelineItem" | "findDelegation" | "getTurnReceipt" | "listCheckpoints" | "getThreadUsage" | "updateThread" | "deleteThread">;
+  "htmlPreviewCounts" | "getTimelineItem" | "upsertTimelineItem" | "findDelegation" | "getTurnReceipt" | "listCheckpoints" | "getThreadUsage" | "updateThread" | "deleteThread">;
 
 const maxDepth = 3;
 
@@ -44,7 +44,7 @@ export class Subagents {
   private readonly completing = new Map<string, Promise<void>>();
 
   private readonly store: Store;
-  private readonly runner: Pick<TurnRunner, "startTurn" | "cancel" | "waitForIdle" | "turnContext">;
+  private readonly runner: Pick<TurnRunner, "startTurn" | "cancelTree" | "reserveChild" | "waitForIdle" | "turnContext">;
   private readonly agents: Pick<AgentRegistry, "listAgents">;
   private readonly createThread: (input: NewThread, project: Project, base?: string) => Promise<Thread>;
   private readonly broadcast: (event: WsServerEvent) => void;
@@ -108,8 +108,7 @@ export class Subagents {
 
   cancel(parentThreadId: string, taskId: string) {
     const child = this.task(parentThreadId, taskId);
-    const turn = this.store.getTurnReceipt(child.id, child.id);
-    if (turn) this.runner.cancel(child.id, turn.turnId);
+    this.runner.cancelTree(child.id);
     return this.describe(child);
   }
 
@@ -118,6 +117,9 @@ export class Subagents {
     const request = parseRequest(value);
     if (parent.planMode && request.isolation === "worktree") {
       throw new AppError(403, "plan_mode", "I planmodus kan underagenter bare bruke det delte arbeidsområdet.");
+    }
+    if (parent.permissionMode === "ask" && request.isolation === "worktree") {
+      throw new AppError(403, "worktree_forbidden", "I spørremodus kan underagenter bare bruke det delte arbeidsområdet.");
     }
     const key = request.clientRequestId ? JSON.stringify([parentThreadId, request.clientRequestId]) : undefined;
     let creation = key ? this.creating.get(key) : undefined;
@@ -151,8 +153,13 @@ export class Subagents {
     if (height !== undefined && (typeof height !== "number" || !Number.isInteger(height) || height < 1 || height > 2_000)) {
       invalid("Høyden må være mellom 1 og 2000 piksler.");
     }
+    const turnId = this.runner.turnContext(threadId)?.turnId ?? null;
+    const counts = this.store.htmlPreviewCounts(threadId, turnId);
+    if (counts.turn >= 12 || counts.thread >= 50) {
+      throw new AppError(429, "html_preview_limit", "Du kan vise opptil 12 HTML-forhåndsvisninger per tur og 50 per tråd.");
+    }
     const id = randomUUID();
-    this.write({ id, threadId, turnId: this.runner.turnContext(threadId)?.turnId ?? null, createdAt: Date.now(),
+    this.write({ id, threadId, turnId, createdAt: Date.now(),
       type: "html_preview", html, title: text(title, "tittel", 256), height });
     return { id };
   }
@@ -166,6 +173,12 @@ export class Subagents {
   }
 
   private async launch(parent: Thread, request: DelegateTaskRequest) {
+    const reservation = this.runner.reserveChild(parent.id);
+    try { return await this.createChild(parent, request, reservation); }
+    finally { reservation.release(); }
+  }
+
+  private async createChild(parent: Thread, request: DelegateTaskRequest, reservation: ReturnType<TurnRunner["reserveChild"]>) {
     let ancestor: Thread | null = parent;
     let depth = 0;
     while (ancestor?.parentThreadId) {
@@ -202,15 +215,17 @@ export class Subagents {
       agentId, modelId, worktreePath: child.worktreePath ?? null, branch: child.branch ?? null, status: "running",
     };
     try {
+      reservation.signal.throwIfAborted();
       getThread(this.store, parent.id);
       this.write(item);
     } catch (error) {
       this.store.deleteThread(child.id);
-      if (!shared && child.worktreePath) await removeGitWorktree(project.path, child.worktreePath, true).catch(this.onError);
+      if (!shared && child.worktreePath && child.branch) await rollbackGitWorktree(project.path, child.worktreePath, child.branch).catch(this.onError);
       throw error;
     }
     this.broadcast({ type: "thread.updated", thread: child });
     try {
+      reservation.release();
       this.runner.startTurn(child.id, { requestId: child.id, text: request.task });
     } catch (error) {
       const failed = this.store.updateThread(child.id, { lastStatus: "error", running: false, awaitingApproval: false }) ?? child;
@@ -230,10 +245,10 @@ export class Subagents {
   private describe(child: Thread): SubagentSummary {
     const item = child.parentThreadId && this.store.getTimelineItem(child.parentThreadId, child.id);
     const entry = item && item.type === "subagent" ? item : undefined;
-    const running = child.running && (entry ? entry.status === "running" : true);
+    const running = child.running;
     const lastStatus = child.lastStatus;
-    const status = running ? "running" : entry && entry.status !== "running" ? entry.status
-      : lastStatus && lastStatus !== "idle" ? lastStatus : "stopped";
+    const status = running ? "running" : lastStatus && lastStatus !== "idle" ? lastStatus
+      : entry && entry.status !== "running" ? entry.status : "stopped";
     return {
       taskId: child.id, childThreadId: child.id, title: child.title, role: child.role ?? undefined,
       agentId: entry?.agentId ?? child.agentId, modelId: entry ? entry.modelId : child.modelId, isolation: child.isolation ?? (child.worktreePath ? "worktree" : "shared"),

@@ -16,7 +16,7 @@ export interface ThreadsAgentsContext {
   res: ServerResponse;
   url: URL;
   store: AppStoreLike & { getPublicSettings?: () => ReturnType<AppStoreLike["getSettings"]> };
-  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
+  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "hasRunningDescendant" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
   mcpBridge: Pick<McpBridge, "assertAuthorized" | "handleMcpCall" | "revokeToken">;
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "autoDetectAgents">;
   auth?: AuthSessions;
@@ -102,7 +102,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
     } else if (path === "/api/settings" && method === "GET") {
       json(store.getPublicSettings?.() ?? store.getSettings());
     } else if (path === "/api/settings" && method === "PATCH") {
-      const patch = settingsPatch(await body(), store.getSettings());
+      const patch = settingsPatch(await body(), store.getPublicSettings?.() ?? store.getSettings());
       const patched = store.patchSettings(patch);
       const settings = store.getPublicSettings?.() ?? patched;
       json(settings);
@@ -177,6 +177,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       } else if (!action && method === "DELETE") {
         const thread = getThread(store, threadId);
         if (runner.isRunning(threadId) || runner.isProjectLocked?.(thread.projectId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
+        if (runner.hasRunningDescendant(threadId)) throw new AppError(409, "turn_running", "Stopp undertrådene før du sletter tråden.");
         store.deleteThread(threadId);
         mcpBridge.revokeToken(threadId);
         await ctx.pruneWorktree?.(thread);

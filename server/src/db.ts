@@ -16,7 +16,7 @@ import { canonicalAgentId } from "./agents.ts";
 import { McpServers } from "./mcp-servers.ts";
 import { Secrets } from "./secrets.ts";
 
-const sensitiveEnvironment = /(?:^|_)(?:API_KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)(?:$|_)/i;
+const sensitiveEnvironment = /(?:^|_)(?:KEY|PAT|AUTH|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIALS?|AUTHORIZATION)(?:$|_)/i;
 const envSecretKey = (kind: "agent" | "custom", id: string, name: string) => `env.${kind}.${id}.${name}`;
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -247,7 +247,17 @@ export class AppStore {
   }
 
   getPublicSettings(): AppSettings {
-    return { ...this.getSettings(), secretMetadata: this.secrets.list() };
+    const settings = this.getSettings();
+    const secretMetadata = this.secrets.list();
+    for (const key of Object.keys(secretMetadata)) {
+      if (!key.startsWith("env.agent.")) continue;
+      const separator = key.lastIndexOf(".");
+      const id = key.slice("env.agent.".length, separator);
+      const configs = settings.agentConfigs ??= {};
+      if (!Object.hasOwn(configs, id)) continue;
+      (configs[id].envSecretKeys ??= []).push(key.slice(separator + 1));
+    }
+    return { ...settings, secretMetadata };
   }
 
   sqliteVersion(): string {
@@ -296,7 +306,7 @@ export class AppStore {
     const { secretMetadata: _metadata, ...stored } = settings;
     return {
       ...stored,
-      agentConfigs: Object.fromEntries(Object.entries(settings.agentConfigs ?? {}).map(([id, config]) =>
+      agentConfigs: Object.fromEntries(Object.entries(settings.agentConfigs ?? {}).map(([id, { envSecretKeys: _keys, ...config }]) =>
         [id, { ...config, envVars: clean("agent", id, config.envVars) }])),
       customAgents: settings.customAgents?.map(agent => ({ ...agent, envVars: clean("custom", agent.id, agent.envVars) })),
     };
@@ -312,6 +322,7 @@ export class AppStore {
       this.db.prepare("UPDATE threads SET agent_id = ?, model_id = NULL WHERE agent_id = ?").run(primary, legacy);
       this.db.prepare("UPDATE projects SET default_agent_id = ?, default_model_id = NULL WHERE default_agent_id = ?").run(primary, legacy);
       this.db.prepare("UPDATE projects SET fallback_agent_id = ? WHERE fallback_agent_id = ?").run(primary, legacy);
+      this.db.prepare("DELETE FROM secrets WHERE key GLOB 'env.agent.acp:gemini.*'").run();
       if (saved) {
         const settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
         settings.defaultAgentId = canonicalAgentId(settings.defaultAgentId);
@@ -340,6 +351,16 @@ export class AppStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const settings = this.getSettings();
+      if (patch.agentConfigs) {
+        const secrets = this.db.prepare("SELECT key FROM secrets WHERE key GLOB 'env.agent.*'").all() as { key: string }[];
+        for (const { key } of secrets) {
+          const separator = key.lastIndexOf(".");
+          const id = key.slice("env.agent.".length, separator);
+          const config = Object.hasOwn(patch.agentConfigs, id) ? patch.agentConfigs[id] : undefined;
+          const name = key.slice(separator + 1);
+          if (!Object.hasOwn(config?.envVars ?? {}, name) && !config?.envSecretKeys?.includes(name)) this.secrets.remove(key);
+        }
+      }
       if (patch.customAgents) {
         const keep = new Set(patch.customAgents.map(agent => agent.id));
         const remove = this.db.prepare("DELETE FROM secrets WHERE substr(key, 1, ?) = ? AND instr(substr(key, ?), '.') = 0");
@@ -669,10 +690,23 @@ export class AppStore {
     return row && JSON.parse(row.checkpoint_json) as StoredCheckpoint;
   }
 
+  hasLaterCheckpointInOtherThread(checkpoint: StoredCheckpoint) {
+    return Boolean(this.db.prepare(`SELECT 1 FROM turn_checkpoints
+      WHERE thread_id != ? AND json_extract(checkpoint_json, '$.cwd') = ?
+      AND (json_extract(checkpoint_json, '$.createdAt'), rowid) > (?, (SELECT rowid FROM turn_checkpoints WHERE id = ?)) LIMIT 1`)
+      .get(checkpoint.threadId, checkpoint.cwd, checkpoint.createdAt, checkpoint.id));
+  }
+
   saveCheckpoint(checkpoint: StoredCheckpoint) {
     this.db.prepare(`INSERT INTO turn_checkpoints VALUES (?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json`)
       .run(checkpoint.id, checkpoint.threadId, JSON.stringify(checkpoint));
+  }
+
+  htmlPreviewCounts(threadId: string, turnId: string | null) {
+    return this.db.prepare(`SELECT count(*) AS thread, count(*) FILTER (WHERE turn_id IS ?) AS turn
+      FROM timeline_items WHERE thread_id = ? AND json_extract(item_json, '$.type') = 'html_preview'`)
+      .get(turnId, threadId) as { thread: number; turn: number };
   }
 
   getTimeline(threadId: string): TimelineItem[] {

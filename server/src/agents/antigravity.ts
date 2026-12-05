@@ -1,7 +1,7 @@
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
@@ -132,7 +132,7 @@ export class AntigravityRuntime {
       if (managed) return managed;
       source = "path";
     }
-    const [path] = await findCommands(config.binaryPath ? [config.binaryPath] : ["agy", "antigravity"], env);
+    const [path] = await findCommands(config.binaryPath ? [config.binaryPath] : ["agy"], env);
     if (!path) return missing;
     if (this.lookup?.path !== path || this.lookup.expires <= Date.now()) {
       const signal = AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(12_000)]);
@@ -273,6 +273,13 @@ export class AntigravityRuntime {
         if (existing?.releaseId !== id || !binary.isFile() || binary.size !== record.executable.bytes) throw error;
       });
       await atomicJson(join(this.root, "active.json"), { releaseId: id });
+      for (const entry of await readdir(versions, { withFileTypes: true })) {
+        if (!entry.isDirectory() || entry.name === id) continue;
+        const path = join(versions, entry.name);
+        const staleInstall = entry.name.startsWith(".install-") &&
+          (await lstat(path)).mtimeMs < Date.now() - 24 * 60 * 60_000;
+        if (releaseIdPattern.test(entry.name) || staleInstall) await rm(path, { recursive: true, force: true });
+      }
     } finally {
       await rm(staged, { recursive: true, force: true });
     }
@@ -347,7 +354,8 @@ const isolatedKeys = new Set([
   "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
   "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME",
-  "BROWSER", "CHROME_CRASHPAD_PIPE_NAME",
+  "BROWSER", "CHROME_CRASHPAD_PIPE_NAME", "ELECTRON_RUN_AS_NODE", "SSH_CONNECTION", "SSH_CLIENT",
+  "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_ACP_FORCE_FILE_STORAGE",
 ]);
 
 export function antigravityProfile(root: string, config: AgentRuntimeConfig): string {
@@ -368,13 +376,12 @@ export function antigravityEnvironment(base: NodeJS.ProcessEnv, profile: string,
   const env = Object.fromEntries(Object.entries(base).filter(([name]) => !isolatedKeys.has(name.toUpperCase())));
   const method = config.authMethod ?? "google-account";
   Object.assign(env, {
-    GEMINI_HOME: profile, AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
-    PYTHONUNBUFFERED: "1", ELECTRON_RUN_AS_NODE: "1", BROWSER: browserCommand(),
+    GEMINI_HOME: profile, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_ACP_FORCE_FILE_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+    PYTHONUNBUFFERED: "1", BROWSER: browserCommand(),
     ...(process.platform === "linux" && !base.SSL_CERT_FILE && !base.SSL_CERT_DIR && {
       SSL_CERT_FILE: process.env.SSL_CERT_FILE ?? (process.env.SSL_CERT_DIR ? undefined : "/etc/ssl/certs/ca-certificates.crt"),
     }),
   });
-  if (method === "google-account") env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0";
   if (method === "gemini-api-key" && key) env.GEMINI_API_KEY = key;
   if (method === "vertex-ai") {
     if (key) env.GOOGLE_API_KEY = key;
@@ -405,5 +412,11 @@ export async function prepareAntigravityProfile(profile: string, config: AgentRu
 export async function clearAntigravityLogin(profile: string) {
   const directory = join(profile, "antigravity-acp");
   await validatedDirectory(directory);
-  await rm(join(directory, "acp_token.json"), { force: true });
+  try {
+    await rm(join(directory, "acp_token.json"));
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw new AppError(409, "logout_failed", "Kunne ikke fjerne den lagrede påloggingen fra Antigravity-profilen.");
+  }
 }

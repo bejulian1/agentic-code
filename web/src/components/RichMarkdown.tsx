@@ -484,6 +484,7 @@ export function buildPreviewDocument(code: string, lang: string, scheme: ColorSc
   const svg = normalizeLanguage(lang) === "svg";
   const tokens = Object.entries(previewThemeTokens(scheme)).map(([name, value]) => `${name}:${value}`).join(";");
   const head = [
+    '<base target="_blank">',
     "<meta charset=\"utf-8\">",
     `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${staticPreview ? "'none'" : "'unsafe-inline'"}; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'">`,
     "<meta name=\"referrer\" content=\"no-referrer\">",
@@ -496,7 +497,17 @@ export function buildPreviewDocument(code: string, lang: string, scheme: ColorSc
       + "new ResizeObserver(post).observe(document.documentElement);addEventListener(\"DOMContentLoaded\",()=>{post();"
       + "new ResizeObserver(post).observe(document.body)});addEventListener(\"load\",post)})()</script>",
   ].join("");
-  const body = code.replace(/^\s*<!doctype[^>]*>/i, "");
+  let body = code.replace(/^\s*<!doctype[^>]*>/i, "");
+  if (staticPreview) {
+    const template = document.createElement("template");
+    template.innerHTML = body;
+    for (const element of template.content.querySelectorAll("a, area")) {
+      while (element.firstChild) element.before(element.firstChild);
+      element.remove();
+    }
+    for (const element of template.content.querySelectorAll("meta[http-equiv], base, iframe, frame, object, embed, template")) element.remove();
+    body = template.innerHTML;
+  }
   return `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
 }
 

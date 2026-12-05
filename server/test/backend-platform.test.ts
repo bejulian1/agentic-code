@@ -58,6 +58,13 @@ test("settings, secrets, scoped MCP CRUD and skills discovery respect the public
   assert.equal((await json<{ ok: boolean }>("/mcp-servers/" + global.id + "/test", "POST")).ok, true);
   assert.equal((await json<{ ok: boolean }>("/mcp-servers/" + scoped.id + "/test", "POST")).ok, true);
   assert.deepEqual(scoped.env.MCP_TOKEN, { configured: true, hint: "•••alue" });
+  const scopedPath = "/mcp-servers/" + scoped.id;
+  const merged = await json<McpServerConfig>(scopedPath, "PATCH", { env: { EXTRA: "new-value" } });
+  assert.deepEqual(merged.env.MCP_TOKEN, scoped.env.MCP_TOKEN);
+  const removed = await json<McpServerConfig>(scopedPath, "PATCH", { env: { MCP_TOKEN: null, EXTRA: "replacement" } });
+  assert.deepEqual(removed.env, { EXTRA: { configured: true, hint: "•••ment" } });
+  await json("/mcp-servers/" + global.id, "PATCH", { headers: { "X-Extra": "first" } });
+  assert.equal((await json<{ ok: boolean }>("/mcp-servers/" + global.id + "/test", "POST")).ok, true);
   const changed = await json<McpServerConfig>("/mcp-servers/" + global.id, "PATCH", { enabled: false, name: "Ekstern" });
   assert.equal(changed.enabled, false);
   assert.deepEqual(changed.headers.Authorization, { configured: true, hint: "•••oken" });
@@ -89,7 +96,7 @@ test("settings, secrets, scoped MCP CRUD and skills discovery respect the public
 });
 
 test("ACP sessions receive scoped MCP credentials and attachment content", async t => {
-  const { json, project, root } = await fixture(t);
+  const { json, project, root, data } = await fixture(t);
   const observed = join(root, "observed.json");
   const adapter = join(root, "adapter.cjs");
   await writeFile(adapter, `
@@ -102,6 +109,10 @@ test("ACP sessions receive scoped MCP credentials and attachment content", async
       if (method === "initialize") result = { protocolVersion: 1, agentCapabilities: {
         mcpCapabilities: { http: true }, promptCapabilities: { embeddedContext: true, image: true },
       } };
+      if (method === "session/new" && params.mcpServers.some(server => server.name === "Avvist")) {
+        console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32602, message: "Could not start Avvist: private diagnostic" } }));
+        return;
+      }
       if (method === "session/new") { servers = params.mcpServers; result = { sessionId: "mock" }; }
       if (method === "session/prompt") {
         writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ servers, prompt: params.prompt }));
@@ -113,13 +124,16 @@ test("ACP sessions receive scoped MCP credentials and attachment content", async
   await json("/settings", "PATCH", { customAgents: [{ id: "mock-acp", name: "Test", command: process.execPath, args: [adapter] }] });
   await json("/mcp-servers", "POST", { name: "Scoped", transport: "stdio", projectId: project.id,
     command: process.execPath, args: ["--version"], env: { TOKEN: "only-for-agent" } }, 201);
+  await json("/mcp-servers", "POST", { name: "Mangler", transport: "stdio", command: join(root, "missing") }, 201);
   await json("/mcp-servers", "POST", { name: "Disabled", transport: "stdio", command: process.execPath, enabled: false }, 201);
-  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "mock-acp" }, 201);
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "mock-acp", permissionMode: "auto" }, 201);
   const encode = (text: string) => Buffer.from(text).toString("base64");
   const pdf = await json<Attachment>("/threads/" + thread.id + "/attachments", "POST",
     { name: "tekst.pdf", mimeType: "application/pdf", data: encode("%PDF-1.7\n") }, 201);
   const png = await json<Attachment>("/threads/" + thread.id + "/attachments", "POST",
     { name: "bilde.png", mimeType: "image/png", data: "iVBORw0KGgo=" }, 201);
+  assert.ok((await stat(join(data, "attachments", thread.id, pdf.id + ".pdf"))).isFile());
+  assert.ok((await stat(join(data, "attachments", thread.id, png.id + ".png"))).isFile());
   const turnPath = "/threads/" + thread.id + "/turns";
   await json(turnPath, "POST", { requestId: "attachment-message", attachmentIds: [pdf.id, png.id] }, 202);
   const log = await until(() => readFile(observed, "utf8").then(JSON.parse).catch(() => undefined));
@@ -129,6 +143,16 @@ test("ACP sessions receive scoped MCP credentials and attachment content", async
   assert.ok(log.prompt.some((block: { type: string }) => block.type === "image"));
   assert.ok(log.prompt.some((block: { type: string; resource?: { blob: string } }) =>
     block.type === "resource" && block.resource?.blob === encode("%PDF-1.7\n")));
+  assert.ok(!log.servers.some((server: { name: string }) => server.name === "Mangler"));
+  const timeline = () => json<TimelineItem[]>("/threads/" + thread.id + "/timeline");
+  assert.ok((await timeline()).some(item => item.type === "notice" && item.text.includes("Mangler")));
+  await until(async () => !(await json<Thread[]>("/threads")).find(entry => entry.id === thread.id)?.running);
+  await json("/mcp-servers", "POST", { name: "Avvist", transport: "stdio", command: process.execPath }, 201);
+  await json(turnPath, "POST", { requestId: "retry", text: "Fortsett" }, 202);
+  await until(async () => !(await json<Thread[]>("/threads")).find(entry => entry.id === thread.id)?.running);
+  assert.deepEqual(JSON.parse(await readFile(observed, "utf8")).servers.map((server: { name: string }) => server.name), ["agentic-code-threads"]);
+  assert.ok((await timeline()).some(item => item.type === "notice" && item.level === "warning" && item.text.includes("Avvist") && !item.text.includes("Scoped")));
+  assert.ok(!JSON.stringify(await timeline()).includes("private diagnostic"));
 });
 
 test("thread tags, Unicode search, fork, checkpoint and rewind preserve history and Git state", async t => {
@@ -207,4 +231,24 @@ test("attachments enforce the upload size limit and reject arbitrary binaries", 
     name: "max.txt", mimeType: "text/plain", data: Buffer.alloc(10 * 1024 * 1024, "x").toString("base64"),
   }, 201);
   assert.equal(atLimit.size, 10 * 1024 * 1024);
+});
+
+test("legacy config patches leave Antigravity intact and removed environment secrets stay removed", async t => {
+  const { json } = await fixture(t);
+  const id = "acp:antigravity";
+  const config = { binaryPath: "agy", envVars: { SERVICE_KEY: "secret-key", SERVICE_AUTH: "secret-auth", SERVICE_PAT: "secret-pat" } };
+  await json("/settings", "PATCH", { agentConfigs: { [id]: config } });
+  const legacy = await json<AppSettings>("/settings", "PATCH", { agentConfigs: { "acp:gemini": { binaryPath: "gemini" } },
+    favoriteModels: ["acp:gemini/old", id + "/new"] });
+  assert.equal(legacy.agentConfigs?.[id].binaryPath, "agy");
+  assert.deepEqual(legacy.favoriteModels, [id + "/new"]);
+  assert.ok(!JSON.stringify(legacy).includes("secret-pat"));
+  for (const name of Object.keys(config.envVars)) assert.ok(legacy.secretMetadata?.[`env.agent.${id}.${name}`]);
+  const roundTrip = await json<AppSettings>("/settings", "PATCH", { agentConfigs: legacy.agentConfigs });
+  assert.deepEqual(roundTrip.secretMetadata, legacy.secretMetadata);
+  const changed = await json<AppSettings>("/settings", "PATCH", { agentConfigs: { [id]: { envVars: { SERVICE_AUTH: "new-auth" } } } });
+  assert.deepEqual(Object.keys(changed.secretMetadata!), [`env.agent.${id}.SERVICE_AUTH`]);
+  await json("/settings", "PATCH", { agentConfigs: {} });
+  assert.deepEqual(await json("/secrets"), {});
+  assert.deepEqual((await json<AppSettings>("/settings")).agentConfigs, {});
 });

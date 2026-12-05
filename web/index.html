@@ -1,11 +1,18 @@
 <!doctype html>
-<html lang="nb">
+<html lang="nb" data-theme="system">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <title>Agentic Code</title>
+    <style>
+      @layer preboot {
+        html { color-scheme: light dark; background-color: var(--preboot-bg, light-dark(#fbfbfc, #09090b)); }
+        html[data-theme="dark"] { color-scheme: dark; }
+        html[data-theme="light"] { color-scheme: light; }
+      }
+    </style>
     <script>
       try {
         const root = document.documentElement;
@@ -17,9 +24,13 @@
           for (const key of ["--app-ui-font", "--app-mono-font", "--app-composer-font", "--custom-accent", "--custom-on-accent"]) {
             if (typeof saved.properties?.[key] === "string") root.style.setProperty(key, saved.properties[key]);
           }
+          const dark = matchMedia("(prefers-color-scheme: dark)").matches;
+          const background = root.dataset.theme === "system"
+            ? (dark ? saved.darkBackground : saved.lightBackground) || saved.background : saved.background;
+          if (typeof background === "string" && CSS.supports("color", background)) root.style.setProperty("--preboot-bg", background);
         } else {
           const mode = localStorage.getItem("agentic-code.theme");
-          root.dataset.theme = ["system", "dark", "light"].includes(mode) ? mode : "dark";
+          root.dataset.theme = ["system", "dark", "light"].includes(mode) ? mode : "system";
         }
       } catch {}
     </script>

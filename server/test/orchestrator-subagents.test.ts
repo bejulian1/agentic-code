@@ -1,8 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import type { DelegateTaskResult, Project, SubagentSummary, Thread, ThreadDetails, TimelineItem } from "../../shared/protocol.ts";
+import { tmpdir } from "node:os";
+import { sweepMcpDirectories } from "../src/agents/native-cli.ts";
+import { defaultAgentRegistry } from "../src/agents.ts";
+import { AppStore } from "../src/db.ts";
+import { TurnRunner } from "../src/runner.ts";
+import { Subagents } from "../src/subagents.ts";
 import { fixture, git, until } from "./platform-fixture.ts";
 
 test("delegation is idempotent, shares the selected workspace and publishes the child result", async t => {
@@ -125,6 +131,8 @@ const url = JSON.parse(args.find(value => value.startsWith("mcp_servers.agentic_
 const authorization = "Bearer " + process.env.AGENTIC_CODE_MCP_TOKEN;
 ${bridgeCalls}
 writeFileSync(${JSON.stringify(codexLog)}, JSON.stringify({
+  excludesSecrets: args.includes('shell_environment_policy.exclude=["AGENTIC_CODE_MCP_*"]'),
+  userMcp: args.some(arg => arg.startsWith("mcp_servers.Custom.")),
   url, described, child, details: JSON.parse(details.content[0].text), htmlOk: !html.isError, rejected: rejected.isError,
   hidden: hidden.isError, canceled: !canceled.isError, profile: process.env.CODEX_HOME,
   otherCredential: !!process.env.ANTHROPIC_API_KEY, tokenInArgs: args.some(arg => arg.includes(process.env.AGENTIC_CODE_MCP_TOKEN)),
@@ -144,6 +152,8 @@ const { url, headers } = JSON.parse(readFileSync(config, "utf8")).mcpServers["ag
 const authorization = headers.Authorization;
 ${bridgeCalls}
 writeFileSync(${JSON.stringify(claudeLog)}, JSON.stringify({ config, mode: statSync(config).mode & 0o777,
+  allowedTools: args[args.indexOf("--allowedTools") + 1],
+  userMcp: !!JSON.parse(readFileSync(config, "utf8")).mcpServers.Custom,
   described, effort: args[args.indexOf("--effort") + 1], ownKey: !!process.env.ANTHROPIC_API_KEY, otherCredential: !!process.env.CODEX_HOME || !!process.env.OPENAI_API_KEY,
   tokenInArgs: args.some(arg => arg.includes(authorization)) }));
 console.log(JSON.stringify({ type: "result", subtype: "success", result: "Claude ferdig", usage: { input_tokens: 6, output_tokens: 3 } }));
@@ -160,7 +170,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "Claude
     assert.equal(probed.ready, true, probed.error);
     assert.equal(probed.driverMode, "native-cli");
   }
-  const parent = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "acp:codex" }, 201);
+  await json("/mcp-servers", "POST", { name: "Custom", transport: "http", url: "http://localhost/mcp" }, 201);
+  const parent = await json<Thread>("/threads", "POST", { projectId: project.id, permissionMode: "ask", agentId: "acp:codex" }, 201);
   const path = "/threads/" + parent.id;
   await json(path + "/turns", "POST", { requestId: "from-codex", text: "Sjekk verktøyene" }, 202);
   const log = await until(() => readFile(codexLog, "utf8").then(JSON.parse).catch(() => undefined));
@@ -170,6 +181,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "Claude
   assert.equal(log.profile, codexHome);
   assert.equal(log.otherCredential, false);
   assert.equal(log.tokenInArgs, false);
+  assert.equal(log.excludesSecrets, true);
+  assert.equal(log.userMcp, false);
   assert.equal(log.htmlOk, true);
   assert.equal(log.rejected, true);
   assert.equal(log.hidden, true);
@@ -190,6 +203,8 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "Claude
   assert.equal(second.ownKey, true);
   assert.equal(second.otherCredential, false);
   assert.equal(second.tokenInArgs, false);
+  assert.equal(second.allowedTools, "mcp__agentic-code-threads__*");
+  assert.equal(second.userMcp, false);
   assert.equal(second.mode, 0o600);
   assert.equal(second.effort, "xhigh");
   await assert.rejects(stat(second.config), { code: "ENOENT" });
@@ -232,4 +247,139 @@ test("ACP adapters without HTTP receive a stdio transport to the same authentica
   const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "stdio-acp" }, 201);
   await json(`/threads/${thread.id}/turns`, "POST", { requestId: "stdio", text: "Koble til" }, 202);
   assert.equal(await until(() => readFile(resultFile, "utf8").catch(() => undefined)), "2025-03-26");
+});
+
+test("deletion and parent cancellation follow active descendants through an idle child", async t => {
+  const { json, project } = await fixture(t);
+  const root = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "demo" }, 201);
+  const path = "/threads/" + root.id;
+  const child = await json<DelegateTaskResult>(path + "/delegate", "POST", { task: "Les", mode: "wait" }, 201);
+  const grandchild = await json<DelegateTaskResult>(`/threads/${child.taskId}/delegate`, "POST", { task: "Godkjenn" }, 201);
+  await json(path, "DELETE", undefined, 409);
+  const turn = await json<{ turnId: string }>(path + "/turns", "POST", { requestId: "root", text: "Godkjenn" }, 202);
+  await json(path + "/cancel", "POST", { turnId: "gammel-tur" }, 204);
+  assert.ok((await json<Thread[]>("/threads")).find(thread => thread.id === grandchild.taskId)?.running);
+  await json(path + "/cancel", "POST", { turnId: turn.turnId }, 204);
+  await until(async () => {
+    const threads = await json<Thread[]>("/threads");
+    return threads.find(thread => thread.id === grandchild.taskId)?.lastStatus === "stopped" && threads.every(thread => !thread.running);
+  });
+  await json(path, "DELETE", undefined, 204);
+});
+
+test("concurrent delegation respects both breadth limits and ask mode refuses worktrees", async t => {
+  const { json, request, project, cwd } = await fixture(t, { repo: true });
+  const root = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "demo", permissionMode: "ask" }, 201);
+  const delegate = (parent: string) => request(`/threads/${parent}/delegate`, "POST", { task: "Godkjenn" });
+  await json(`/threads/${root.id}/delegate`, "POST", { task: "Isoler", isolation: "worktree", branch: "ac/forbudt" }, 403);
+  assert.equal(await git(cwd, "branch", "--list", "ac/forbudt"), "");
+  const direct = await Promise.all(Array.from({ length: 9 }, () => delegate(root.id)));
+  assert.deepEqual(direct.map(response => response.status).sort(), [...Array(8).fill(201), 409]);
+  const [a, b] = await Promise.all(direct.filter(response => response.ok).slice(0, 2).map(response => response.json()));
+  const nested = await Promise.all(Array.from({ length: 10 }, (_, index) => delegate(index % 2 ? a.taskId : b.taskId)));
+  assert.deepEqual(nested.map(response => response.status).sort(), [...Array(8).fill(201), 409, 409]);
+});
+
+test("a failed worktree setup rolls back the checkout and its new branch", async t => {
+  const { json, cwd, project } = await fixture(t, { repo: true });
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, permissionMode: "auto" }, 201);
+  await json("/settings", "PATCH", { worktreeSetupScript: "exit 1" });
+  const branch = "ac/oppsett";
+  await json(`/threads/${thread.id}/delegate`, "POST", { task: "Test", isolation: "worktree", branch }, 409);
+  assert.equal(await git(cwd, "branch", "--list", branch), "");
+  assert.doesNotMatch(await git(cwd, "worktree", "list", "--porcelain"), /ac\/oppsett/);
+  await json("/settings", "PATCH", { worktreeSetupScript: "" });
+  assert.equal((await json<DelegateTaskResult>(`/threads/${thread.id}/delegate`, "POST",
+    { task: "Prøv igjen", mode: "wait", isolation: "worktree", branch }, 201)).status, "done");
+});
+
+test("Pi removes the MCP environment before checking extension support or parsing configuration", async () => {
+  const { default: register } = await import("../src/agents/pi-mcp.mjs");
+  const previous = process.env.AGENTIC_CODE_PI_MCP_SERVERS;
+  try {
+    process.env.AGENTIC_CODE_PI_MCP_SERVERS = "ugyldig";
+    register({});
+    assert.equal(process.env.AGENTIC_CODE_PI_MCP_SERVERS, undefined);
+    process.env.AGENTIC_CODE_PI_MCP_SERVERS = '[]';
+    register({ registerMcpServer() {} });
+    assert.equal(process.env.AGENTIC_CODE_PI_MCP_SERVERS, undefined);
+  } finally {
+    if (previous === undefined) delete process.env.AGENTIC_CODE_PI_MCP_SERVERS;
+    else process.env.AGENTIC_CODE_PI_MCP_SERVERS = previous;
+  }
+});
+
+test("task_cancel stops follow-up turns and HTML preview quotas persist across turns", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "ac-child-test-"));
+  const store = new AppStore(":memory:", directory);
+  const project = store.createProject({ path: directory });
+  const root = store.createThread({ projectId: project.id, agentId: "demo" });
+  const runner = new TurnRunner(store);
+  const tasks = new Subagents(store, runner, defaultAgentRegistry, async input => store.createThread(input),
+    () => {}, () => {}, assert.fail);
+  t.after(async () => { await runner.close(); store.close(); await rm(directory, { recursive: true, force: true }); });
+  const child = await tasks.delegate(root.id, { task: "Les", mode: "wait" });
+  const render = () => tasks.renderHtml(child.taskId, { html: "<p>Resultat</p>" });
+  for (let turn = 0; turn < 5; turn++) {
+    runner.startTurn(child.taskId, { requestId: String(turn), text: "Godkjenn" });
+    assert.equal(tasks.status(root.id, child.taskId).running, true);
+    for (let i = 0; i < (turn === 4 ? 2 : 12); i++) render();
+    assert.throws(render, /12 HTML-forhåndsvisninger per tur og 50 per tråd/);
+    tasks.cancel(root.id, child.taskId);
+    await runner.waitForIdle(child.taskId);
+    assert.equal(tasks.status(root.id, child.taskId).status, "stopped");
+  }
+  assert.equal(store.getTimeline(child.taskId).filter(item => item.type === "html_preview").length, 50);
+});
+
+test("native CLI selection prefers the official executable and keeps adapter identity separate", async t => {
+  if (process.platform === "win32") return t.skip("The provider fixture uses a Unix shebang.");
+  const { root, json } = await fixture(t);
+  const directory = join(root, "providers");
+  await mkdir(directory);
+  const native = join(directory, "codex");
+  const adapter = join(directory, "codex-acp");
+  await writeFile(native, `#!${process.execPath}
+if (process.argv[2] === "--version") console.log("codex 2.0.0");
+else if (process.argv[2] === "login" && process.env.TEST_LOGIN) console.log("Logged in");
+`, { mode: 0o700 });
+  await writeFile(adapter, `#!${process.execPath}
+if (process.argv[2] === "--version") { console.log("adapter 1.0.0"); process.exit(0); }
+const { createInterface } = require("node:readline");
+createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  const result = method === "initialize" ? { protocolVersion: 1, agentCapabilities: {} } : { sessionId: "adapter" };
+  console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+});
+`, { mode: 0o700 });
+  async function probe(loggedIn: boolean, binaryPath?: string) {
+    await json("/settings", "PATCH", { agentConfigs: { "acp:codex": {
+      binaryPath, shadowHomePath: directory, envVars: { PATH: directory, TEST_LOGIN: loggedIn ? "yes" : "" },
+    } } });
+    return json<{ ready: boolean; driverMode: string; version: string; accountLabel?: string }>("/agents/acp:codex/probe", "POST");
+  }
+  const official = await probe(true);
+  assert.ok(official.ready);
+  assert.equal(official.driverMode, "native-cli");
+  assert.equal(official.version, "codex 2.0.0");
+  assert.ok(official.accountLabel);
+  for (const result of [await probe(false), await probe(true, adapter)]) {
+    assert.ok(result.ready);
+    assert.equal(result.driverMode, "acp");
+    assert.equal(result.version, "adapter 1.0.0");
+    assert.equal(result.accountLabel, undefined);
+  }
+});
+
+test("startup cleanup removes abandoned MCP files while another server owns its config", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "ac-sweep-test-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const stale = await mkdtemp(join(directory, "agentic-code-mcp-"));
+  const orphan = await mkdtemp(join(directory, "agentic-code-mcp-2147483647-"));
+  const active = await mkdtemp(join(directory, `agentic-code-mcp-${process.pid}-`));
+  for (const path of [stale, orphan, active]) await writeFile(join(path, "servers.json"), "{}");
+  await utimes(stale, new Date(0), new Date(0));
+  sweepMcpDirectories(directory);
+  for (const path of [stale, orphan]) await assert.rejects(stat(path), { code: "ENOENT" });
+  assert.equal(await readFile(join(active, "servers.json"), "utf8"), "{}");
 });

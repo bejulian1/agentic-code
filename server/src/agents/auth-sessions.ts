@@ -132,6 +132,10 @@ export class AuthSessions {
         return response.status < 400;
       };
     } else {
+      if (agentId === "acp:antigravity" && login.method === "google-code" && login.env) {
+        login.env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0";
+        login.env.SSH_CLIENT ||= "127.0.0.1 0 0";
+      }
       const child = spawn(login.command, login.args ?? [], {
         cwd: tmpdir(), env: login.env, stdio: ["pipe", "pipe", "pipe"],
         detached: process.platform !== "win32", windowsHide: true,

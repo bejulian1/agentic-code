@@ -1,7 +1,8 @@
 export default function connectAgenticCode(pi) {
-  if (!pi.registerMcpServer) return;
-  const servers = JSON.parse(process.env.AGENTIC_CODE_PI_MCP_SERVERS ?? "[]");
+  const config = process.env.AGENTIC_CODE_PI_MCP_SERVERS;
   delete process.env.AGENTIC_CODE_PI_MCP_SERVERS;
+  if (!pi.registerMcpServer) return;
+  const servers = JSON.parse(config ?? "[]");
   const used = new Set();
   for (const server of servers) {
     const name = server.name.replace(/[^a-z0-9_-]/gi, "_");

@@ -48,7 +48,7 @@ export function ApprovalCard({
             <X size={14} aria-hidden="true" /> Avslå <kbd className="font-sans opacity-70">Esc</kbd>
           </button>
           <button type="button" disabled={busy} aria-keyshortcuts="Enter" onClick={() => onDecision("allow")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent hover:opacity-90 disabled:opacity-50">
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-accent hover:bg-primary-hover disabled:opacity-50">
             <Check size={14} aria-hidden="true" /> Tillat <kbd className="font-sans opacity-75">Enter</kbd>
           </button>
         </div>

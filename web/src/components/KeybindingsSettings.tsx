@@ -16,7 +16,17 @@ export function KeybindingsSettings({ overrides = {}, busy, save }: {
 
   async function update(id: CommandId, value?: string) {
     const keybindings = { ...overrides };
-    if (value === undefined) delete keybindings[id];
+    if (value === undefined) {
+      const command = COMMANDS.find(entry => entry.id === id)!;
+      const conflict = conflictFor(id, command.keys, overrides);
+      if (conflict) {
+        setRecording(id);
+        setChord(command.keys);
+        setFeedback("");
+        return;
+      }
+      delete keybindings[id];
+    }
     else keybindings[id] = value;
     if (await save({ keybindings })) setRecording(null);
   }

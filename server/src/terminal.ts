@@ -1,6 +1,7 @@
 import { execFile, spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { accessSync, constants } from "node:fs";
+import { open, readFile, readdir } from "node:fs/promises";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { TerminalSession, WsServerEvent } from "../../shared/protocol.ts";
@@ -34,7 +35,8 @@ function terminalCommand(shell: string, command?: string) {
   const script = ["/usr/bin/script", "/bin/script"].find(available);
   if (!script) return { file: shell, args, pty: false };
   if (process.platform === "linux") {
-    const launch = "exec " + [shell, ...args].map(quoteShell).join(" ");
+    // script uses sh to parse the wrapper. Restore SHELL before entering the user’s shell.
+    const launch = "exec " + ["env", "SHELL=" + shell, shell, ...args].map(quoteShell).join(" ");
     return { file: script, args: ["-qef", "-c", launch, "/dev/null"], pty: true };
   }
   if (process.platform === "darwin") return { file: script, args: ["-q", "/dev/null", shell, ...args], pty: true };
@@ -117,6 +119,32 @@ export class Terminals {
       session.child.stdin.write(data, error => error
         ? reject(new AppError(409, "terminal_exited", "Kunne ikke skrive til terminaløkten.")) : resolve());
     });
+  }
+
+  async resize(id: string, cols: number, rows: number): Promise<boolean> {
+    const session = this.require(id);
+    if (session.state.exited) throw new AppError(409, "terminal_exited", "Terminaløkten er avsluttet.");
+    if (!session.pty || process.platform !== "linux" || !session.child.pid) return false;
+    // util-linux script owns the master PTY. Its fdinfo identifies the corresponding slave.
+    const fdinfo = `/proc/${session.child.pid}/fdinfo`;
+    for (const fd of await readdir(fdinfo).catch(() => [])) {
+      const details = await readFile(`${fdinfo}/${fd}`, "utf8").catch(() => "");
+      const index = /^tty-index:\s*(\d+)$/m.exec(details)?.[1];
+      if (!index) continue;
+      const tty = await open("/dev/pts/" + index, constants.O_RDWR | constants.O_NOCTTY | constants.O_NOFOLLOW).catch(() => undefined);
+      if (!tty) return false;
+      try {
+        if (session.state.exited || details !== await readFile(`${fdinfo}/${fd}`, "utf8").catch(() => "")) return false;
+        const resize = spawn("stty", ["cols", String(cols), "rows", String(rows)], { stdio: [tty.fd, "ignore", "ignore"] });
+        return await new Promise<boolean>(resolve => {
+          resize.once("error", () => resolve(false));
+          resize.once("close", code => resolve(code === 0));
+        });
+      } finally {
+        await tty.close();
+      }
+    }
+    return false;
   }
 
   async interrupt(id: string) {

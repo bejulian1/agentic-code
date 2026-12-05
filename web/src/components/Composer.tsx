@@ -676,7 +676,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
               </button>
             ) : (
               <button type="submit" disabled={locked || (!!project && !canSend)} title={`Send (${sendKeys})`} aria-label="Send melding"
-                className="ml-1 grid size-8 shrink-0 place-items-center rounded-full bg-accent text-on-accent hover:opacity-90 disabled:bg-raised disabled:text-faint">
+                className="ml-1 grid size-8 shrink-0 place-items-center rounded-full bg-primary text-on-accent hover:bg-primary-hover disabled:bg-raised disabled:text-faint">
                 {submitting ? <LoaderCircle size={15} aria-label="Sender" className="motion-safe:animate-spin" /> : <ArrowUp size={16} strokeWidth={2.25} aria-hidden="true" />}
               </button>
             )}
