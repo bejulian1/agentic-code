@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { AGENT_CATALOG, type AgentAuthMethod, type AgentCatalogEntry } from "../../shared/agents.ts";
 import { REASONING_EFFORTS } from "../../shared/protocol.ts";
 import type { AgentModelOption, AgentRuntimeConfig, AgentStatus, AppSettings, CustomAgentDefinition } from "../../shared/protocol.ts";
@@ -261,7 +261,9 @@ export class AgentRegistry {
         }
         const env = runtimeEnvironment(id, config, custom);
         const native = nativeProviders.get(id);
-        const adapterCommands = config.binaryPath ? native ? [] : [config.binaryPath] : [agent.command, ...agent.fallbackCommands ?? []];
+        const configuredName = config.binaryPath && basename(config.binaryPath).replace(/\.exe$/i, "");
+        const tryAdapterFirst = !!configuredName && configuredName !== native;
+        const adapterCommands = config.binaryPath ? (tryAdapterFirst ? [config.binaryPath] : []) : [agent.command, ...agent.fallbackCommands ?? []];
         const [adapters, [official]] = await Promise.all([
           findCommands(adapterCommands, env), findCommands(native ? [config.binaryPath || native] : [], env),
         ]);
@@ -270,12 +272,17 @@ export class AgentRegistry {
           onInstalled?.(this.status(entry, enabledIds));
         }
         const secrets = Object.values({ ...custom?.envVars, ...config.envVars });
-        const [adapter, cli] = await Promise.all([
-          adapters.length ? checkAdapter(entry, adapters, env, secrets, signal) : undefined,
-          native && official ? checkNative(entry, native, official, env, secrets, signal) : undefined,
-        ]);
-        current.result = adapter?.ready ? { ...adapter, version: cli?.version ?? adapter.version, accountLabel: cli?.accountLabel }
-          : cli?.ready ? cli : adapter ?? cli ?? { ...unprobed, failure: "crash", error: "Fant ikke " + agent.name + " i PATH." };
+        let adapter: Probe | undefined;
+        if (tryAdapterFirst && adapters.length) {
+          adapter = await checkAdapter(entry, adapters, env, secrets, signal);
+          if (adapter.ready || [agent.command, ...agent.fallbackCommands ?? []].includes(configuredName!)) {
+            current.result = adapter;
+            return;
+          }
+        }
+        const cli = native && official ? await checkNative(entry, native, official, env, secrets, signal) : undefined;
+        if (!cli?.ready && !adapter && adapters.length) adapter = await checkAdapter(entry, adapters, env, secrets, signal);
+        current.result = adapter?.ready ? adapter : cli ?? adapter ?? { ...unprobed, failure: "crash", error: "Fant ikke " + agent.name + " i PATH." };
       }).finally(() => {
         current.pending = undefined;
         this.pending.delete(probe);

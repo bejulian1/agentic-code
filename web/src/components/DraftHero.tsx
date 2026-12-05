@@ -124,7 +124,7 @@ export function DraftHero({ onOpenSetup, onOpenProjectSettings, onOpenProjects }
           )}
           <div className="mt-3 flex justify-center">
             <button type="button" onClick={() => onOpenSetup()}
-              className="inline-flex items-center gap-2 rounded-full bg-accent px-4 py-2 text-[0.8125rem] font-medium text-on-accent hover:opacity-90">
+              className="inline-flex items-center gap-2 rounded-full bg-primary px-4 py-2 text-[0.8125rem] font-medium text-on-accent hover:bg-primary-hover">
               <SquareTerminal size={14} aria-hidden="true" /> Åpne oppsettveiviseren <ArrowRight size={14} aria-hidden="true" />
             </button>
           </div>

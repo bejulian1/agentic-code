@@ -9,10 +9,11 @@ import metadata from "../../package.json" with { type: "json" };
 import { worktreeBranchName } from "../../shared/worktrees.ts";
 import { ANTIGRAVITY_API_KEY, type ApiError, type Project, type Thread, type WsServerEvent } from "../../shared/protocol.ts";
 import { AntigravityRuntime } from "./agents/antigravity.ts";
+import { sweepMcpDirectories } from "./agents/native-cli.ts";
 import { AuthSessions } from "./agents/auth-sessions.ts";
 import { AgentRegistry } from "./agents.ts";
 import { AppStore } from "./db.ts";
-import { createGitWorktree, GitConflictError, GitInputError, removeGitWorktree } from "./git.ts";
+import { createGitWorktree, GitConflictError, GitInputError, removeGitWorktree, rollbackGitWorktree } from "./git.ts";
 import { handlePlatformRoute } from "./http/platform-routes.ts";
 import { handleThreadPowerRoute } from "./http/thread-power-routes.ts";
 import { handleProjectsAndGitRoute, runProjectAction } from "./http/projects-git-routes.ts";
@@ -107,6 +108,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
   if (dbPath !== ":memory:") mkdirSync(dirname(dbPath), { recursive: true, mode: 0o700 });
   const memoryDir = dbPath === ":memory:" ? mkdtempSync(join(tmpdir(), "agentic-code-")) : undefined;
   const dataDir = memoryDir ?? dirname(dbPath);
+  sweepMcpDirectories();
   const store = new AppStore(dbPath, dataDir);
   const antigravity = new AntigravityRuntime({
     managedRoot: join(dataDir, "tools", "antigravity-acp"), profileRoot: join(dataDir, "profiles", "antigravity"),
@@ -142,7 +144,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
       const thread = store.getThread(id);
       if (!thread) return [];
       const project = store.getProject(thread.projectId);
-      return project && !thread.planMode ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
+      return project && !thread.planMode && thread.permissionMode !== "ask" ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
     },
   });
   const hub = new WebSocketHub(server, store, runner, terminals);
@@ -173,7 +175,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
         }
         thread = store.createThread({ ...input, branch, worktreePath: path });
       } catch (error) {
-        await removeGitWorktree(project.path, path, true).catch(() => {});
+        await rollbackGitWorktree(project.path, path, branch).catch(() => {});
         throw error;
       }
       hub.broadcastGlobal({ type: "git.changed", projectId: project.id });

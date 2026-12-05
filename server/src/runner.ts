@@ -34,6 +34,7 @@ export interface TurnRunnerOptions {
 }
 
 interface Run {
+  ancestors: string[];
   attachments: Attachment[];
   agentId: string;
   modelId: string | null;
@@ -101,6 +102,7 @@ export class TurnRunner {
   private readonly options: TurnRunnerOptions;
   private readonly agents: NonNullable<TurnRunnerOptions["agents"]>;
   private readonly active = new Map<string, Run>();
+  private readonly pendingChildren = new Map<AbortController, string[]>();
   private readonly lockedProjects = new Set<string>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private closing = false;
@@ -116,6 +118,49 @@ export class TurnRunner {
   turnContext(threadId: string) {
     const run = this.active.get(threadId);
     if (run) return { turnId: run.receipt.turnId, agentId: run.agentId, modelId: run.modelId };
+  }
+
+  private ancestors(parentId?: string | null) {
+    const ids: string[] = [];
+    while (parentId && !ids.includes(parentId)) {
+      ids.push(parentId);
+      parentId = this.store.getThread(parentId)?.parentThreadId;
+    }
+    return ids;
+  }
+
+  private checkCapacity(ancestors: string[]) {
+    const paths = [...this.pendingChildren.values()];
+    for (const run of this.active.values()) if (run.thread.isolation) paths.push(run.ancestors);
+    if (paths.filter(path => path[0] === ancestors[0]).length >= 8 ||
+        paths.filter(path => path.at(-1) === ancestors.at(-1)).length >= 16) {
+      throw new AppError(409, "delegation_limit", "Du kan kjøre opptil åtte underagenter per tråd og seksten i hele trådtreet samtidig.");
+    }
+    if (this.closing || ancestors.some(id => this.active.get(id)?.controller.signal.aborted)) {
+      throw new AppError(409, "delegation_stopped", "Den overordnede turen er stoppet.");
+    }
+  }
+
+  reserveChild(parentId: string) {
+    const ancestors = this.ancestors(parentId);
+    this.checkCapacity(ancestors);
+    const controller = new AbortController();
+    this.pendingChildren.set(controller, ancestors);
+    return { signal: controller.signal, release: () => this.pendingChildren.delete(controller) };
+  }
+
+  hasRunningDescendant(threadId: string) {
+    return [...this.active.values()].some(run => run.ancestors.includes(threadId)) ||
+      [...this.pendingChildren.values()].some(path => path.includes(threadId));
+  }
+
+  cancelTree(threadId: string) {
+    for (const [controller, path] of this.pendingChildren) {
+      if (path.includes(threadId)) controller.abort(new AppError(409, "delegation_stopped", "Delegeringen ble stoppet."));
+    }
+    for (const run of this.active.values()) {
+      if (run.thread.id === threadId || run.ancestors.includes(threadId)) run.controller.abort(new AcpFailure("aborted"));
+    }
   }
 
   get runningCount() { return this.active.size; }
@@ -154,7 +199,9 @@ export class TurnRunner {
     const receipt = { threadId, requestId: input.requestId, turnId: randomUUID() };
     const interval = (this.store.getSettings().idleCompactionMinutes ?? 0) * 60_000;
     const compactHistory = interval > 0 && Date.now() - thread.updatedAt >= interval;
-    const run: Run = { thread, project, receipt, attachments, compactHistory, agentId: thread.agentId, modelId: thread.modelId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
+    const ancestors = this.ancestors(thread.parentThreadId);
+    if (thread.isolation) this.checkCapacity(ancestors);
+    const run: Run = { ancestors, thread, project, receipt, attachments, compactHistory, agentId: thread.agentId, modelId: thread.modelId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
     this.active.set(threadId, run);
     try {
       this.store.saveTurnReceipt(receipt);
@@ -174,7 +221,7 @@ export class TurnRunner {
   cancel(threadId: string, turnId: string): void {
     getThread(this.store, threadId);
     const run = this.active.get(threadId);
-    if (run?.receipt.turnId === turnId) run.controller.abort(new AcpFailure("aborted"));
+    if (run?.receipt.turnId === turnId) this.cancelTree(threadId);
   }
 
   resolveApproval(threadId: string, approvalId: string, decision: Decision): void {
@@ -256,6 +303,7 @@ export class TurnRunner {
       this.options.broadcastGlobal?.({ type: "usage.updated", usage: this.store.getUsageSummary() });
     } catch (error) {
       const stopped = controller.signal.aborted || (error instanceof AcpFailure && error.kind === "aborted");
+      if (stopped) this.cancelTree(thread.id);
       status = stopped ? "stopped" : "error";
       if (!stopped && !(error instanceof AcpFailure)) this.options.onError?.(error);
       streams.finish(true);
@@ -588,9 +636,13 @@ export class TurnRunner {
     }
   }
 
+  private configuredServers(thread: Thread) {
+    return thread.planMode || thread.permissionMode === "ask" ? [] : this.options.mcpServers?.(thread.id) ?? [];
+  }
+
   private allServers(thread: Thread) {
     const bridge = this.options.bridgeServer?.(thread.id);
-    return [...(bridge ? [bridge] : []), ...this.options.mcpServers?.(thread.id) ?? []];
+    return [...(bridge ? [bridge] : []), ...this.configuredServers(thread)];
   }
 
   private async sessionServers(run: Run, capabilities?: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
@@ -598,7 +650,7 @@ export class TurnRunner {
     const bridge = this.options.bridgeServer?.(run.thread.id);
     const transport = bridge && (supports(bridge) ? bridge : localBridgeStdio(bridge));
     const builtIn = transport ? [transport] : [];
-    const configured = this.options.mcpServers?.(run.thread.id) ?? [];
+    const configured = this.configuredServers(run.thread);
     const servers: AcpMcpServer[] = [];
     for (const server of configured.filter(supports)) {
       if ("command" in server) {

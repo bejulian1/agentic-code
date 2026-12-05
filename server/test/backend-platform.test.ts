@@ -126,7 +126,7 @@ test("ACP sessions receive scoped MCP credentials and attachment content", async
     command: process.execPath, args: ["--version"], env: { TOKEN: "only-for-agent" } }, 201);
   await json("/mcp-servers", "POST", { name: "Mangler", transport: "stdio", command: join(root, "missing") }, 201);
   await json("/mcp-servers", "POST", { name: "Disabled", transport: "stdio", command: process.execPath, enabled: false }, 201);
-  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "mock-acp" }, 201);
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "mock-acp", permissionMode: "auto" }, 201);
   const encode = (text: string) => Buffer.from(text).toString("base64");
   const pdf = await json<Attachment>("/threads/" + thread.id + "/attachments", "POST",
     { name: "tekst.pdf", mimeType: "application/pdf", data: encode("%PDF-1.7\n") }, 201);

@@ -703,6 +703,12 @@ export class AppStore {
       .run(checkpoint.id, checkpoint.threadId, JSON.stringify(checkpoint));
   }
 
+  htmlPreviewCounts(threadId: string, turnId: string | null) {
+    return this.db.prepare(`SELECT count(*) AS thread, count(*) FILTER (WHERE turn_id IS ?) AS turn
+      FROM timeline_items WHERE thread_id = ? AND json_extract(item_json, '$.type') = 'html_preview'`)
+      .get(turnId, threadId) as { thread: number; turn: number };
+  }
+
   getTimeline(threadId: string): TimelineItem[] {
     const rows = this.db.prepare("SELECT item_json FROM timeline_items WHERE thread_id = ? ORDER BY seq")
       .all(threadId) as { item_json: string }[];

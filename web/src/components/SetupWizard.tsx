@@ -175,23 +175,19 @@ function SetupSteps({
   function addLocalAgent(entry: Omit<CustomAgent, "id">) {
     const created: CustomAgent = { id: customAgentId(entry.name, customAgents), ...entry };
     const next = [...customAgents, created];
-    return run("local", async () => {
-      await onUpdateSettings({ customAgents: next });
-      setCustomAgents(next);
-      setLocalOpen(false);
-      select({ kind: "custom", id: created.id }, created);
-    });
+    setCustomAgents(next);
+    setLocalOpen(false);
+    select({ kind: "custom", id: created.id }, created);
   }
 
   function configPatch(): SettingsPatch {
     if (!selectedId) return {};
     if (custom) {
-      return {
-        customAgents: customAgents.map((entry) => entry.id === custom.id ? {
-          ...entry, name: draft.name.trim() || entry.name, command: draft.binaryPath.trim() || entry.command,
-          args: parseLaunchArgs(draft.args), envVars: draft.envVars ?? entry.envVars,
-        } : entry),
-      };
+      const updated = { ...custom, name: draft.name.trim() || custom.name, command: draft.binaryPath.trim() || custom.command,
+        args: parseLaunchArgs(draft.args), envVars: draft.envVars ?? custom.envVars };
+      const saved = settings?.customAgents ?? [];
+      return { customAgents: saved.some(entry => entry.id === custom.id)
+        ? saved.map(entry => entry.id === custom.id ? updated : entry) : [...saved, updated] };
     }
     return patchAgentConfig(settings ?? {}, selectedId, {
       displayName: draft.name, binaryPath: draft.binaryPath,
@@ -446,10 +442,7 @@ function SetupSteps({
                   {selected.brand === "antigravity" && <AntigravitySetup agent={selected}
                     config={{ ...agentConfigFor(settings ?? {}, selected.id), authMethod: draft.authMethod,
                       gcpProject: draft.gcpProject, gcpLocation: draft.gcpLocation }} secret={settings?.secretMetadata?.[ANTIGRAVITY_API_KEY]}
-                    onSave={async config => {
-                      await onUpdateSettings(patchAgentConfig(settings ?? {}, selected.id, config));
-                      setDraft(current => ({ ...current, ...config }));
-                    }} onProbe={onProbeAgent} />}
+                    onSave={config => setDraft(current => ({ ...current, ...config }))} onProbe={onProbeAgent} />}
                   <AgentLoginPanel agent={selected} onProbe={onProbeAgent} showProbe={false} />
                 </section>
               )}
@@ -473,13 +466,7 @@ function SetupSteps({
           )}
           {step < 2 ? (
             <button type="button" className={primaryButtonClass} disabled={!canContinue || pending !== null}
-              onClick={() => {
-                if (step === 0) { setStep(1); return; }
-                void run("identity", async () => {
-                  await onUpdateSettings(configPatch());
-                  setStep(2);
-                });
-              }}>
+              onClick={() => setStep(step === 0 ? 1 : 2)}>
               Neste <ArrowRight size={15} aria-hidden="true" />
             </button>
           ) : (

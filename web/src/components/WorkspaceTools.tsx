@@ -23,7 +23,7 @@ export function FileExplorer({ project, thread, onClose }: { project: Project; t
     return () => controller.abort();
   }, [project.id, threadId, path, file]);
 
-  return <section className="flex h-full min-h-0 flex-col border-l border-border bg-sidebar" aria-label="Filutforsker">
+  return <section data-shortcut-scope="" className="flex h-full min-h-0 flex-col border-l border-border bg-sidebar" aria-label="Filutforsker">
     <header className="flex items-center gap-2 border-b border-border p-2">
       <button className={buttonClass} aria-label="Tilbake" disabled={!file && !path} onClick={() => {
         if (file) setFile(undefined); else setPath(path.split("/").slice(0, -1).join("/"));
@@ -90,7 +90,7 @@ export function WorkspaceTerminal({ project, thread, onClose }: { project: Proje
     finally { setPending(false); }
   }
 
-  return <section className="flex h-56 min-h-40 flex-col border-t border-border bg-sidebar" aria-label="Terminal">
+  return <section data-shortcut-scope="" className="flex h-56 min-h-40 flex-col border-t border-border bg-sidebar" aria-label="Terminal">
     <header className="flex items-center gap-2 border-b border-border px-3 py-1">
       <h2 className="mr-auto text-sm font-medium">Terminal</h2>
       {session && !session.exited ? <>

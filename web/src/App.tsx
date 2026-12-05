@@ -44,7 +44,7 @@ export function App() {
   const toggleGit = () => gitOpen ? setGitOpen(false) : openGit("surfaces");
   const [usage, setUsage] = useState(false);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
-  const [toast, setToast] = useState<{ message: string; detail?: string; failed?: boolean } | null>(null);
+  const [toast, setToast] = useState<{ message: string; detail?: string; failed?: boolean; undo?: () => void } | null>(null);
   const [runningActionId, setRunningActionId] = useState<string | null>(null);
   const runningAction = useRef(false);
   const [deleting, setDeleting] = useState(false);
@@ -59,7 +59,7 @@ export function App() {
 
   useEffect(() => {
     if (!toast) return;
-    const timeout = window.setTimeout(() => setToast(null), 3500);
+    const timeout = window.setTimeout(() => setToast(null), toast.undo ? 10000 : 3500);
     return () => window.clearTimeout(timeout);
   }, [toast]);
 
@@ -139,7 +139,16 @@ export function App() {
       case "terminal": if (project) setTerminalOpen(value => !value); return;
       case "find-thread": if (thread) { setUsage(false); setFindRequest(value => value + 1); } return;
       case "pin-thread": if (thread) void store.updateThread(thread.id, { pinned: !thread.pinned }).catch(reportError); return;
-      case "settle-thread": if (thread && !store.running) void store.updateThread(thread.id, { archived: true, unread: false }).catch(reportError); return;
+      case "settle-thread":
+        if (thread && !thread.archived && !store.running) {
+          void store.updateThread(thread.id, { archived: true, unread: false }).then(() => {
+            setToast({ message: "Tråden er arkivert.", undo: () => {
+              setToast(null);
+              void store.updateThread(thread.id, { archived: false, unread: thread.unread }).catch(reportError);
+            } });
+          }).catch(reportError);
+        }
+        return;
       case "model-picker":
       case "permissions": {
         const button = main.current?.querySelector<HTMLButtonElement>(`[data-command="${action}"]`);
@@ -231,6 +240,7 @@ export function App() {
         <p>{toast.message}</p>
         {toast.detail && <p className="mt-0.5 text-xs text-muted">{toast.detail}</p>}
       </div>
+      {toast.undo && <button type="button" onClick={toast.undo} className="pointer-events-auto rounded px-2 font-medium text-accent-fg">Angre</button>}
       <button aria-label="Lukk varsel" onClick={() => setToast(null)} className="pointer-events-auto shrink-0 rounded p-1 text-muted"><X size={14} /></button>
     </div>}
   </div>;

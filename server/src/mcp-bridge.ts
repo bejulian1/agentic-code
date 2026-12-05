@@ -184,6 +184,7 @@ export class McpBridge {
     const write = name === "ac_thread_send" || name === "ac_thread_regenerate_title";
     if (name !== "ac_thread_read" && name !== "ac_thread_details" && !write) throw new AppError(400, "unknown_tool", "Ukjent trådverktøy.");
     if (write && caller.planMode) throw new AppError(403, "plan_mode", "Tråden er i planmodus. Trådverktøyene har bare lesetilgang.");
+    if (write && caller.permissionMode === "ask") throw new AppError(403, "read_only", "I spørremodus har trådverktøyene bare lesetilgang.");
     const threadId = requireString(name === "ac_thread_details" ? args.threadId ?? caller.id : args.threadId, "tråd-ID");
     const target = this.store.getThread(threadId);
     if (!target || (target.projectId !== caller.projectId && !grant.discovered.has(threadId))) {

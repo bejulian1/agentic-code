@@ -7,7 +7,7 @@ export const THEME_NAMES: Record<ThemePreset, string> = {
 };
 
 export const APPEARANCE_DEFAULTS = {
-  theme: "dark", themePreset: "obsidian", accentColor: "", fontFamily: "", monoFontFamily: "",
+  theme: "system", themePreset: "obsidian", accentColor: "", fontFamily: "", monoFontFamily: "",
   composerFontFamily: "", density: "comfortable", fontSize: "md", chatWidth: "comfortable",
   panelAnimations: true, timestampFormat: "locale",
 } as const satisfies Partial<AppSettings>;
@@ -48,7 +48,11 @@ export function applyAppearance(settings: Partial<AppSettings>, root = document.
     if (value) root.style.setProperty(key, value);
     else root.style.removeProperty(key);
   }
-  try { localStorage.setItem(THEME_CACHE_KEY, JSON.stringify(cache)); } catch { /* Storage can be unavailable. */ }
+  try {
+    const style = getComputedStyle(root);
+    localStorage.setItem(THEME_CACHE_KEY, JSON.stringify({ ...cache, background: style.backgroundColor,
+      lightBackground: style.getPropertyValue("--bg-light").trim(), darkBackground: style.getPropertyValue("--bg-dark").trim() }));
+  } catch { /* Storage can be unavailable. */ }
 }
 
 export function formatTimestamp(time: number, format?: AppSettings["timestampFormat"], date = false) {

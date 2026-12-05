@@ -32,13 +32,18 @@ export function normalizeChord(value: string): string | undefined {
   return [...keys, key].join("+");
 }
 
-export function eventChord(event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">) {
+const applePlatform = (platform = globalThis.navigator?.platform ?? "") => /Mac|iPhone|iPad/.test(platform);
+
+export function eventChord(event: Pick<KeyboardEvent, "key" | "code" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">, platform?: string) {
   const { key, code, ctrlKey, metaKey, altKey, shiftKey } = event;
+  const apple = applePlatform(platform);
+  if (apple ? ctrlKey : metaKey) return;
+  const mod = apple ? metaKey : ctrlKey;
   const physical = /^Key[A-Z]$/.test(code) ? code.slice(3) : undefined;
   const keyName = key.length === 1 ? /^[a-z0-9]$/i.test(key) ? key.toUpperCase()
     : (altKey && physical) || (key === " " ? "Space" : key) : key === "Dead" && altKey ? physical : key;
   if (!keyName) return;
-  return normalizeChord([ctrlKey || metaKey ? "Mod" : "", altKey ? "Alt" : "", shiftKey ? "Shift" : "", keyName].filter(Boolean).join("+"));
+  return normalizeChord([mod ? "Mod" : "", altKey ? "Alt" : "", shiftKey ? "Shift" : "", keyName].filter(Boolean).join("+"));
 }
 
 export function bindingFor(command: Command, overrides?: Keybindings) {
@@ -57,7 +62,7 @@ export function commandFor(event: KeyboardEvent, overrides: Keybindings | undefi
 }
 
 export function keyLabel(chord: string) {
-  const apple = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform);
+  const apple = applePlatform();
   return chord.replace(/^Mod(?=\+)/, apple ? "⌘" : "Ctrl");
 }
 
@@ -66,7 +71,6 @@ export function shortcutHint(id: CommandId, overrides?: Keybindings) {
   const binding = bindingFor(command, overrides);
   return {
     label: keyLabel(binding),
-    aria: binding ? binding.startsWith("Mod+")
-      ? `${binding.replace(/^Mod/, "Control")} ${binding.replace(/^Mod/, "Meta")}` : binding : undefined,
+    aria: binding ? binding.replace(/^Mod(?=\+)/, applePlatform() ? "Meta" : "Control") : undefined,
   };
 }
