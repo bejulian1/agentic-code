@@ -316,6 +316,12 @@ function useStore(client: Api, connect: typeof openEventStream) {
     setDrafts((current) => ({ ...current, [key]: text }));
   }
 
+  /** Opens a fresh draft in the project with the given prompt, e.g. «Start tråd fra sak». */
+  function startDraftWith(id: string, text: string) {
+    setDrafts((current) => ({ ...current, [`draft/${id}`]: text }));
+    newThread(id);
+  }
+
   function patchDraft(patch: Partial<DraftOptions>) {
     setDraftOptions((current) => ({ ...current, ...patch }));
   }
@@ -432,8 +438,9 @@ function useStore(client: Api, connect: typeof openEventStream) {
     return updateThread(thread.id, patch);
   }
 
-  async function send() {
-    const text = draftText.trim();
+  /** `prepare` uploads queued attachments once the thread exists and returns their IDs. */
+  async function send(prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false) {
+    const text = draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
     if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || running || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
@@ -465,7 +472,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
       const previous = retries.current.get(id);
       const requestId = previous?.text === text ? previous.requestId : crypto.randomUUID();
       retries.current.set(id, { text, requestId });
-      const receipt = await client.startTurn(id, { text, requestId });
+      const attachmentIds = prepare ? await prepare(id) : [];
+      const receipt = await client.startTurn(id, { text, requestId, ...(attachmentIds.length && { attachmentIds }) });
       receipts.current.set(id, { turnId: receipt.turnId, previousTurn: id === threadId ? latestTurn : null });
       retries.current.delete(id);
       setDrafts((current) => current[targetKey] === draftText ? { ...current, [targetKey]: "" } : current);
@@ -558,7 +566,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
     client, deleteThread, deleteProject, regenerateTitle, autoDetectAgents,
     data, loading, error: actionError ?? (!data ? loadError : null), connection, settings, preferences, agents, readyAgents, projects, threads, project, thread,
     projectId: project?.id ?? null, threadId, timeline, usage, gitStatus: git?.key === activeGitKey ? git.status : null,
-    draftText, setDraftText, draftOptions, patchDraft, agentId, modelId, permissionMode, planMode, reasoningEffort, workspaceMode,
+    draftText, setDraftText, startDraftWith, draftOptions, patchDraft, agentId, modelId, permissionMode, planMode, reasoningEffort, workspaceMode,
     submitting, running, stopping, canStop: !!activeTurnId && running, pendingApproval, respondingToApproval,
     reportError, clearError: () => setError(null), refresh, selectThread, newThread,
     createProject, updateProject, createThread, openWorktreeThread, updateThread, linkReview, updateSettings, toggleFavorite,

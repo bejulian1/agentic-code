@@ -1,12 +1,15 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import {
-  ArrowUp, Bot, Check, ChevronUp, FolderGit2, GitBranch, Laptop, LoaderCircle, Lock,
-  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Square, Star, X,
+  ArrowUp, Bot, Check, ChevronUp, File as FileIcon, Folder, LoaderCircle, Lock,
+  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Terminal, X,
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
-import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort } from "../../../shared/protocol.ts";
+import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
+import { applySuggestion, findTrigger, mentionFor, rankByQuery, SLASH_COMMANDS, type SlashCommand } from "../lib/composer-suggest.ts";
 import { filterModelsGlobally, modelKey, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
+import { BranchToolbar } from "./BranchToolbar.tsx";
+import { FileTypeIcon } from "./FileTypeIcon.tsx";
 
 export const EFFORT_LABELS: Record<ReasoningEffort, string> = {
   low: "Lav", medium: "Middels", high: "Høy", xhigh: "Ekstra høy", max: "Maks",
@@ -36,7 +39,6 @@ export function accessPatch(level: AccessLevel): { permissionMode?: PermissionMo
   return level === "plan" ? { planMode: true } : { permissionMode: level, planMode: false };
 }
 
-const MAX_ATTACHMENT_BYTES = 200_000;
 const stripBase = "inline-flex h-6 min-w-0 items-center gap-1.5 whitespace-nowrap rounded-md px-1.5 text-[0.71875rem] hover:bg-hover disabled:pointer-events-none disabled:opacity-60";
 const stripButton = `${stripBase} text-muted hover:text-foreground`;
 const toolButton = "inline-grid size-8 shrink-0 place-items-center rounded-full text-muted hover:bg-hover hover:text-foreground disabled:opacity-40 aria-pressed:bg-accent/12 aria-pressed:text-accent-fg";
@@ -327,14 +329,45 @@ interface ComposerProps {
   onAddProject: () => void;
   onOpenSetup?: () => void;
   onOpenGitPanel?: () => void;
+  /** Runs a `/` command other than /plan and /model, which the composer handles itself. */
+  onSlashCommand?: (id: SlashCommand["id"]) => void;
 }
 
-export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel }: ComposerProps) {
+/** Largest file the composer uploads as an attachment (the server accepts 10 MiB). */
+const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+
+interface PendingAttachment { key: string; file: File; error?: string }
+
+type Suggestion =
+  | { kind: "command"; key: string; command: SlashCommand }
+  | { kind: "file"; key: string; entry: WorkspaceEntry }
+  | { kind: "skill"; key: string; skill: Skill };
+
+async function toBase64(file: File) {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let binary = "";
+  for (let index = 0; index < bytes.length; index += 0x8000) binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  return btoa(binary);
+}
+
+function formatBytes(size: number) {
+  return size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(0)} kB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand }: ComposerProps) {
   const {
-    agentId, modelId, agents, settings, preferences, project, thread, gitStatus, draftText, setDraftText, draftOptions, patchDraft,
-    planMode, permissionMode, reasoningEffort, workspaceMode, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
+    client, agentId, modelId, agents, settings, preferences, project, thread, draftText, setDraftText,
+    planMode, permissionMode, reasoningEffort, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
     running, submitting, stopping, canStop, pendingApproval, respondingToApproval, respondToApproval, error, clearError, reportError,
   } = useAppStore();
+  const [caret, setCaret] = useState(0);
+  const [dismissed, setDismissed] = useState<number | null>(null);
+  const [activeSuggestion, setActiveSuggestion] = useState(0);
+  const [fileResults, setFileResults] = useState<{ query: string; entries: WorkspaceEntry[] } | null>(null);
+  const [skills, setSkills] = useState<{ projectId: string; list: Skill[] } | null>(null);
+  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const suggestId = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [needsProject, setNeedsProject] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
@@ -349,11 +382,45 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   const sendHintId = useId();
   const sendKeys = enterToSend ? "Enter" : "Ctrl/⌘+Enter";
   const locked = running || submitting;
-  const canSend = Boolean(draftText.trim() && project && agent?.ready && agent.enabled && !locked);
+  const ready = attachments.filter((entry) => !entry.error);
+  const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !locked);
   const showProjectHint = needsProject && !project;
-  const review = thread?.linkedReview;
-  const branch = thread?.branch ?? gitStatus?.branch ?? null;
-  const inWorktree = thread ? !!thread.worktreePath : workspaceMode === "worktree";
+  const trigger$ = findTrigger(draftText, caret);
+  const triggerOpen = trigger$ && trigger$.start !== dismissed ? trigger$ : null;
+
+  // `@` searches files in the workspace (debounced); `$` lists skills once per project.
+  useEffect(() => {
+    if (triggerOpen?.char !== "@" || !project || !triggerOpen.query.trim()) return;
+    const controller = new AbortController();
+    const query = triggerOpen.query.replace(/^"/, "");
+    const timer = setTimeout(() => {
+      void client.searchWorkspaceFiles(project.id, query, thread?.id, controller.signal)
+        .then((entries) => setFileResults({ query: triggerOpen.query, entries })).catch(() => {});
+    }, 140);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [client, project?.id, thread?.id, triggerOpen?.char, triggerOpen?.query]);
+
+  useEffect(() => {
+    if (triggerOpen?.char !== "$" || !project || skills?.projectId === project.id) return;
+    const controller = new AbortController();
+    void client.listSkills(project.id, controller.signal).then((list) => setSkills({ projectId: project.id, list: list.filter((skill) => skill.enabled) }))
+      .catch(() => setSkills({ projectId: project.id, list: [] }));
+    return () => controller.abort();
+  }, [client, project?.id, triggerOpen?.char, skills?.projectId]);
+
+  const suggestions = useMemo<Suggestion[]>(() => {
+    if (!triggerOpen) return [];
+    if (triggerOpen.char === "/") return rankByQuery(SLASH_COMMANDS.filter((command) => !command.thread || thread), triggerOpen.query, (command) => command.id, 12)
+      .map((command) => ({ kind: "command", key: command.id, command }));
+    if (triggerOpen.char === "$") return rankByQuery(skills?.list ?? [], triggerOpen.query, (skill) => skill.name)
+      .map((skill) => ({ kind: "skill", key: skill.id, skill }));
+    if (!triggerOpen.query.trim()) return [];
+    return (fileResults?.entries ?? []).slice(0, 8).map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
+  }, [triggerOpen?.char, triggerOpen?.query, thread, skills, fileResults]);
+  const suggestOpen = !!triggerOpen && !pendingApproval && !!project;
+
+  useEffect(() => { setActiveSuggestion(0); }, [triggerOpen?.char, triggerOpen?.query]);
+  useEffect(() => { setAttachments([]); }, [thread?.id, project?.id]);
 
   useEffect(() => { if (project) setNeedsProject(false); }, [project?.id]);
 
@@ -406,31 +473,79 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
 
   function submit() {
     editor.current?.focus({ preventScroll: true });
-    if (!project) setNeedsProject(true);
-    else if (canSend) void send().catch(reportError);
+    if (!project) { setNeedsProject(true); return; }
+    if (!canSend) return;
+    const queued = ready;
+    if (!queued.length) { void send().catch(reportError); return; }
+    let uploaded = false;
+    void send(async (threadId) => {
+      const ids: string[] = [];
+      for (const entry of queued) {
+        const result = await client.uploadAttachment(threadId, {
+          name: entry.file.name || "vedlegg", mimeType: entry.file.type || "application/octet-stream", data: await toBase64(entry.file),
+        });
+        ids.push(result.id);
+      }
+      uploaded = true;
+      return ids;
+    }, true).then(() => {
+      if (uploaded) setAttachments((current) => current.filter((entry) => !queued.includes(entry)));
+    }, reportError);
   }
 
-  async function attachFiles(files: FileList | null) {
+  /** Queues files as attachments; they upload when the message is sent (also for a draft without a thread yet). */
+  function attachFiles(files: FileList | File[] | null) {
     if (!files?.length) return;
-    const blocks: string[] = [];
-    for (const file of files) {
-      if (file.size > MAX_ATTACHMENT_BYTES) {
-        reportError(new Error(`${file.name} er større enn 200 kB og ble ikke lagt ved.`));
-        continue;
-      }
-      const text = await file.text();
-      if (text.includes("\0")) {
-        reportError(new Error(`${file.name} ser ut til å være en binærfil og ble ikke lagt ved.`));
-        continue;
-      }
-      const fence = "`".repeat(Math.max(3, ...[...text.matchAll(/`{3,}/g)].map(([run]) => run.length + 1)));
-      blocks.push(`${file.name}:\n${fence}\n${text.replace(/\n$/, "")}\n${fence}`);
-    }
-    if (blocks.length) setDraftText([draftText.trimEnd(), ...blocks].filter(Boolean).join("\n\n") + "\n");
+    const added = [...files].map((file): PendingAttachment => ({
+      key: crypto.randomUUID(), file,
+      ...(file.size > MAX_UPLOAD_BYTES && { error: `Større enn ${formatBytes(MAX_UPLOAD_BYTES)}` }),
+    }));
+    setAttachments((current) => [...current, ...added].slice(0, 12));
     editor.current?.focus({ preventScroll: true });
   }
 
+  function placeCaret(position: number) {
+    setCaret(position);
+    requestAnimationFrame(() => {
+      const node = editor.current;
+      if (!node) return;
+      node.focus({ preventScroll: true });
+      node.setSelectionRange(position, position);
+    });
+  }
+
+  function chooseSuggestion(suggestion: Suggestion) {
+    if (!triggerOpen) return;
+    if (suggestion.kind === "command") {
+      const next = applySuggestion(draftText, triggerOpen, "");
+      setDraftText(next.text.trimStart());
+      placeCaret(0);
+      const id = suggestion.command.id;
+      if (id === "plan") void changeTurnOptions({ planMode: !planMode }).catch(reportError);
+      else if (id === "model") { if (!locked) setPickerOpen(true); }
+      else onSlashCommand?.(id);
+      return;
+    }
+    const insert = suggestion.kind === "file" ? mentionFor(suggestion.entry.relativePath) : `$${suggestion.skill.name}`;
+    const next = applySuggestion(draftText, triggerOpen, insert);
+    setDraftText(next.text);
+    placeCaret(next.caret);
+  }
+
   function handleEditorKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    if (suggestOpen && !event.nativeEvent.isComposing) {
+      if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDismissed(triggerOpen.start); return; }
+      if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+        event.preventDefault();
+        setActiveSuggestion((value) => (value + (event.key === "ArrowDown" ? 1 : suggestions.length - 1)) % suggestions.length);
+        return;
+      }
+      if (suggestions.length && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey && !event.metaKey && !event.ctrlKey))) {
+        event.preventDefault();
+        chooseSuggestion(suggestions[Math.min(activeSuggestion, suggestions.length - 1)]);
+        return;
+      }
+    }
     if (event.nativeEvent.isComposing || event.shiftKey || event.altKey) return;
     const modifier = event.metaKey || event.ctrlKey;
     // Ctrl/⌘+Enter always sends. Plain Enter sends only when «Enter sender melding» is on.
@@ -474,18 +589,67 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           <X size={14} aria-hidden="true" />
         </button>
       </div>}
-      <form className="flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)]"
-        onSubmit={(event) => { event.preventDefault(); submit(); }}>
+      {suggestOpen && <div className="t3-suggest" data-overflow="" onPointerDown={(event) => event.preventDefault()}>
+        <p className="t3-suggest-heading">{triggerOpen.char === "/" ? "Kommandoer" : triggerOpen.char === "@" ? "Filer" : "Ferdigheter"}</p>
+        <ul id={suggestId} role="listbox" aria-label={triggerOpen.char === "/" ? "Kommandoer" : triggerOpen.char === "@" ? "Filer" : "Ferdigheter"}>
+          {suggestions.map((suggestion, index) => <li key={suggestion.key} id={`${suggestId}-${index}`} role="option" aria-selected={index === activeSuggestion}
+            className="t3-suggest-item" onPointerMove={() => setActiveSuggestion(index)} onClick={() => chooseSuggestion(suggestion)}>
+            {suggestion.kind === "command" ? <><Terminal size={14} aria-hidden="true" /><span className="t3-suggest-label">{suggestion.command.label}</span>
+              <span className="t3-suggest-hint">{suggestion.command.hint}</span></>
+              : suggestion.kind === "file" ? <>{suggestion.entry.kind === "dir" ? <Folder size={14} aria-hidden="true" />
+                : <FileTypeIcon name={suggestion.entry.name} size={14} fallback={<FileIcon size={14} aria-hidden="true" />} />}
+                <span className="t3-suggest-label">{suggestion.entry.name}</span>
+                <span className="t3-suggest-hint">{suggestion.entry.relativePath.split("/").slice(0, -1).join("/")}</span></>
+              : <><Sparkles size={14} aria-hidden="true" /><span className="t3-suggest-label">${suggestion.skill.name}</span>
+                <span className="t3-suggest-hint">{suggestion.skill.description}</span></>}
+          </li>)}
+        </ul>
+        {!suggestions.length && <p className="t3-suggest-empty" role="status">
+          {triggerOpen.char === "@" ? triggerOpen.query.trim() ? fileResults?.query === triggerOpen.query ? "Ingen filer passer." : "Søker …" : "Skriv for å søke etter filer i arbeidsområdet."
+            : triggerOpen.char === "$" ? skills ? "Ingen ferdigheter passer." : "Henter ferdigheter …" : "Ingen kommandoer passer."}
+        </p>}
+      </div>}
+      <form className={`flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)] ${dragging ? "t3-drop-target" : ""}`}
+        onSubmit={(event) => { event.preventDefault(); submit(); }}
+        onDragOver={(event) => { if (event.dataTransfer.types.includes("Files") && !locked) { event.preventDefault(); setDragging(true); } }}
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }}
+        onDrop={(event) => {
+          setDragging(false);
+          if (!event.dataTransfer.files.length || locked) return;
+          event.preventDefault();
+          attachFiles(event.dataTransfer.files);
+        }}>
+        {attachments.length > 0 && <ul className="t3-attachments px-3 pt-2.5" aria-label="Vedlegg">
+          {attachments.map((entry) => <li key={entry.key} className="t3-attachment-chip" data-error={entry.error ? "" : undefined}
+            title={entry.error ? `${entry.file.name}: ${entry.error}` : `${entry.file.name} · ${formatBytes(entry.file.size)}`}>
+            <Paperclip size={12} aria-hidden="true" className="shrink-0" />
+            <span>{entry.file.name || "Innlimt fil"}</span>
+            <span className="shrink-0 text-[0.6875rem] text-faint">{entry.error ?? formatBytes(entry.file.size)}</span>
+            <button type="button" aria-label={`Fjern vedlegget ${entry.file.name}`} onClick={() => setAttachments((current) => current.filter((item) => item !== entry))}>
+              <X size={12} aria-hidden="true" /></button>
+          </li>)}
+        </ul>}
         <textarea ref={editor} data-composer-input="" aria-label="Melding" value={draftText}
           aria-describedby={[showProjectHint && projectHintId, !enterToSend && sendHintId].filter(Boolean).join(" ") || undefined}
           aria-keyshortcuts={enterToSend ? "Enter Control+Enter Meta+Enter" : "Control+Enter Meta+Enter"}
-          onChange={(event) => setDraftText(event.target.value)} onKeyDown={handleEditorKey}
-          rows={roomy ? 3 : 2} placeholder={thread ? "Be om endringer eller still et oppfølgingsspørsmål…" : "Spør om hva som helst…"}
+          role="combobox" aria-autocomplete="list" aria-expanded={suggestOpen && suggestions.length > 0} aria-controls={suggestOpen ? suggestId : undefined}
+          aria-activedescendant={suggestOpen && suggestions.length ? `${suggestId}-${Math.min(activeSuggestion, suggestions.length - 1)}` : undefined}
+          onChange={(event) => { setDraftText(event.target.value); setCaret(event.target.selectionStart ?? event.target.value.length); setDismissed(null); }}
+          onSelect={(event) => setCaret(event.currentTarget.selectionStart ?? 0)}
+          onBlur={() => setDismissed(trigger$?.start ?? null)} onFocus={() => setDismissed(null)}
+          onPaste={(event) => {
+            const files = [...event.clipboardData.files];
+            if (!files.length || locked) return;
+            event.preventDefault();
+            attachFiles(files);
+          }}
+          onKeyDown={handleEditorKey}
+          rows={roomy ? 3 : 2} placeholder="Spør om hva som helst. @ filer, $ ferdigheter, / kommandoer"
           className={`block max-h-56 w-full flex-1 resize-none bg-transparent px-4 pt-3.5 pb-1 text-[0.875rem] leading-6 placeholder:text-faint focus:outline-none ${roomy ? "min-h-20" : "min-h-14"}`} />
         <div className="flex min-w-0 items-center gap-1 px-2.5 pb-2.5">
           <input ref={attach} type="file" multiple hidden tabIndex={-1}
-            onChange={(event) => { void attachFiles(event.target.files).catch(reportError); event.target.value = ""; }} />
-          <button type="button" className={toolButton} title="Legg ved tekstfil" aria-label="Legg ved tekstfil"
+            onChange={(event) => { attachFiles(event.target.files); event.target.value = ""; }} />
+          <button type="button" className={toolButton} title="Legg ved filer (eller lim inn / slipp dem her)" aria-label="Legg ved filer"
             disabled={locked} onClick={() => attach.current?.click()}>
             <Paperclip size={16} aria-hidden="true" />
           </button>
@@ -519,41 +683,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           </div>
         </div>
       </form>
-      {project && (
-        <div className="mx-2 mt-1.5 flex min-w-0 flex-wrap items-center gap-x-1 gap-y-0.5">
-          {thread ? (
-            <span className={`${stripButton} pointer-events-none`} title={thread.worktreePath ?? project.path}>
-              {inWorktree ? <FolderGit2 size={12.5} aria-hidden="true" /> : <Laptop size={12.5} aria-hidden="true" />}
-              {inWorktree ? "Arbeidstre" : "Gjeldende mappe"}
-            </span>
-          ) : (
-            <div role="group" aria-label="Arbeidsområde" className="flex min-w-0 items-center gap-0.5">
-              <button type="button" className={`${stripButton} aria-pressed:text-foreground`} aria-pressed={!inWorktree}
-                title="Arbeid direkte i prosjektmappen" onClick={() => patchDraft({ workspaceMode: "local" })}>
-                <Laptop size={12.5} aria-hidden="true" /> Gjeldende mappe
-              </button>
-              <button type="button" className={`${stripButton} aria-pressed:text-foreground`} aria-pressed={inWorktree}
-                title="Lag et eget Git-arbeidstre for tråden" onClick={() => patchDraft({ workspaceMode: "worktree" })}>
-                <FolderGit2 size={12.5} aria-hidden="true" /> Arbeidstre
-              </button>
-              {inWorktree && <input value={draftOptions.branch} onChange={(event) => patchDraft({ branch: event.target.value })}
-                aria-label="Navn på ny gren (valgfritt)" placeholder="ny gren (valgfritt)" spellCheck={false}
-                className="h-6 w-36 min-w-0 rounded-md border border-border bg-transparent px-1.5 font-mono text-[0.6875rem] placeholder:text-faint focus:border-accent focus:outline-none" />}
-            </div>
-          )}
-          <div className="ml-auto flex min-w-0 max-w-full items-center gap-0.5">
-            {review && <a href={review.url} target="_blank" rel="noreferrer" className="inline-flex h-6 items-center rounded-md px-1.5 text-[0.71875rem] tabular-nums text-accent-fg hover:bg-hover"
-              title={`Åpne ${review.label} #${review.number}`}>
-              {review.label === "MR" ? "!" : "#"}{review.number}
-            </a>}
-            {branch && <button type="button" className={`${stripButton} max-w-48`} title={`Gren: ${branch}`} disabled={!onOpenGitPanel}
-              onClick={onOpenGitPanel}>
-              <GitBranch size={12.5} aria-hidden="true" className="shrink-0" />
-              <span className="truncate font-mono text-[0.6875rem]">{branch}</span>
-            </button>}
-          </div>
-        </div>
-      )}
+      {project && <BranchToolbar onOpenDiff={onOpenGitPanel} />}
       {showProjectHint && <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 px-2 text-xs text-muted">
         <p id={projectHintId} role="status">Velg eller legg til et prosjekt først</p>
         <button type="button" className={`${stripButton} border border-border`} onClick={onAddProject}>Legg til prosjekt</button>

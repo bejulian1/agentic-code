@@ -1,7 +1,11 @@
-import { useId, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { Box, Command, Folder, GitBranch, MessageSquare, Search, SunMoon, WandSparkles, Info, Keyboard } from "lucide-react";
-import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
+import {
+  Box, CircleDot, Command, FileDiff, Folder, FolderTree, GitBranch, GitPullRequest, Info, Keyboard, LayoutPanelTop, MessageSquare, MessageSquareText,
+  Play, Search, SquareTerminal, SunMoon, WandSparkles,
+} from "lucide-react";
+import type { AgentStatus, Project, Thread, ThreadSearchResult } from "../../../shared/protocol.ts";
+import { api } from "../lib/api.ts";
 import { bindingFor, COMMANDS, keyLabel, type CommandId, type Keybindings } from "../lib/keybindings.ts";
 import { BrandBadge, ModalFrame } from "./SettingsModal.tsx";
 import type { RenderAgentIcon } from "./SettingsModal.tsx";
@@ -35,8 +39,15 @@ const actions = [
   { id: "setup", label: "Sett opp flere agenter…", keywords: ["installasjon", "setup", "oppsett"], icon: WandSparkles },
   { id: "usage", label: "Bruk", keywords: ["tokens", "usage"], icon: Command },
   { id: "toggle-theme", label: "Bytt tema", keywords: ["lys", "mørk", "theme"], icon: SunMoon },
-  { id: "details", label: "Tråddetaljer", icon: Info },
+  { id: "details", label: "Tråddetaljer og lineage", keywords: ["underagenter", "lineage", "details"], icon: Info, thread: true },
+  { id: "workspace", label: "Åpne arbeidsområde og Git", keywords: ["git", "gren", "commit", "push", "worktree"], icon: LayoutPanelTop, project: true },
+  { id: "scripts", label: "Prosjektskript", keywords: ["kjør", "script", "handling"], icon: Play, project: true },
+  { id: "prs", label: "Pull requests", keywords: ["pr", "github", "gjennomgang"], icon: GitPullRequest, project: true },
+  { id: "issues", label: "GitHub-saker", keywords: ["issues", "saker", "github"], icon: CircleDot, project: true },
 ] as const;
+const commandIcons: Partial<Record<CommandId, ReactNode>> = {
+  "git-panel": <GitBranch size={16} />, diff: <FileDiff size={16} />, files: <FolderTree size={16} />, terminal: <SquareTerminal size={16} />,
+};
 export type PaletteActionId = typeof actions[number]["id"] | CommandId;
 
 export interface CommandPaletteProps {
@@ -75,15 +86,22 @@ function PaletteSearch({
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const listId = useId();
+  const [matches, setMatches] = useState<ThreadSearchResult[]>([]);
   const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
   const commands: CommandItem[] = [
-    ...actions.filter(({ id }) => id !== "details" || hasThread && canShowDetails).map(({ id, label, icon: Icon, ...search }): CommandItem => ({
-      id, group: "Handlinger", label, ...search, icon: <Icon size={16} />, run: () => onAction(id),
-    })),
+    ...actions.filter((action) => (!("thread" in action) || hasThread && canShowDetails !== false) && (!("project" in action) || hasProject))
+      .map(({ id, label, icon: Icon, ...rest }): CommandItem => ({
+        id, group: "Handlinger", label, keywords: "keywords" in rest ? rest.keywords : undefined, icon: <Icon size={16} />, run: () => onAction(id),
+      })),
     ...COMMANDS.filter(command => command.id !== "palette"
       && (command.scope !== "project" || hasProject) && (command.scope !== "thread" || hasThread)).map((command): CommandItem => ({
       id: command.id, group: "Handlinger", label: command.label, detail: keyLabel(bindingFor(command, settingsKeybindings)),
-      icon: command.id === "git-panel" ? <GitBranch size={16} /> : <Keyboard size={16} />, run: () => onAction(command.id),
+      icon: commandIcons[command.id] ?? <Keyboard size={16} />, run: () => onAction(command.id),
+    })),
+    // Message hits from the server search, for threads whose title does not already match.
+    ...matches.filter(({ thread }) => !thread.archived).map(({ thread, matches: hits }): CommandItem => ({
+      id: `search/${thread.id}`, group: "Tråder", label: thread.title || "Ny tråd", detail: hits[0]?.snippet ?? projectNames.get(thread.projectId),
+      keywords: [query], icon: <MessageSquareText size={16} />, run: () => onSelectThread(thread.id),
     })),
     ...threads.filter((thread) => !thread.archived).map((thread): CommandItem => ({
       id: thread.id, group: "Tråder", label: thread.title, detail: projectNames.get(thread.projectId),
@@ -99,7 +117,18 @@ function PaletteSearch({
       run: () => onSelectAgent(agent.id),
     })),
   ];
-  const visible = filterPaletteItems(commands, query);
+  useEffect(() => {
+    const term = query.trim();
+    if (term.length < 3) { setMatches([]); return; }
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void api.searchThreads(term, undefined, controller.signal).then(setMatches).catch(() => {});
+    }, 180);
+    return () => { clearTimeout(timer); controller.abort(); };
+  }, [query]);
+
+  const titled = new Set(filterPaletteItems(commands.filter((item) => item.group === "Tråder" && !item.id.startsWith("search/")), query).map((item) => item.id));
+  const visible = filterPaletteItems(commands, query).filter((item) => !item.id.startsWith("search/") || !titled.has(item.id.slice(7)));
   const active = Math.min(cursor, visible.length - 1);
 
   function execute(item: CommandItem) {
@@ -129,7 +158,7 @@ function PaletteSearch({
         <input data-modal-initial type="search" role="combobox" aria-autocomplete="list" aria-expanded="true"
           aria-controls={listId} aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined} autoComplete="off"
           className="min-w-0 flex-1 rounded-md bg-transparent px-2 py-2.5 text-sm placeholder:text-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:outline-none"
-          placeholder="Søk etter handlinger, tråder, prosjekter og agenter" value={query}
+          placeholder="Søk etter handlinger, tråder, meldinger, prosjekter og agenter" value={query}
           onChange={(event) => { setQuery(event.target.value); setCursor(0); }} onKeyDown={onKeyDown} />
         <kbd className="shrink-0 rounded border border-border bg-raised px-1.5 py-0.5 font-mono text-xs text-muted">Esc</kbd>
       </label>

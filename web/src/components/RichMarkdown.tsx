@@ -4,18 +4,19 @@
 // KaTeX output (rendered with trust: false), Mermaid SVG (securityLevel "strict", sanitised by
 // Mermaid) and the bundled brand and file-type marks.
 import {
-  createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode,
+  createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject,
 } from "react";
 import katex from "katex";
 import {
-  BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText,
+  BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Expand, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText, Globe,
   Image, Info, Lightbulb, Mail, MessageSquareWarning, OctagonAlert, Package, Palette, Server, Shapes, Sigma, Terminal,
-  TriangleAlert, Workflow, type LucideIcon,
+  TriangleAlert, Workflow, X, type LucideIcon,
 } from "lucide-react";
 import { highlight, languageLabel, normalizeLanguage } from "../lib/highlight.ts";
-import { classifyLink, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, type LinkInfo } from "../lib/links.ts";
+import { classifyLink, hostMonogram, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, siteMarkFor, type LinkInfo } from "../lib/links.ts";
 import { cachedMermaid, isMermaidLanguage, renderMermaid, type MermaidResult } from "../lib/mermaid.ts";
-import { GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
+import { AgentBrandIcon, GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
+import type { AgentBrandId } from "../../../shared/agents.ts";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
 
 if (import.meta.env) void import("katex/dist/katex.min.css");
@@ -97,26 +98,18 @@ function MathFormula({ tex, display }: { tex: string; display: boolean }) {
 
 const siteIcons: Record<string, LucideIcon> = { docs: BookOpen, npm: Package, local: Server, video: CirclePlay, mail: Mail };
 
-const siteMarks: Record<string, string> = {
-  "npmjs.com": "npm", "npmjs.org": "npm", "youtube.com": "youtube", "m.youtube.com": "youtube", "youtu.be": "youtube",
-  "linear.app": "linear", "notion.so": "notion", "notion.site": "notion", "figma.com": "figma", "vercel.com": "vercel",
-  "cloudflare.com": "cloudflare", "supabase.com": "supabase", "discord.com": "discord", "discord.gg": "discord",
-  "stripe.com": "stripe", "openai.com": "openai", "anthropic.com": "anthropic", "nextjs.org": "nextjs",
-  "tailwindcss.com": "tailwindcss", "nodejs.org": "nodejs", "go.dev": "go", "react.dev": "react",
-  "typescriptlang.org": "typescript", "vite.dev": "vite", "python.org": "python", "rust-lang.org": "rust",
-  "docker.com": "docker", "vuejs.org": "vue", "svelte.dev": "svelte", "electronjs.org": "electron",
-  "postgresql.org": "postgresql", "sqlite.org": "sqlite",
-};
-
 function LinkIcon({ info, hostname }: { info: LinkInfo; hostname: string }) {
   if (info.kind === "git") return <GitHostBrandIcon icon={info.host} size={13} className="md-link-icon" />;
-  const host = Object.keys(siteMarks).find(key => hostname === key || hostname.endsWith("." + key));
-  if (host) return <SiteOrStackIcon name={siteMarks[host]} size={13} className="md-link-icon" />;
+  const mark = siteMarkFor(hostname);
+  if (mark?.kind === "stack") return <SiteOrStackIcon name={mark.name} size={13} className="md-link-icon" />;
+  if (mark?.kind === "agent") return <AgentBrandIcon brand={mark.brand as AgentBrandId} size={13} className="md-link-icon" />;
   if (info.kind === "site") {
     const Icon = siteIcons[info.site];
     return <Icon size={13} strokeWidth={2} aria-hidden="true" className="md-link-icon" />;
   }
-  return null;
+  // Unknown hosts get a quiet letter badge instead of a fetched favicon, so no request leaves the app.
+  const { letter, hue } = hostMonogram(hostname);
+  return <span aria-hidden="true" className="md-link-icon md-link-monogram" style={{ "--mono-hue": hue } as CSSProperties}>{letter}</span>;
 }
 
 function SmartLink({ href, label, bare }: { href: string; label?: ReactNode; bare: boolean }) {
@@ -456,8 +449,13 @@ export function previewThemeTokens(scheme: ColorScheme): Record<string, string> 
     "--foreground": dark ? "#f4f4f5" : "#09090b",
     "--card": dark ? "#18181b" : "#fbfbfc",
     "--card-foreground": dark ? "#f4f4f5" : "#09090b",
-    "--muted": dark ? "#1e1e22" : "#f1f1f4",
+    // App aliases (theme.css names): --bg, --surface and --text, with --muted as the quiet text colour.
+    "--bg": dark ? "#111114" : "#ffffff",
+    "--surface": dark ? "#18181b" : "#fbfbfc",
+    "--text": dark ? "#f4f4f5" : "#09090b",
+    "--muted": dark ? "#a1a1aa" : "#52525b",
     "--muted-foreground": dark ? "#a1a1aa" : "#52525b",
+    "--muted-background": dark ? "#1e1e22" : "#f1f1f4",
     "--border": dark ? "rgb(255 255 255 / 10%)" : "rgb(9 9 11 / 11%)",
     "--accent": dark ? "#3b82f6" : "#2563eb",
     "--accent-foreground": "#ffffff",
@@ -511,7 +509,7 @@ function PreviewFrame({ code, lang }: { code: string; lang: string }) {
     function onMessage(event: MessageEvent) {
       if (event.source !== frame.current?.contentWindow) return;
       const value = (event.data as { agenticPreviewHeight?: unknown } | null)?.agenticPreviewHeight;
-      if (typeof value === "number" && Number.isFinite(value)) setHeight(Math.min(720, Math.max(80, Math.ceil(value))));
+      if (typeof value === "number" && Number.isFinite(value)) setHeight(clampPreviewHeight(value));
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
@@ -522,14 +520,72 @@ function PreviewFrame({ code, lang }: { code: string; lang: string }) {
   );
 }
 
-export function HtmlTimelinePreview({ html, title, height }: { html: string; title?: string; height?: number }) {
+/** Frames report their own height; keep it between 120 and 680 px so a runaway page cannot take over the chat. */
+export function clampPreviewHeight(value: number) {
+  return Math.min(680, Math.max(120, Math.ceil(value)));
+}
+
+function useFrameHeight(frame: RefObject<HTMLIFrameElement | null>, initial: number) {
+  const [height, setHeight] = useState(clampPreviewHeight(initial));
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.source !== frame.current?.contentWindow) return;
+      const value = (event.data as { agenticPreviewHeight?: unknown } | null)?.agenticPreviewHeight;
+      if (typeof value === "number" && Number.isFinite(value)) setHeight(clampPreviewHeight(value));
+    }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [frame]);
+  return height;
+}
+
+/**
+ * HTML from an agent's `html_render` call or an `html_preview` item: an opaque-origin sandbox
+ * (`allow-scripts` without `allow-same-origin`) with a CSP that blocks every network request.
+ */
+export function HtmlTimelinePreview({ html, title, height: initial, lang = "html", initialMode = "preview" }: {
+  html: string; title?: string; height?: number; lang?: string; initialMode?: "preview" | "code";
+}) {
   const scheme = useColorScheme();
-  const srcDoc = useMemo(() => buildPreviewDocument(html, "html", scheme, true), [html, scheme]);
-  return <section className="overflow-hidden rounded-lg border border-border" aria-label={title || "HTML-forhåndsvisning"}>
-    {title && <h3 className="border-b border-border px-3 py-2 text-sm font-medium">{title}</h3>}
-    <iframe title={title || "HTML-forhåndsvisning"} className="md-preview" sandbox="" referrerPolicy="no-referrer" loading="lazy"
-      style={{ height: Math.max(80, Math.min(2000, height ?? 300)) }} srcDoc={srcDoc} />
-  </section>;
+  const [mode, setMode] = useState<"preview" | "code">(initialMode);
+  const [expanded, setExpanded] = useState(false);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const srcDoc = useMemo(() => buildPreviewDocument(html, lang, scheme), [html, lang, scheme]);
+  const height = useFrameHeight(frame, initial ?? (lang === "svg" ? 200 : 260));
+  const dialog = useRef<HTMLDialogElement>(null);
+  const label = title || (lang === "svg" ? "SVG" : "HTML");
+  useEffect(() => {
+    const node = dialog.current;
+    if (expanded && node && !node.open) node.showModal();
+    if (!expanded && node?.open) node.close();
+  }, [expanded]);
+  return <figure className="md-codeblock md-html-card" aria-label={label} data-lang={lang}>
+    <figcaption className="md-codeblock-head">
+      <span className="md-codeblock-lang">{title ? <Globe size={13} aria-hidden="true" /> : <LanguageIcon id={lang} />}<span className="truncate">{label}</span></span>
+      <span className="md-codeblock-actions">
+        <span role="group" aria-label="Visning" className="md-segmented">
+          <button type="button" aria-pressed={mode === "preview"} onClick={() => setMode("preview")}><Eye size={12} aria-hidden="true" /> Forhåndsvis</button>
+          <button type="button" aria-pressed={mode === "code"} onClick={() => setMode("code")}><Code size={12} aria-hidden="true" /> Kode</button>
+        </span>
+        <CopyButton code={html} label={lang === "svg" ? "Kopier SVG" : "Kopier HTML"} />
+        <button type="button" className="md-copy" onClick={() => setExpanded(true)} aria-label="Vis i fullskjerm" title="Fullskjerm">
+          <Expand size={12} aria-hidden="true" /> Utvid
+        </button>
+      </span>
+    </figcaption>
+    {mode === "preview"
+      ? <iframe ref={frame} title={label} className="md-preview" sandbox="allow-scripts" referrerPolicy="no-referrer" loading="lazy"
+        style={{ height }} srcDoc={srcDoc} />
+      : <CodeLines code={html} id={lang} complete />}
+    {expanded && <dialog ref={dialog} className="md-html-dialog" aria-label={label} onClose={() => setExpanded(false)}
+      onClick={(event) => { if (event.target === event.currentTarget) setExpanded(false); }}>
+      <div className="md-html-dialog-head">
+        <span className="truncate font-medium">{label}</span>
+        <button type="button" className="md-copy" onClick={() => setExpanded(false)} aria-label="Lukk fullskjerm"><X size={14} aria-hidden="true" /></button>
+      </div>
+      <iframe title={`${label} i fullskjerm`} className="md-preview md-html-dialog-frame" sandbox="allow-scripts" referrerPolicy="no-referrer" srcDoc={srcDoc} />
+    </dialog>}
+  </figure>;
 }
 
 async function copyText(value: string) {
@@ -549,7 +605,7 @@ async function copyText(value: string) {
   }
 }
 
-function CopyButton({ code }: { code: string }) {
+function CopyButton({ code, label = "Kopier" }: { code: string; label?: string }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -557,9 +613,9 @@ function CopyButton({ code }: { code: string }) {
     return () => clearTimeout(timer);
   }, [copied]);
   return (
-    <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : "Kopier kode"}
+    <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : label === "Kopier" ? "Kopier kode" : label}
       onClick={() => { void copyText(code).then((ok) => setCopied(ok)); }}>
-      {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> Kopier</>}
+      {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> {label}</>}
     </button>
   );
 }
@@ -587,6 +643,7 @@ function PlainCodeBlock({ code, lang, complete, initialMode }: {
   const id = normalizeLanguage(lang);
   const previewable = canPreview(lang, complete);
   const showPreview = previewable && mode === "preview";
+  if (previewable) return <HtmlTimelinePreview html={code} lang={id} initialMode={mode} />;
   return (
     <figure className="md-codeblock" data-lang={id || undefined}>
       <figcaption className="md-codeblock-head">

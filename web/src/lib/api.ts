@@ -2,7 +2,7 @@ import type {
   AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch,
   Skill, SubagentSummary, ThreadDetails, ThreadSearchResult, ForkThreadRequest, RewindThreadRequest, RewindThreadResult,
   TurnCheckpoint, CheckpointDiffResult, Attachment, AttachmentUpload, WorkspaceFile, WorkspaceEntry, TerminalSession, CreateTerminalSession,
-  GitBranches, GitCheckoutRequest, GitDiscardRequest, GitWorktreeRemoveRequest, GitSyncRequest, GitPullRequestInput, GitCommit, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
+  GitBranches, GitCheckoutRequest, GitDiscardRequest, GitHubList, GitWorktreeRemoveRequest, GitSyncRequest, GitPullRequestInput, GitCommit, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
   CommitRequest, CommitResult, CreateProject, CreateThread, GitDiff, GitStatusSummary,
   HealthResponse, LinkReviewRequest, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt,
   UpdateProject, UpdateThread, UsageSummary, WsClientMessage, WsServerEvent,
@@ -168,7 +168,10 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     checkoutBranch: (id: string, input: GitCheckoutRequest, threadId?: string) => request<void>(git(id, "checkout", threadId), "POST", input),
     discardGitChanges: (id: string, input: GitDiscardRequest, threadId?: string) => request<void>(git(id, "discard", threadId), "POST", input),
     syncGit: (id: string, input: GitSyncRequest, threadId?: string) => request<void>(git(id, "sync", threadId), "POST", input),
-    gitLog: (id: string, threadId?: string) => request<GitCommit[]>(git(id, "log", threadId)),
+    gitLog: (id: string, threadId?: string, limit = 30) =>
+      request<GitCommit[]>(`${project(id)}/git/log?${new URLSearchParams({ limit: String(limit), ...(threadId && { threadId }) })}`),
+    listPullRequests: (id: string, threadId?: string, signal?: AbortSignal) => request<GitHubList>(git(id, "prs", threadId), "GET", undefined, signal),
+    listIssues: (id: string, threadId?: string, signal?: AbortSignal) => request<GitHubList>(git(id, "issues", threadId), "GET", undefined, signal),
     removeWorktree: (id: string, input: GitWorktreeRemoveRequest) => request<void>(git(id, "worktree"), "DELETE", input),
     createPullRequest: (id: string, input: GitPullRequestInput, threadId?: string) =>
       request<{ url: string }>(git(id, "pr", threadId), "POST", input),

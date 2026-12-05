@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { buildCompareUrl, detectGitRemote } from "../../shared/git-hosts.ts";
 import type { CustomGitHostConfig } from "../../shared/git-hosts.ts";
-import type { CommitResult, GitBranches, GitCommit, GitDiff, GitPullRequestInput, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
+import type { CommitResult, GitBranches, GitCommit, GitDiff, GitHubItem, GitHubList, GitPullRequestInput, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_BRANCHES = ["main", "master", "trunk", "develop"];
@@ -329,6 +329,47 @@ export async function createPullRequest(cwd: string, input: GitPullRequestInput,
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     if (error instanceof GitConflictError) throw error;
     throw new GitConflictError("GitHub CLI kunne ikke opprette pull requesten. Kontroller innlogging, gren og Git-vert.");
+  }
+}
+
+const githubFields = {
+  prs: "number,title,url,state,author,updatedAt,headRefName,isDraft,labels",
+  issues: "number,title,url,state,author,updatedAt,labels",
+} as const;
+
+function githubItems(stdout: string): GitHubItem[] {
+  const parsed: unknown = JSON.parse(stdout);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((entry): GitHubItem[] => {
+    const value = entry as Record<string, unknown>;
+    const url = typeof value.url === "string" ? URL.parse(value.url) : null;
+    if (typeof value.number !== "number" || typeof value.title !== "string" || !url || url.protocol !== "https:" || url.username || url.password) return [];
+    const author = (value.author as { login?: unknown } | null)?.login;
+    const labels = Array.isArray(value.labels) ? value.labels.flatMap((label) => typeof (label as { name?: unknown })?.name === "string"
+      ? [(label as { name: string }).name.slice(0, 64)] : []).slice(0, 8) : [];
+    return [{
+      number: value.number, title: value.title.slice(0, 512), url: url.toString(), state: typeof value.state === "string" ? value.state : "OPEN",
+      author: typeof author === "string" ? author : null, updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
+      ...(typeof value.headRefName === "string" && { branch: value.headRefName }), ...(typeof value.isDraft === "boolean" && { isDraft: value.isDraft }),
+      labels,
+    }];
+  });
+}
+
+/** Open pull requests or issues through GitHub CLI. Missing gh or a non-GitHub remote yields an empty, explained list. */
+export async function listGitHubItems(cwd: string, kind: "prs" | "issues", token?: string, enterprise = false, command = "gh"): Promise<GitHubList> {
+  try {
+    const { stdout } = await execFileAsync(command, [kind === "prs" ? "pr" : "issue", "list", "--state", "open", "--limit", "40", "--json", githubFields[kind]], {
+      cwd, timeout: 30_000, maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1",
+        ...(token && { [enterprise ? "GH_ENTERPRISE_TOKEN" : "GH_TOKEN"]: token }) },
+    });
+    return { available: true, items: githubItems(stdout) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { available: false, reason: "gh_missing", message: "Installer GitHub CLI (gh) og logg inn for å se dem her.", items: [] };
+    }
+    return { available: false, reason: "gh_failed", message: "GitHub CLI kunne ikke hente listen. Kontroller innloggingen med «gh auth status».", items: [] };
   }
 }
 

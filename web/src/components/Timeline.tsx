@@ -1,9 +1,12 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowRight, Bot, Brain, Check, ChevronRight, Circle, CircleAlert, FileDiff, ListChecks, LoaderCircle,
-  ShieldAlert, Terminal, X,
+  ArrowRight, Bot, Brain, Check, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FileDiff, GitBranch, GitFork, ListChecks, LoaderCircle,
+  PanelRight, Paperclip, RotateCcw, ShieldAlert, Terminal, X,
 } from "lucide-react";
-import type { AgentStatus, ApprovalResponse, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
+import type { AgentStatus, ApprovalResponse, Thread, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
+import { findHits, formatElapsed } from "../lib/navigation.ts";
+import { paintFindHighlights, ThreadFindBar } from "./ThreadFindBar.tsx";
+import { actionError, ModalFrame, outlineButtonClass, primaryButtonClass } from "./SettingsPrimitives.tsx";
 import { getPendingApproval, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { api } from "../lib/api.ts";
@@ -54,13 +57,14 @@ export function ApprovalCard({
   );
 }
 
-function StepGroup({ steps }: { steps: Step[] }) {
+function StepGroup({ steps, reveal }: { steps: Step[]; reveal?: string | null }) {
   const thinking = steps[0].type === "thinking";
   const active = steps.some((step) => step.type === "thinking" ? step.streaming : step.status === "running");
   const failed = steps.some((step) => step.type === "tool" && step.status === "error");
+  const revealed = !!reveal && steps.some((step) => step.id === reveal);
   const Icon = thinking ? Brain : Terminal;
   return (
-    <details open={active} className="group">
+    <details open={active || revealed || undefined} className="group">
       <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
         <Icon size={13} className="shrink-0" aria-hidden="true" />
         <span className="min-w-0 truncate">
@@ -71,8 +75,8 @@ function StepGroup({ steps }: { steps: Step[] }) {
         <ChevronRight size={12} className="shrink-0 opacity-70 group-open:rotate-90" aria-hidden="true" />
       </summary>
       <div className="mt-1 mb-1 ml-1.5 space-y-2.5 border-l border-border pl-3.5 text-xs leading-relaxed text-muted">
-        {steps.map((step) => step.type === "thinking" ? <Markdown key={step.id} text={step.text} /> : (
-          <div key={step.id} className="min-w-0 space-y-1.5">
+        {steps.map((step) => step.type === "thinking" ? <div key={step.id} data-message-id={step.id}><Markdown text={step.text} /></div> : (
+          <div key={step.id} data-message-id={step.id} className="min-w-0 space-y-1.5">
             <div className="flex justify-between gap-2">
               {steps.length > 1 && <strong className="min-w-0 truncate font-medium text-foreground">{step.name}</strong>}
               <span className="ml-auto">{step.status === "error" ? "Feilet" : step.status === "running" ? "Kjører" : "Ferdig"}</span>
@@ -210,10 +214,13 @@ function TurnMark({ agent }: { agent: TurnAgent }) {
   return <AgentBrandIcon brand={agent.brand} size={14} label={agent.label} className="shrink-0 opacity-85" />;
 }
 
-function FoldedWork({ items, durationMs, agent, defaultOpen = false, children }: {
-  items: readonly TimelineItem[]; durationMs: number; agent?: TurnAgent | null; defaultOpen?: boolean; children: ReactNode;
+function FoldedWork({ items, durationMs, agent, defaultOpen = false, reveal, children }: {
+  items: readonly TimelineItem[]; durationMs: number; agent?: TurnAgent | null; defaultOpen?: boolean; reveal?: string | null; children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const contains = !!reveal && items.some((item) => item.id === reveal);
+  // Find opens the fold that holds the active match.
+  useEffect(() => { if (contains) setOpen(true); }, [contains, reveal]);
   const listId = useId();
   const tools = items.filter((item) => item.type === "tool").length;
   return (
@@ -251,16 +258,148 @@ export function turnAgents(items: readonly TimelineItem[], agentId: string | nul
   return byTurn;
 }
 
-interface TimelineProps {
-  className?: string;
-  /** Opens the diff in the Git panel. */
-  onOpenDiff?: () => void;
-  onOpenThread?: (id: string) => void;
-  findRequest?: number;
+
+/** What a timeline shows. The main pane uses the store; the subagent side panel passes its own child thread. */
+export interface TimelineSource {
+  threadId: string;
+  thread: Thread | null;
+  timeline: TimelineItem[];
+  running: boolean;
+  respondingToApproval: string | null;
+  respondToApproval: (approvalId: string, decision: ApprovalResponse["decision"]) => Promise<void>;
 }
 
-export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest = 0 }: TimelineProps) {
-  const { timeline, threadId, thread, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences, settings, threads } = useAppStore();
+interface TimelineProps {
+  className?: string;
+  /** Opens the diff surface. */
+  onOpenDiff?: () => void;
+  onOpenThread?: (id: string) => void;
+  /** Opens a child thread in the right panel. */
+  onOpenSubagent?: (id: string, title: string) => void;
+  /** Restores a prompt into the composer after a rewind. */
+  onRewound?: (text: string) => void;
+  onForked?: (thread: Thread) => void;
+  findRequest?: number;
+  source?: TimelineSource;
+  /** Compact padding for the side panel. */
+  compact?: boolean;
+}
+
+/** Text that find searches for each row, keyed by the same item ID the DOM carries in data-message-id. */
+export function searchableItems(items: readonly TimelineItem[]) {
+  return items.flatMap((item) => {
+    switch (item.type) {
+      case "user": case "assistant": case "thinking": case "notice": return [{ id: item.id, text: item.text }];
+      case "tool": return [{ id: item.id, text: [item.name, item.input, item.output].filter(Boolean).join("\n") }];
+      case "subagent": return [{ id: item.id, text: [item.title, item.summary].filter(Boolean).join("\n") }];
+      default: return [];
+    }
+  });
+}
+
+function ActionButton({ label, onClick, disabled, children }: { label: string; onClick: () => void; disabled?: boolean; children: ReactNode }) {
+  return <button type="button" aria-label={label} title={label} disabled={disabled} onClick={onClick}
+    className="inline-grid size-7 place-items-center rounded-md text-faint hover:bg-hover hover:text-foreground disabled:opacity-40">{children}</button>;
+}
+
+function CopyAction({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = setTimeout(() => setCopied(false), 1500);
+    return () => clearTimeout(timer);
+  }, [copied]);
+  return <ActionButton label={copied ? "Kopiert" : "Kopier"} onClick={() => { void navigator.clipboard?.writeText(text).then(() => setCopied(true), () => {}); }}>
+    {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
+  </ActionButton>;
+}
+
+const subagentStatus = { running: "Kjører", done: "Ferdig", error: "Feilet", stopped: "Stoppet" } as const;
+
+function SubagentCard({ item, child, agents, now, onOpenSubagent, onOpenThread }: {
+  item: Extract<TimelineItem, { type: "subagent" }>; child?: Thread; agents: AgentStatus[]; now: number;
+  onOpenSubagent?: (id: string, title: string) => void; onOpenThread?: (id: string) => void;
+}) {
+  const provider = agents.find((agent) => agent.id === item.agentId);
+  const model = provider?.models.find((entry) => entry.id === item.modelId);
+  const live = item.status === "running" && (child?.running ?? true);
+  const waiting = !!child?.awaitingApproval && item.status === "running";
+  const status = waiting ? "Venter på godkjenning" : subagentStatus[item.status];
+  const started = child?.createdAt ?? item.createdAt;
+  return (
+    <section data-message-id={item.id} aria-label={`Underagent: ${item.title}`} className="t3-subagent-card" data-status={item.status}>
+      <div className="flex min-w-0 items-center gap-2.5">
+        <span className="t3-subagent-mark">
+          {provider ? <AgentBrandIcon brand={provider.brand} size={16} /> : <Bot size={16} aria-hidden="true" />}
+          {live && <span aria-hidden="true" className="t3-live-dot" />}
+        </span>
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[0.8125rem] font-medium text-foreground" title={item.title}>{item.title}</p>
+          <p className="flex min-w-0 items-center gap-1.5 text-[0.71875rem] text-muted">
+            <span role="status" className={waiting ? "text-warning" : item.status === "error" ? "text-danger" : live ? "text-accent-fg" : ""}>{status}</span>
+            {item.role && <span className="t3-pill">{item.role}</span>}
+            <span className="truncate">{[provider?.name, model?.name].filter(Boolean).join(" · ")}</span>
+          </p>
+        </div>
+        <span className="shrink-0 text-[0.75rem] tabular-nums text-muted">{live ? formatElapsed(now - started) : ""}</span>
+      </div>
+      {(item.branch || item.isolation === "worktree") && <p className="mt-1.5 flex items-center gap-1 text-[0.71875rem] text-faint">
+        <GitBranch size={11} aria-hidden="true" /><span className="truncate font-mono">{item.branch ?? "Eget arbeidstre"}</span>
+      </p>}
+      {item.summary && <div className="t3-subagent-summary"><Markdown text={item.summary} /></div>}
+      <div className="mt-2 flex flex-wrap gap-1.5">
+        {onOpenSubagent && <button type="button" className="t3-chip-button" disabled={!child} onClick={() => onOpenSubagent(item.childThreadId, item.title)}>
+          <PanelRight size={13} aria-hidden="true" /> Åpne i sidepanel
+        </button>}
+        {onOpenThread && <button type="button" className="t3-chip-button" disabled={!child} onClick={() => onOpenThread(item.childThreadId)}>
+          <ExternalLink size={13} aria-hidden="true" /> Åpne tråd
+        </button>}
+      </div>
+    </section>
+  );
+}
+
+function RewindDialog({ item, hasCheckpoint, onClose, onConfirm }: {
+  item: Extract<TimelineItem, { type: "user" }>; hasCheckpoint: boolean; onClose: () => void;
+  onConfirm: (restoreFiles: boolean) => Promise<void>;
+}) {
+  const [restore, setRestore] = useState(false);
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  return (
+    <ModalFrame title="Rediger fra denne meldingen?" widthClass="max-w-md" onClose={onClose}>
+      <div className="grid gap-4 p-5 text-sm">
+        <p>Meldingen og alt etter den fjernes fra tråden. Teksten legges tilbake i meldingsfeltet så du kan endre den og sende på nytt.</p>
+        <blockquote className="max-h-28 overflow-auto rounded-lg border border-border bg-surface px-3 py-2 text-[0.8125rem] text-muted [overflow-wrap:anywhere]">{item.text}</blockquote>
+        {hasCheckpoint ? <label className="flex items-start gap-2.5">
+          <input type="checkbox" className="mt-0.5" checked={restore} onChange={(event) => setRestore(event.target.checked)} />
+          <span>Gjenopprett også filer fra sjekkpunkt<span className="block text-xs text-muted">Filene settes tilbake til slik de var før denne turen.</span></span>
+        </label> : <p className="text-xs text-muted">Det finnes ikke et filsjekkpunkt for denne turen, så bare samtalen spoles tilbake.</p>}
+        {error && <p role="alert" className="text-danger">{error}</p>}
+        <div className="flex justify-end gap-2">
+          <button type="button" className={outlineButtonClass} onClick={onClose}>Avbryt</button>
+          <button type="button" data-modal-initial className={primaryButtonClass} disabled={pending} onClick={async () => {
+            setPending(true);
+            setError("");
+            try { await onConfirm(restore); onClose(); }
+            catch (failure) { setError(actionError(failure)); }
+            finally { setPending(false); }
+          }}><RotateCcw size={14} aria-hidden="true" /> {pending ? "Spoler tilbake…" : "Spol tilbake"}</button>
+        </div>
+      </div>
+    </ModalFrame>
+  );
+}
+
+export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubagent, onRewound, onForked, findRequest = 0, source, compact = false }: TimelineProps) {
+  const store = useAppStore();
+  const { draftText, agents, reportError, preferences, settings, threads } = store;
+  const threadId = source ? source.threadId : store.threadId;
+  const thread = source ? source.thread : store.thread;
+  const timeline = source ? source.timeline : store.timeline;
+  const running = source ? source.running : store.running;
+  const respondingToApproval = source ? source.respondingToApproval : store.respondingToApproval;
+  const respondToApproval = source ? source.respondToApproval : store.respondToApproval;
   const answeredBy = useMemo(() => turnAgents(timeline, thread?.agentId ?? null, thread?.modelId ?? null),
     [timeline, thread?.agentId, thread?.modelId]);
   function agentFor(turnId: string | null): TurnAgent | null {
@@ -273,50 +412,77 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest
   const scroller = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const previousThread = useRef<string | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+  const liveSubagents = timeline.some((item) => item.type === "subagent" && item.status === "running");
 
-  const [findOpen, setFindOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const [matchIndex, setMatchIndex] = useState(0);
+  const [find, setFind] = useState<{ open: boolean; query: string; index: number; focus: number }>({ open: false, query: "", index: 0, focus: 0 });
+  const restoreFocus = useRef<HTMLElement | null>(null);
   const [usage, setUsage] = useState<{ threadId: string; value: ThreadUsage }>();
-  const findInput = useRef<HTMLInputElement>(null);
+  const [checkpoints, setCheckpoints] = useState<{ threadId: string; turns: Set<string> }>();
+  const [rewinding, setRewinding] = useState<Extract<TimelineItem, { type: "user" }> | null>(null);
   const seenFind = useRef(0);
-  const matches = useMemo(() => {
-    const term = query.trim().toLocaleLowerCase("nb-NO");
-    return term ? timeline.filter(item => (item.type === "user" || item.type === "assistant")
-      && item.text.toLocaleLowerCase("nb-NO").includes(term)).map(item => item.id) : [];
-  }, [query, timeline]);
-  const selectedMatch = matches[Math.min(matchIndex, matches.length - 1)];
+  const hits = useMemo(() => find.open ? findHits(searchableItems(timeline), find.query) : [], [find.open, find.query, timeline]);
+  const activeHit = hits.length ? hits[Math.min(find.index, hits.length - 1)] : null;
 
   useLayoutEffect(() => {
-    if (findRequest <= seenFind.current) return;
+    if (source || findRequest <= seenFind.current) return;
     seenFind.current = findRequest;
-    setFindOpen(true);
-    requestAnimationFrame(() => { findInput.current?.focus(); findInput.current?.select(); });
-  }, [findRequest]);
-
-  useLayoutEffect(() => {
-    if (selectedMatch) scroller.current?.querySelector(`[data-message-id="${CSS.escape(selectedMatch)}"]`)?.scrollIntoView({ block: "center" });
-  }, [selectedMatch]);
+    if (!find.open) restoreFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setFind((current) => ({ ...current, open: true, focus: current.focus + 1 }));
+  }, [findRequest, source]);
 
   useEffect(() => {
-    if (!threadId || !settings.showTokenCounts || running) return;
+    if (!find.open) { paintFindHighlights(null, "", null, 0); return; }
+    const frame = requestAnimationFrame(() => {
+      const active = paintFindHighlights(scroller.current, find.query, activeHit?.itemId ?? null, activeHit?.occurrence ?? 0);
+      const box = scroller.current;
+      if (!box || !activeHit) return;
+      const rect = active?.getBoundingClientRect() ?? box.querySelector(`[data-message-id="${CSS.escape(activeHit.itemId)}"]`)?.getBoundingClientRect();
+      if (!rect) return;
+      const outer = box.getBoundingClientRect();
+      if (rect.top < outer.top + 48 || rect.bottom > outer.bottom - 24) box.scrollTop += rect.top - outer.top - outer.height / 2;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [find.open, find.query, activeHit?.itemId, activeHit?.occurrence, timeline]);
+
+  useEffect(() => () => { paintFindHighlights(null, "", null, 0); }, []);
+  useEffect(() => { setFind((current) => current.open ? { ...current, open: false, query: "", index: 0 } : current); }, [threadId]);
+
+  useEffect(() => {
+    if (!liveSubagents) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [liveSubagents]);
+
+  useEffect(() => {
+    if (!threadId || !settings.showTokenCounts || running || source) return;
     let active = true;
     void api.getThreadDetails(threadId).then(details => {
       if (active) setUsage({ threadId, value: details.usage });
     }).catch(() => {});
     return () => { active = false; };
-  }, [threadId, settings.showTokenCounts, running]);
+  }, [threadId, settings.showTokenCounts, running, source]);
+
+  useEffect(() => {
+    if (!threadId || running || source) return;
+    let active = true;
+    void api.listCheckpoints(threadId).then((list) => {
+      if (active) setCheckpoints({ threadId, turns: new Set(list.map((entry) => entry.turnId)) });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [threadId, running, source, timeline.length]);
 
   useLayoutEffect(() => {
     if (previousThread.current !== threadId) {
       previousThread.current = threadId;
       follow.current = true;
     }
-    if (follow.current && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
-  }, [threadId, timeline]);
+    // While find is open the view stays where the user is reading.
+    if (follow.current && !find.open && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+  }, [threadId, timeline, find.open]);
 
   useEffect(() => {
-    if (!approval || draftText.trim() || respondingToApproval) return;
+    if (source || !approval || draftText.trim() || respondingToApproval) return;
     function shortcuts(event: KeyboardEvent) {
       if (!approval || event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey
         || event.altKey || event.metaKey || event.ctrlKey || !["Enter", "Escape"].includes(event.key)) return;
@@ -329,42 +495,63 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest
     }
     document.addEventListener("keydown", shortcuts);
     return () => document.removeEventListener("keydown", shortcuts);
-  }, [approval, draftText, reportError, respondToApproval, respondingToApproval]);
+  }, [source, approval, draftText, reportError, respondToApproval, respondingToApproval]);
 
-  function renderRow(row: Row, muted = false): ReactNode {
-    if ("steps" in row) return <StepGroup key={row.steps[0].id} steps={row.steps} />;
+  function closeFind() {
+    setFind((current) => ({ ...current, open: false, query: "", index: 0 }));
+    const target = restoreFocus.current;
+    requestAnimationFrame(() => (target?.isConnected ? target : document.querySelector<HTMLElement>("[data-composer-input]"))?.focus({ preventScroll: true }));
+  }
+
+  async function fork(item: TimelineItem) {
+    if (!threadId) return;
+    try {
+      const created = await api.forkThread(threadId, { upToItemId: item.id });
+      onForked?.(created);
+    } catch (failure) { reportError(failure); }
+  }
+
+  const reveal = activeHit?.itemId ?? null;
+  const canEdit = !source && !running && !!threadId;
+
+  function renderRow(row: Row, muted = false, finalAnswer: string | null = null): ReactNode {
+    if ("steps" in row) return <StepGroup key={row.steps[0].id} steps={row.steps} reveal={reveal} />;
     const { item } = row;
     switch (item.type) {
       case "user":
-        return <div key={item.id} data-message-id={item.id} data-find-match={selectedMatch === item.id || undefined}
-          title={formatTimestamp(item.createdAt, settings.timestampFormat, true)} className="ml-auto w-fit max-w-[88%] rounded-2xl border border-border bg-surface px-4 py-2.5" aria-label="Du">
-          <Markdown text={item.text} />
+        return <div key={item.id} className="group/turn ml-auto flex w-fit max-w-[88%] flex-col items-end">
+          <div data-message-id={item.id} title={formatTimestamp(item.createdAt, settings.timestampFormat, true)}
+            className="t3-user-bubble" aria-label="Du">
+            <Markdown text={item.text} />
+            {!!item.attachmentIds?.length && <ul aria-label="Vedlegg" className="mt-2 flex flex-wrap gap-1.5">
+              {item.attachmentIds.map((id) => <li key={id}><a href={api.attachmentUrl(id)} className="t3-attachment-link" download>
+                <Paperclip size={12} aria-hidden="true" /> Vedlegg</a></li>)}
+            </ul>}
+          </div>
+          {!source && <div className="t3-turn-actions" role="toolbar" aria-label="Handlinger for meldingen">
+            <CopyAction text={item.text} />
+            <ActionButton label="Rediger herfra / spol tilbake" disabled={!canEdit} onClick={() => setRewinding(item)}><RotateCcw size={14} aria-hidden="true" /></ActionButton>
+            <ActionButton label="Forgren tråd herfra" disabled={!threadId || running} onClick={() => void fork(item)}><GitFork size={14} aria-hidden="true" /></ActionButton>
+          </div>}
         </div>;
       case "assistant":
-        return <article key={item.id} data-message-id={item.id} data-find-match={selectedMatch === item.id || undefined}
-          title={formatTimestamp(item.createdAt, settings.timestampFormat, true)} aria-label="Agent" aria-busy={item.streaming} className={muted ? "text-[0.8125rem] text-muted" : ""}>
-          <Markdown text={item.text} />
-          {item.streaming && <span role="status" className="mt-1 inline-block size-2 rounded-full bg-accent motion-safe:animate-pulse"
-            aria-label="Agenten skriver" />}
-        </article>;
+        return <div key={item.id} className="group/turn">
+          <article data-message-id={item.id}
+            title={formatTimestamp(item.createdAt, settings.timestampFormat, true)} aria-label="Agent" aria-busy={item.streaming} className={muted ? "text-[0.8125rem] text-muted" : ""}>
+            <Markdown text={item.text} />
+            {item.streaming && <span role="status" className="mt-1 inline-block size-2 rounded-full bg-accent motion-safe:animate-pulse"
+              aria-label="Agenten skriver" />}
+          </article>
+          {!source && !muted && item.id === finalAnswer && !item.streaming && <div className="t3-turn-actions t3-turn-actions-start" role="toolbar" aria-label="Handlinger for svaret">
+            <CopyAction text={item.text} />
+            <ActionButton label="Forgren tråd herfra" disabled={!threadId || running} onClick={() => void fork(item)}><GitFork size={14} aria-hidden="true" /></ActionButton>
+          </div>}
+        </div>;
       case "html_preview":
         return <HtmlTimelinePreview key={item.id} html={item.html} title={item.title} height={item.height} />;
-      case "subagent": {
-        const child = threads.find(thread => thread.id === item.childThreadId);
-        const provider = agents.find(agent => agent.id === item.agentId);
-        const status = child?.awaitingApproval && item.status === "running" ? "Venter på godkjenning"
-          : { running: "Pågår", done: "Ferdig", error: "Feilet", stopped: "Stoppet" }[item.status];
-        return <section key={item.id} className="rounded-xl border border-border bg-surface p-3 text-sm" aria-label="Underagent">
-          <div className="flex items-center gap-2">
-            {provider ? <AgentBrandIcon brand={provider.brand} /> : <Bot size={16} />}
-            <button type="button" className="min-w-0 truncate rounded text-left font-medium hover:underline disabled:opacity-65"
-              disabled={!child || !onOpenThread} onClick={() => onOpenThread?.(item.childThreadId)}>{item.title}</button>
-            <span className="ml-auto shrink-0 text-xs text-muted" role="status">{status}</span>
-          </div>
-          <p className="mt-1 text-xs text-muted">{[provider?.name, item.role, item.branch].filter(Boolean).join(" · ")}</p>
-          {item.summary && <div className="mt-2 border-t border-border pt-2"><Markdown text={item.summary} /></div>}
-        </section>;
-      }
+      case "subagent":
+        return <SubagentCard key={item.id} item={item} child={threads.find((entry) => entry.id === item.childThreadId)} agents={agents} now={now}
+          onOpenSubagent={onOpenSubagent} onOpenThread={onOpenThread} />;
       case "diff":
         return <Diff key={item.id} path={item.path} patch={item.patch} />;
       case "approval":
@@ -400,7 +587,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest
           <span className="h-px flex-1 bg-border" />
         </div>;
       case "notice":
-        return <div key={item.id} role={item.level === "error" ? "alert" : "status"}
+        return <div key={item.id} data-message-id={item.id} role={item.level === "error" ? "alert" : "status"}
           className={`flex items-start gap-2 rounded-lg px-3 py-2 text-xs ${item.level === "error" ? "bg-red-500/8 text-danger" : item.level === "warning" ? "bg-amber-500/8 text-warning" : "bg-hover text-muted"}`}>
           <CircleAlert size={14} aria-hidden="true" className="mt-0.5 shrink-0" />
           <Markdown text={item.text} />
@@ -409,44 +596,37 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest
   }
 
   return (
-    <>
-    {findOpen && <form className="flex items-center gap-2 border-b border-border px-4 py-2" data-shortcut-scope=""
-      onSubmit={event => { event.preventDefault(); if (matches.length) setMatchIndex(index => (index + 1) % matches.length); }}>
-      <input ref={findInput} aria-label="Finn i tråd" placeholder="Finn i tråd" className="min-w-0 flex-1 rounded border border-border bg-surface px-2 py-1 text-sm"
-        value={query} onChange={event => { setQuery(event.target.value); setMatchIndex(0); }}
-        onKeyDown={event => {
-          if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); setQuery(""); setFindOpen(false); }
-        }} />
-      <span className="text-xs text-muted" aria-live="polite">{matches.length ? `${Math.min(matchIndex + 1, matches.length)} av ${matches.length}` : "Ingen treff"}</span>
-      <button type="submit" className="rounded px-2 py-1 text-xs hover:bg-hover" disabled={!matches.length}>Neste</button>
-      <button type="button" className="rounded p-1 hover:bg-hover" aria-label="Lukk søk i tråd" onClick={() => { setQuery(""); setFindOpen(false); }}>
-        <X size={15} />
-      </button>
-    </form>}
-    <div ref={scroller} aria-label="Tidslinje" className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${className}`}
+    <div className={`relative flex min-h-0 flex-1 flex-col ${className}`}>
+    {find.open && <ThreadFindBar query={find.query} count={hits.length} index={Math.min(find.index, Math.max(0, hits.length - 1))} focusRequest={find.focus}
+      onQuery={(query) => setFind((current) => ({ ...current, query, index: 0 }))}
+      onStep={(delta) => setFind((current) => ({ ...current, index: (Math.min(current.index, hits.length - 1) + delta + hits.length) % hits.length }))}
+      onClose={closeFind} />}
+    <div ref={scroller} aria-label="Tidslinje" className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
       onScroll={(event) => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
         follow.current = scrollHeight - scrollTop - clientHeight <= 80;
       }}>
       <MarkdownSettings math={preferences.renderMath}>
-      <div className="w-[100cqw]">
-        <div className="mx-auto max-w-[var(--chat-width)] space-y-5 px-6 pt-10 pb-8 text-[0.875rem] leading-relaxed">
+      <div className="w-[100cqw] max-w-full">
+        <div className={`mx-auto max-w-[var(--chat-width)] space-y-5 text-[0.875rem] leading-relaxed ${compact ? "px-4 pt-4 pb-6" : "px-6 pt-10 pb-8"}`}>
           {settings.showTokenCounts && usage && usage.threadId === threadId && <p className="text-right text-xs text-muted">
             {usage.value.inputTokens.toLocaleString("nb-NO")} inn · {usage.value.outputTokens.toLocaleString("nb-NO")} ut
           </p>}
+          {!timeline.length && source && <p className="text-[0.8125rem] text-muted" role="status">Ingen meldinger ennå.</p>}
           {splitTurns(timeline).map(({ turnId, items }, index) => {
             const live = running && turnId !== null && turnId === latestTurn;
             const { visible, folded, diffs, durationMs } = foldTurn(items, live || turnId === null);
             const rows = rowsFor(visible);
             const agent = live || turnId === null ? null : agentFor(turnId);
+            const finalAnswer = live ? null : visible.findLast((item) => item.type === "assistant")?.id ?? null;
             const foldAt = Math.max(0, rows.findIndex((row) => !("item" in row && row.item.type === "user")));
             const fold = folded.length > 0 && (
               <FoldedWork key={`folded-${preferences.autoFoldWork}`} items={folded} durationMs={durationMs} agent={agent}
-                defaultOpen={!preferences.autoFoldWork}>
+                defaultOpen={!preferences.autoFoldWork} reveal={reveal}>
                 {rowsFor(folded).map((row) => renderRow(row, true))}
               </FoldedWork>
             );
-            const nodes = rows.map((row) => renderRow(row));
+            const nodes = rows.map((row) => renderRow(row, false, finalAnswer));
             if (fold) nodes.splice(rows.some((row) => !("item" in row && row.item.type === "user")) ? foldAt : rows.length, 0, fold);
             // Without a fold, a finished answer gets a quiet attribution line instead.
             else if (agent && visible.some((item) => item.type === "assistant")) nodes.push(
@@ -463,6 +643,12 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest
       </div>
       </MarkdownSettings>
     </div>
-    </>
+    {rewinding && threadId && <RewindDialog item={rewinding} onClose={() => setRewinding(null)}
+      hasCheckpoint={!!rewinding.turnId && checkpoints?.threadId === threadId && checkpoints.turns.has(rewinding.turnId)}
+      onConfirm={async (restoreCheckpoint) => {
+        await api.rewindThread(threadId, { itemId: rewinding.id, restoreCheckpoint });
+        onRewound?.(rewinding.text);
+      }} />}
+    </div>
   );
 }

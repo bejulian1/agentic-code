@@ -50,6 +50,8 @@
  * GET     /projects/:projectId/git/log?limit=…       — → GitCommit[]
  * DELETE  /projects/:projectId/git/worktree         GitWorktreeRemoveRequest → void (204)
  * POST    /projects/:projectId/git/pr               GitPullRequestInput → { url } (201)
+ * GET     /projects/:projectId/git/prs              — → GitHubList (open pull requests via gh)
+ * GET     /projects/:projectId/git/issues           — → GitHubList (open issues via gh)
  * GET     /projects/:projectId/files?path=…         — → WorkspaceEntry[]
  * GET     /projects/:projectId/files/search?q=…      — → WorkspaceEntry[]
  * GET     /projects/:projectId/file?path=…           — → WorkspaceFile
@@ -546,6 +548,27 @@ export interface GitDiscardRequest { paths: string[]; untracked?: boolean }
 export interface GitSyncRequest { action: "fetch" | "pull" | "push"; setUpstream?: boolean }
 export interface GitWorktreeRemoveRequest { path: string; force?: boolean }
 export interface GitPullRequestInput { title: string; body?: string; base?: string; draft?: boolean }
+/** An open pull request or issue as reported by GitHub CLI. */
+export interface GitHubItem {
+  number: number;
+  title: string;
+  url: string;
+  state: string;
+  author: string | null;
+  updatedAt: string;
+  /** Pull requests: head branch and draft state. */
+  branch?: string;
+  isDraft?: boolean;
+  labels: string[];
+}
+/** `available: false` explains why the list is empty instead of failing the request. */
+export interface GitHubList {
+  available: boolean;
+  reason?: "gh_missing" | "not_github" | "not_repo" | "gh_failed";
+  message?: string;
+  repo?: string | null;
+  items: GitHubItem[];
+}
 export interface GitCommit { sha: string; shortSha: string; subject: string; author: string; date: string; refs: string[] }
 
 export interface WorkspaceEntry {
