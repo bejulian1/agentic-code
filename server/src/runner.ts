@@ -4,9 +4,10 @@ import { setTimeout as delay } from "node:timers/promises";
 import type {
   AgentStatus, Attachment, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
 } from "../../shared/protocol.ts";
-import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, sessionReasoningOptions, type AcpClientOptions, type AcpMcpServer } from "./acp-client.ts";
+import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, sessionReasoningOptions, type AcpMcpServer } from "./acp-client.ts";
 import { canonicalAgentId, defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
 import { localBridgeStdio } from "./mcp-transport.ts";
+import { findCommands, type AgentCommand } from "./agents/runtime.ts";
 import { runNativeTurn } from "./agents/native-cli.ts";
 import type { Attachments } from "./attachments.ts";
 import { beginCheckpoint, finishCheckpoint, releaseCheckpoint, type StoredCheckpoint } from "./checkpoints.ts";
@@ -24,6 +25,7 @@ export interface TurnRunnerOptions {
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "commandFor"> & Partial<Pick<AgentRegistry, "failureFor">>;
   broadcastGlobal?: (event: WsServerEvent) => void;
   broadcastThread?: (threadId: string, event: WsServerEvent) => void;
+  bridgeServer?: (threadId: string) => AcpMcpServer;
   mcpServers?: (threadId: string) => readonly AcpMcpServer[];
   releaseMcp?: (threadId: string) => void;
   attachments?: Attachments;
@@ -218,7 +220,13 @@ export class TurnRunner {
     let agentId = thread.agentId;
     let status: "done" | "error" | "stopped" = "done";
     const streams = this.itemStreams(run);
-    const checkpoint = await this.captureCheckpoint(run);
+    let reportedSkippedFiles = false;
+    const onSkippedFiles = () => {
+      if (reportedSkippedFiles) return;
+      reportedSkippedFiles = true;
+      this.notice(run, "info", "Enkelte usporede filer ble utelatt fra Git-sjekkpunktet.");
+    };
+    const checkpoint = await this.captureCheckpoint(run, onSkippedFiles);
     try {
       let usage: Usage;
       try {
@@ -259,10 +267,13 @@ export class TurnRunner {
       try {
         if (checkpoint) {
           try {
-            const complete = await finishCheckpoint(checkpoint);
+            const complete = await finishCheckpoint(checkpoint, onSkippedFiles);
             this.options.saveCheckpoint?.(complete);
             this.options.broadcastGlobal?.({ type: "git.changed", projectId: project.id, threadId: thread.id });
-          } catch (error) { this.options.onError?.(error); }
+          } catch (error) {
+            this.notice(run, "info", "Kunne ikke fullføre Git-sjekkpunktet for denne turen.");
+            this.options.onError?.(error);
+          }
         }
         for (const approvalId of run.approvals) this.pendingApprovals.get(approvalId)?.decide(null);
         streams.finish(status !== "done");
@@ -274,15 +285,22 @@ export class TurnRunner {
     }
   }
 
-  private async captureCheckpoint({ thread, project, receipt }: Run) {
+  private notice(run: Run, level: "info" | "warning", text: string) {
+    this.write(this.item(run, { type: "notice", level, text }));
+  }
+
+  private async captureCheckpoint(run: Run, onSkippedFiles: () => void) {
+    const { thread, project, receipt } = run;
     if (!this.options.saveCheckpoint) return;
     let checkpoint: StoredCheckpoint | undefined;
     try {
-      checkpoint = await beginCheckpoint(thread.worktreePath ?? project.path, thread.id, receipt.turnId);
+      checkpoint = await beginCheckpoint(thread.worktreePath ?? project.path, thread.id, receipt.turnId, onSkippedFiles);
       if (checkpoint) this.options.saveCheckpoint(checkpoint);
+      else this.notice(run, "info", "Arbeidsområdet er utenfor Git. Turen har derfor ikke noe sjekkpunkt.");
       return checkpoint;
     } catch (error) {
       if (checkpoint) await releaseCheckpoint(checkpoint);
+      this.notice(run, "info", "Kunne ikke opprette et Git-sjekkpunkt for denne turen.");
       this.options.onError?.(error);
     }
   }
@@ -316,7 +334,7 @@ export class TurnRunner {
     if (!agent.ready) throw new AcpFailure(this.agents.failureFor?.(agentId) ?? "protocol", agent.error ?? `${agent.name} er ikke klar. Test agenten og prøv igjen.`);
     if (command.native) {
       return runNativeTurn(command, run.thread.worktreePath ?? run.project.path, run.thread, modelId,
-        this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams, this.options.mcpServers?.(run.thread.id));
+        this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams, this.allServers(run.thread));
     }
     return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
   }
@@ -408,7 +426,7 @@ export class TurnRunner {
   }
 
   private async externalTurn(
-    run: Run, pi: boolean, command: Pick<AcpClientOptions, "command" | "args" | "env">,
+    run: Run, pi: boolean, command: AgentCommand,
     modelId: string | null, prompt: string, streams: ItemStreams,
   ): Promise<Usage> {
     const { thread } = run;
@@ -422,8 +440,8 @@ export class TurnRunner {
         outputTokens: tokenCount(reported.outputTokens ?? reported.output_tokens ?? reported.output),
       };
     };
-    const mcpServers = this.options.mcpServers?.(thread.id) ?? [];
-    const client = new AcpClient({
+    const mcpServers = pi ? this.allServers(thread) : [];
+    const createClient = () => new AcpClient({
       ...command, cwd, signal,
       ...(pi && mcpServers.length && { env: { ...command.env, AGENTIC_CODE_PI_MCP_SERVERS: JSON.stringify(mcpServers) } }),
       ...(pi && { args: [...command.args ?? [], "--no-session",
@@ -476,6 +494,7 @@ export class TurnRunner {
         return choice === "allow" ? allow : choice === "deny" ? reject() : null;
       },
     }, pi ? "pi" : "acp");
+    let client = createClient();
     try {
       if (pi) {
         const message = this.turnPrompt(run, this.withAttachmentPaths(run, prompt));
@@ -522,15 +541,24 @@ export class TurnRunner {
         });
         if (failure) throw failure;
       } else {
-        const peer = await client.initialize();
-        const canUseHttp = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.http === true;
-        const canUseSse = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities)?.sse === true;
-        const compatibleServers = mcpServers.flatMap((server): AcpMcpServer[] => {
-          if (!("type" in server) || (server.type === "http" ? canUseHttp : canUseSse)) return [server];
-          const bridge = localBridgeStdio(server);
-          return bridge ? [bridge] : [];
-        });
-        const session = await client.newSession(cwd, compatibleServers);
+        let peer = await client.initialize();
+        const capabilities = asRecord(asRecord(peer.agentCapabilities)?.mcpCapabilities);
+        const { builtIn, servers } = await this.sessionServers(run, capabilities, command.env);
+        let session;
+        try {
+          session = await client.newSession(cwd, [...builtIn, ...servers]);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!servers.length || client.signal.aborted && client.signal.reason?.kind === "auth") throw error;
+          const reported = error instanceof AcpFailure ? error.mcpServerNames : undefined;
+          const names = (reported?.length ? reported : servers.map(server => server.name)).map(name => `«${name}»`).join(", ");
+          this.notice(run, "warning", `Kunne ikke starte økten med følgende MCP-servere: ${names}. Prøver igjen uten de konfigurerte serverne.`);
+          await client.close();
+          signal.throwIfAborted();
+          client = createClient();
+          peer = await client.initialize();
+          session = await client.newSession(cwd, builtIn);
+        }
         const model = findSessionConfig(session, "model");
         const currentModel = model?.currentValue ?? asRecord(session.models)?.currentModelId;
         if (modelId && modelId !== currentModel) await client.setModel(modelId, textValue(model?.id) || undefined);
@@ -558,6 +586,32 @@ export class TurnRunner {
     } finally {
       await client.close();
     }
+  }
+
+  private allServers(thread: Thread) {
+    const bridge = this.options.bridgeServer?.(thread.id);
+    return [...(bridge ? [bridge] : []), ...this.options.mcpServers?.(thread.id) ?? []];
+  }
+
+  private async sessionServers(run: Run, capabilities?: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
+    const supports = (server: AcpMcpServer) => !("type" in server) || capabilities?.[server.type] === true;
+    const bridge = this.options.bridgeServer?.(run.thread.id);
+    const transport = bridge && (supports(bridge) ? bridge : localBridgeStdio(bridge));
+    const builtIn = transport ? [transport] : [];
+    const configured = this.options.mcpServers?.(run.thread.id) ?? [];
+    const servers: AcpMcpServer[] = [];
+    for (const server of configured.filter(supports)) {
+      if ("command" in server) {
+        const environment = { ...env, ...Object.fromEntries(server.env.map(({ name, value }) => [name, value])) };
+        const [command] = await findCommands([server.command], environment);
+        if (!command) {
+          this.notice(run, "warning", `Fant ikke kommandoen for MCP-serveren «${server.name}». Økten fortsetter uten denne serveren.`);
+          continue;
+        }
+        servers.push({ ...server, command });
+      } else servers.push(server);
+    }
+    return { builtIn, servers };
   }
 
   private requestApproval(run: Run, title: string, detail?: string): Promise<Decision | null> {

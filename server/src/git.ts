@@ -16,9 +16,10 @@ export class GitConflictError extends Error {}
 
 type GitError = NodeJS.ErrnoException & { stdout?: string; stderr?: string };
 
-export async function git(cwd: string, args: string[], options: { env?: NodeJS.ProcessEnv; timeout?: number } = {}): Promise<string> {
+export async function git(cwd: string, args: string[], options: { env?: NodeJS.ProcessEnv; timeout?: number; signal?: AbortSignal } = {}): Promise<string> {
   const { stdout } = await execFileAsync("git", args, {
     cwd,
+    signal: options.signal,
     timeout: options.timeout ?? 10_000,
     maxBuffer: 4 * 1024 * 1024,
     env: { ...process.env, LC_ALL: "C", GIT_TERMINAL_PROMPT: "0", ...options.env },

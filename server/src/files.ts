@@ -2,6 +2,7 @@ import { constants } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, extname, isAbsolute, join, sep, win32 } from "node:path";
 import type { WorkspaceEntry, WorkspaceFile } from "../../shared/protocol.ts";
+import { git } from "./git.ts";
 import { AppError } from "./store-types.ts";
 
 const excluded = new Set([".git", "node_modules", ".hg", ".svn"]);
@@ -64,7 +65,7 @@ async function readDirectory(root: string, path: string) {
   }
 }
 
-async function* walk(root: string, relative: string, depth: number) {
+async function* walk(root: string, relative: string, depth: number, signal?: AbortSignal) {
   const queue = [{ relative, depth }];
   let visited = 0;
   let cursor = 0;
@@ -75,6 +76,7 @@ async function* walk(root: string, relative: string, depth: number) {
       return [];
     });
     for (const entry of entries) {
+      signal?.throwIfAborted();
       if (++visited > maxVisited) return;
       const path = current.relative ? `${current.relative}/${entry.name}` : entry.name;
       const resolved = await resolvePath(root, path).catch(() => undefined);
@@ -114,11 +116,34 @@ function score(path: string, query: string): number {
   return 2 + offset - start - query.length;
 }
 
-export async function searchWorkspaceFiles(cwd: string, query: string): Promise<WorkspaceEntry[]> {
+export async function searchWorkspaceFiles(cwd: string, query: string, signal?: AbortSignal): Promise<WorkspaceEntry[]> {
   const root = await realpath(cwd).catch(() => { throw missing(); });
   const needle = query.toLocaleLowerCase("nb");
+  const output = await git(root, ["ls-files", "-co", "--exclude-standard", "-z", "--", "."], { signal }).catch(error => {
+    if (/not a git repository/.test(error.stderr ?? "")) return undefined;
+    throw error;
+  });
+  if (output !== undefined) {
+    const paths = [...new Set(output.split("\0").filter(Boolean))].map(path => ({ path, value: score(path.toLowerCase(), needle) }))
+      .filter(({ value }) => Number.isFinite(value))
+      .sort((a, b) => a.value - b.value || a.path.length - b.path.length || a.path.localeCompare(b.path, "nb"));
+    const result: WorkspaceEntry[] = [];
+    for (let i = 0; i < paths.length && result.length < 100; i += 32) {
+      signal?.throwIfAborted();
+      const entries = await Promise.all(paths.slice(i, i + 32).map(async ({ path }) => {
+        const resolved = await resolvePath(root, path).catch(() => undefined);
+        if (!resolved?.info.isFile()) return;
+        const { size, mtimeMs } = resolved.info;
+        const extension = extname(path).toLowerCase();
+        if (size > 16 * 1024 ** 2 && (binaryTypes.has(extension) || imageTypes.has(extension))) return;
+        return { name: basename(path), relativePath: path, kind: "file", size, mtime: mtimeMs } satisfies WorkspaceEntry;
+      }));
+      for (const entry of entries) if (entry && result.length < 100) result.push(entry);
+    }
+    return result;
+  }
   const matches = [];
-  for await (const entry of walk(root, "", 18)) {
+  for await (const entry of walk(root, "", 18, signal)) {
     if (entry.kind !== "file") continue;
     const value = score(entry.relativePath.toLocaleLowerCase("nb"), needle);
     if (Number.isFinite(value)) matches.push({ entry, value });

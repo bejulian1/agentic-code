@@ -73,22 +73,35 @@ export class McpServers {
     }
     if (record.transport === "stdio") {
       delete record.url;
-      headers = {};
-      keepHeaders = [];
+      headers = Object.fromEntries(record.headers.map(name => [name, null]));
     } else {
       delete record.command;
       delete record.args;
-      env = {};
-      keepEnv = [];
+      env = Object.fromEntries(record.env.map(name => [name, null]));
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
       for (const [field, entries, keep] of [["env", env, keepEnv], ["headers", headers, keepHeaders]] as const) {
         if (entries === undefined && keep === undefined) continue;
-        const kept = record[field].filter(name => keep?.includes(name) && !Object.hasOwn(entries ?? {}, name));
-        for (const name of record[field]) if (!kept.includes(name)) this.secrets.remove(secretKey(record.id, field, name));
-        record[field] = [...kept, ...Object.keys(entries ?? {})];
-        for (const [name, value] of Object.entries(entries ?? {})) this.secrets.put(secretKey(record.id, field, name), value, true);
+        const names = new Set(record[field]);
+        if (keep) {
+          for (const name of names) if (!keep.includes(name)) {
+            this.secrets.remove(secretKey(record.id, field, name));
+            names.delete(name);
+          }
+        }
+        for (const [name, value] of Object.entries(entries ?? {})) {
+          const key = secretKey(record.id, field, name);
+          if (value === null) {
+            this.secrets.remove(key);
+            names.delete(name);
+          } else {
+            this.secrets.put(key, value, true);
+            names.add(name);
+          }
+        }
+        if (names.size > 128) throw new AppError(400, "invalid_mcp", "For mange MCP-verdier.");
+        record[field] = [...names];
       }
       this.db.prepare(`INSERT INTO mcp_servers VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, config_json = excluded.config_json`)
@@ -124,7 +137,7 @@ export class McpServers {
 
   private command(record: Stored, cwd?: string): string {
     const command = record.command!;
-    return cwd && !isAbsolute(command) && /^\.{1,2}[\\/]/.test(command) ? resolve(cwd, command) : command;
+    return cwd && !isAbsolute(command) && !command.startsWith("~/") && /[\\/]/.test(command) ? resolve(cwd, command) : command;
   }
 
   async test(id: string, projectPath: (id: string) => string) {
