@@ -1,3 +1,4 @@
+import { shortcutHint } from "../lib/keybindings.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
@@ -5,7 +6,7 @@ import {
 import {
   AlarmClockOff, ArchiveRestore, Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, CircleCheck, CircleDot, Clock3,
   Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, ListTree, Pencil, Pin, PinOff, Plus, Search,
-  Settings, SquarePen, SquareTerminal, Sunrise, Trash2, X,
+  Settings, SquarePen, SquareTerminal, Trash2, X,
 } from "lucide-react";
 import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
@@ -414,6 +415,14 @@ function useWorkingSince(threads: readonly Thread[]) {
   return map;
 }
 
+function snoozeDuration(minutes: number) {
+  if (minutes === 1440) return "ett døgn";
+  if (minutes === 60) return "én time";
+  if (minutes % 1440 === 0) return `${minutes / 1440} døgn`;
+  if (minutes % 60 === 0) return `${minutes / 60} timer`;
+  return `${minutes} minutter`;
+}
+
 export function Sidebar({
   open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
   onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false,
@@ -437,6 +446,8 @@ export function Sidebar({
   const [threadMenu, setThreadMenu] = useState<{ thread: Thread; point: { x: number; y: number }; trigger: HTMLElement } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
+  const paletteKeys = shortcutHint("palette", settings.keybindings);
   const groupByProject = settings.sidebarGroupByProject;
   const separateWorking = settings.sidebarSeparateWorking;
   const visibleProjects = projects.filter(({ archived }) => !archived)
@@ -490,21 +501,6 @@ export function Sidebar({
       if (restoreFocus.current) toggle?.focus({ preventScroll: true });
     };
   }, [narrow, open]);
-
-  useEffect(() => {
-    function handleSearch(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.repeat || event.isComposing || !(event.ctrlKey || event.metaKey)
-        || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k") return;
-      event.preventDefault();
-      if (narrow && open) {
-        restoreFocus.current = false;
-        onClose();
-      }
-      onOpenCommandPalette();
-    }
-    document.addEventListener("keydown", handleSearch);
-    return () => document.removeEventListener("keydown", handleSearch);
-  }, [narrow, onClose, onOpenCommandPalette, open]);
 
   function act(action: () => void, keepFocus = true) {
     if (narrow) {
@@ -567,10 +563,9 @@ export function Sidebar({
           ? { label: "Flytt tilbake til innboks", icon: <ArchiveRestore size={14} />, onSelect: () => patch(thread, { archived: false }) }
           : { label: "Merk som ferdig", icon: <Check size={14} />, onSelect: () => patch(thread, { archived: true, unread: false }) },
         ...(snoozed ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
-          : thread.archived || isWorking(thread) ? [] : [
-            { label: "Slumre 1 time", icon: <Clock3 size={14} />, onSelect: () => snooze(thread, Date.now() + 60 * 60 * 1000) },
-            { label: "Slumre til i morgen", icon: <Sunrise size={14} />, onSelect: () => snooze(thread, tomorrowMorning()) },
-          ]),
+          : thread.archived || isWorking(thread) ? [] : (settings.snoozePresets ?? [60, 240, 1440]).slice().sort((a, b) => a - b)
+            .map(minutes => ({ label: `Slumre i ${snoozeDuration(minutes)}`, icon: <Clock3 size={14} />,
+              onSelect: () => snooze(thread, Date.now() + minutes * 60_000) }))),
       ],
       [
         { label: "Gi nytt navn", icon: <Pencil size={14} />, onSelect: () => setRenamingId(thread.id) },
@@ -592,7 +587,7 @@ export function Sidebar({
       agent={agentById.get(thread.agentId)} selected={thread.id === threadId} hideProject={hideProject}
       status={threadStatus(thread, now, since.get(thread.id))} onSelect={() => openThread(thread)}
       onSettle={() => patch(thread, { archived: true, unread: false })}
-      onSnooze={isWorking(thread) ? undefined : () => snooze(thread, Date.now() + 60 * 60 * 1000)}
+      onSnooze={isWorking(thread) ? undefined : () => snooze(thread, Date.now() + (settings.snoozePresets?.[0] ?? 60) * 60_000)}
       onOpenMenu={openMenu(thread)} menuOpen={threadMenu?.thread.id === thread.id} renaming={renamingId === thread.id}
       onRename={rename(thread)} />;
   }
@@ -646,7 +641,7 @@ export function Sidebar({
         </span>
         <span id="workspace-sidebar-title" className="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold tracking-tight">Agentic Code</span>
         <div role="group" aria-label="Snarveier" className="flex shrink-0 items-center">
-          <button type="button" className={quietButton} title="Ny tråd (Alt+N)" aria-label="Ny tråd" aria-keyshortcuts="Alt+N"
+          <button type="button" className={quietButton} title={newThreadKeys.label ? `Ny tråd (${newThreadKeys.label})` : "Ny tråd"} aria-label="Ny tråd" aria-keyshortcuts={newThreadKeys.aria}
             onClick={() => act(() => { newThread(filterProject?.id); onNavigate(); }, false)}><SquarePen size={14} aria-hidden="true" /></button>
           <button type="button" className={quietButton} title="Nytt prosjekt" aria-label="Nytt prosjekt"
             onClick={() => act(onAddProject, false)}><FolderPlus size={14} aria-hidden="true" /></button>
@@ -669,8 +664,8 @@ export function Sidebar({
               }}
               className="h-full min-w-0 flex-1 bg-transparent text-[0.8125rem] text-foreground placeholder:text-muted focus:outline-none [&::-webkit-search-cancel-button]:hidden" />
             <button type="button" onClick={() => act(onOpenCommandPalette, false)} tabIndex={-1}
-              title="Hurtigsøk (Ctrl+K)" aria-keyshortcuts="Control+k Meta+k"
-              className="shrink-0 rounded bg-hover px-1 font-sans text-[0.625rem] leading-4 text-faint hover:text-foreground">Ctrl K</button>
+              title={paletteKeys.label ? `Kommandopalett (${paletteKeys.label})` : "Kommandopalett"} aria-label="Kommandopalett" aria-keyshortcuts={paletteKeys.aria}
+              className="shrink-0 rounded bg-hover px-1 font-sans text-[0.625rem] leading-4 text-faint hover:text-foreground">{paletteKeys.label || "Åpne"}</button>
           </label>
         </div>
         <div className="flex items-center gap-0.5">

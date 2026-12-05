@@ -2,6 +2,7 @@ import type { Project, Thread, WsServerEvent } from "../../../shared/protocol.ts
 import { readUpload } from "../attachments.ts";
 import { checkpointDiff, publicCheckpoint, releaseCheckpoint, restoreCheckpoint } from "../checkpoints.ts";
 import { removeGitWorktree } from "../git.ts";
+import type { Subagents } from "../subagents.ts";
 import type { TurnRunner } from "../runner.ts";
 import { AppError, getProject, getThread, type NewThread } from "../store-types.ts";
 import type { PlatformContext } from "./platform-routes.ts";
@@ -9,6 +10,7 @@ import { fields, invalid, string } from "./settings-patch.ts";
 
 interface Context extends PlatformContext {
   runner: TurnRunner;
+  subagents: Subagents;
   createThread: (input: NewThread, project: Project, base?: string) => Promise<Thread>;
   broadcastThread: (id: string, event: WsServerEvent) => void;
 }
@@ -27,6 +29,17 @@ export async function handleThreadPowerRoute(ctx: Context): Promise<boolean> {
     if (archived !== null && archived !== "true" && archived !== "false") invalid("Velg om søket skal vise arkiverte tråder.");
     if (projectId !== null) getProject(store, projectId);
     response(store.searchThreads(query, { projectId: projectId ?? undefined, archived: archived === null ? undefined : archived === "true", tag: tag ?? undefined }));
+    return true;
+  }
+
+  const delegation = /^\/api\/threads\/([^/]+)\/(children|details|delegate)$/.exec(path);
+  if (delegation) {
+    const id = decodeURIComponent(delegation[1]);
+    const operation = delegation[2];
+    if (operation === "delegate" && req.method === "POST") response(await ctx.subagents.delegate(id, await body()), 201);
+    else if (operation === "children" && req.method === "GET") response(ctx.subagents.children(id));
+    else if (operation === "details" && req.method === "GET") response(ctx.subagents.details(id));
+    else return false;
     return true;
   }
 

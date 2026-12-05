@@ -2,7 +2,7 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { terminateProcess } from "./agents/child-process.ts";
 import { asRecord } from "./store-types.ts";
-import type { AgentModelOption } from "../../shared/protocol.ts";
+import { REASONING_EFFORTS, type AgentModelOption, type ReasoningEffort } from "../../shared/protocol.ts";
 
 type Fields = Record<string, unknown>;
 export type AcpMcpServer =
@@ -239,13 +239,17 @@ export class AcpClient {
   }
 
   async setModel(modelId: string, configurationId?: string): Promise<void> {
-    if (configurationId) await this.call("session/set_config_option", { sessionId: this.sessionId, configId: configurationId, value: modelId });
+    if (configurationId) await this.setConfigOption(configurationId, modelId);
     else await this.call("session/set_model", { sessionId: this.sessionId, modelId });
   }
 
   async setMode(modeId: string, configurationId?: string): Promise<void> {
-    if (configurationId) await this.call("session/set_config_option", { sessionId: this.sessionId, configId: configurationId, value: modeId });
+    if (configurationId) await this.setConfigOption(configurationId, modeId);
     else await this.call("session/set_mode", { sessionId: this.sessionId, modeId });
+  }
+
+  async setConfigOption(configId: string, value: string): Promise<void> {
+    await this.call("session/set_config_option", { sessionId: this.sessionId, configId, value });
   }
 
   prompt(input: string | Fields[]): Promise<Fields> {
@@ -427,6 +431,17 @@ export function modelsFromSession(session: Fields): AgentModelOption[] {
 export function findSessionConfig(session: Fields, category: string): Fields | undefined {
   const options = session.configOptions;
   if (Array.isArray(options)) return options.map(asRecord).find((option) => option?.category === category && option.type === "select");
+}
+
+export function sessionReasoningOptions(session: Fields) {
+  const config = findSessionConfig(session, "thought_level") ?? findSessionConfig(session, "reasoning_effort");
+  if (typeof config?.id !== "string" || !Array.isArray(config.options)) return;
+  const values = config.options.flatMap(entry => {
+    const option = asRecord(entry);
+    return Array.isArray(option?.options) ? option.options.map(asRecord) : [option];
+  }).map(option => option?.value);
+  return { id: config.id, value: config.currentValue,
+    efforts: REASONING_EFFORTS.filter((effort: ReasoningEffort) => values.includes(effort)) };
 }
 
 export function modelsFromPi(response: Fields): AgentModelOption[] {

@@ -1,3 +1,4 @@
+import { shortcutHint } from "../lib/keybindings.ts";
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelLeft, PanelRight,
@@ -94,6 +95,7 @@ export function TopBar({
   const [moreOpen, setMoreOpen, moreRoot, moreTrigger] = useMenu();
   const [addOpen, setAddOpen, addRoot, addTrigger] = useMenu();
   const host = gitStatus?.gitHost;
+  const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
   const dirtyCount = gitStatus
     ? new Set([...gitStatus.staged, ...gitStatus.unstaged, ...gitStatus.untracked]).size : 0;
   const firstPrompt = timeline.find((item) => item.type === "user");
@@ -129,7 +131,7 @@ export function TopBar({
         icon={<><Plus size={16} aria-hidden="true" /><ChevronDown size={11} aria-hidden="true" className="opacity-70" /></>}>
         {onNewThread && <MenuAction onClick={() => run(setAddOpen, addTrigger, onNewThread)}>
           <SquarePen size={14} aria-hidden="true" /> <span className="flex-1">Ny tråd</span>
-          <kbd className="font-sans text-[0.6875rem] text-faint">Alt+N</kbd>
+          {newThreadKeys.label && <kbd className="font-sans text-[0.6875rem] text-faint">{newThreadKeys.label}</kbd>}
         </MenuAction>}
         {!!project?.actions.length && (
           <div role="group" aria-label="Prosjekthandlinger" className="mt-1 border-t border-border pt-1">

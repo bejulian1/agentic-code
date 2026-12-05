@@ -6,7 +6,8 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import metadata from "../../package.json" with { type: "json" };
-import { ANTIGRAVITY_API_KEY, type ApiError, type Project, type WsServerEvent } from "../../shared/protocol.ts";
+import { worktreeBranchName } from "../../shared/worktrees.ts";
+import { ANTIGRAVITY_API_KEY, type ApiError, type Project, type Thread, type WsServerEvent } from "../../shared/protocol.ts";
 import { AntigravityRuntime } from "./agents/antigravity.ts";
 import { AuthSessions } from "./agents/auth-sessions.ts";
 import { AgentRegistry } from "./agents.ts";
@@ -14,10 +15,11 @@ import { AppStore } from "./db.ts";
 import { createGitWorktree, GitConflictError, GitInputError, removeGitWorktree } from "./git.ts";
 import { handlePlatformRoute } from "./http/platform-routes.ts";
 import { handleThreadPowerRoute } from "./http/thread-power-routes.ts";
-import { handleProjectsAndGitRoute } from "./http/projects-git-routes.ts";
+import { handleProjectsAndGitRoute, runProjectAction } from "./http/projects-git-routes.ts";
 import { handleStorageRoute } from "./http/storage-routes.ts";
 import { handleThreadsAndAgentsRoute } from "./http/threads-agents-routes.ts";
 import { McpBridge } from "./mcp-bridge.ts";
+import { Subagents } from "./subagents.ts";
 import { TurnRunner } from "./runner.ts";
 import { AppError, type NewThread } from "./store-types.ts";
 import { Terminals } from "./terminal.ts";
@@ -129,6 +131,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
     broadcastThread: (id, event) => hub.broadcastThread(id, event),
     attachments: store.attachments,
     saveCheckpoint: checkpoint => store.saveCheckpoint(checkpoint),
+    releaseMcp: id => mcpBridge.revokeToken(id),
     mcpServers: id => {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("HTTP-serveren lytter ikke.");
@@ -136,11 +139,10 @@ export function createAppServer(options: ServerOptions | string = {}) {
       const thread = store.getThread(id);
       if (!thread) return [];
       const project = store.getProject(thread.projectId);
-      const configured = project ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
+      const configured = project && !thread.planMode ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
       return [mcpBridge.serverForThread(id, `http://${hostname}:${address.port}`), ...configured];
     },
   });
-  const mcpBridge = new McpBridge(store, runner);
   const hub = new WebSocketHub(server, store, runner, terminals);
   const broadcast = (event: WsServerEvent) => {
     if (event.type === "thread.deleted") {
@@ -153,12 +155,20 @@ export function createAppServer(options: ServerOptions | string = {}) {
   const auth = new AuthSessions(agents, () => store.getSettings().enabledAgents, agent => hub.broadcastGlobal({ type: "agent.updated", agent }));
   const creatingWorktrees = new Map<string, number>();
   async function createThread(input: NewThread, project: Project, base?: string) {
+    if (runner.isProjectLocked(project.id)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");
     if (input.workspaceMode !== "worktree") return store.createThread(input);
     creatingWorktrees.set(project.id, (creatingWorktrees.get(project.id) ?? 0) + 1);
     try {
-      const { path, branch } = await createGitWorktree(base ?? project.path, input.branch ?? (store.getSettings().worktreePrefix ?? "ac/") + randomUUID());
+      const settings = store.getSettings();
+      const name = input.branch ?? worktreeBranchName(settings.worktreePrefix ?? "ac/", input.title ?? "Tråd",
+        randomUUID().slice(0, 8), settings.branchNamingTemplate);
+      const { path, branch } = await createGitWorktree(base ?? project.path, name);
       let thread;
       try {
+        if (settings.worktreeSetupScript?.trim()) {
+          const result = await runProjectAction({ id: "worktree-setup", name: "Oppsettsskript", command: settings.worktreeSetupScript }, path);
+          if (result.exitCode !== 0) throw new AppError(409, "worktree_setup_failed", `Oppsettsskriptet avsluttet med kode ${result.exitCode}.`);
+        }
         thread = store.createThread({ ...input, branch, worktreePath: path });
       } catch (error) {
         await removeGitWorktree(project.path, path, true).catch(() => {});
@@ -177,6 +187,40 @@ export function createAppServer(options: ServerOptions | string = {}) {
       else creatingWorktrees.delete(project.id);
     }
   }
+
+  async function pruneWorktree(thread: Thread) {
+    const path = thread.worktreePath;
+    if (!path || !store.getSettings().worktreeAutoPrune || creatingWorktrees.has(thread.projectId)) return;
+    const project = store.getProject(thread.projectId);
+    if (!project) return;
+    await runner.withIdleProject(project.id, async () => {
+      if (store.listThreads(project.id).some(other => other.worktreePath === path)) return;
+      if (terminals.list().some(session => session.cwd === path && !session.exited)) return;
+      await removeGitWorktree(project.path, path);
+      await terminals.removeWhere(session => session.cwd === path);
+      broadcast({ type: "git.changed", projectId: project.id });
+    }).catch(() => undefined);
+  }
+
+  function settleInactiveThreads() {
+    const days = store.getSettings().sidebarAutoSettleDays;
+    if (!days) return;
+    const now = Date.now();
+    for (const thread of store.listThreads()) {
+      if (thread.archived || thread.pinned || thread.unread || thread.running || thread.awaitingApproval
+        || (thread.snoozedUntil ?? 0) > now || now - thread.updatedAt < days * 86_400_000) continue;
+      const updated = store.updateThread(thread.id, { archived: true });
+      if (updated) broadcast({ type: "thread.updated", thread: updated });
+    }
+  }
+
+  const subagents = new Subagents(store, runner, agents, createThread, broadcast, hub.broadcastThread,
+    () => console.warn("Kunne ikke oppdatere en delegert oppgave."));
+  const mcpBridge = new McpBridge(store, runner, subagents);
+  subagents.recover();
+  settleInactiveThreads();
+  const autoSettle = setInterval(settleInactiveThreads, 60_000);
+  autoSettle.unref();
 
   const root = resolve(webDistDir);
   let closing: Promise<void> | undefined;
@@ -232,12 +276,12 @@ export function createAppServer(options: ServerOptions | string = {}) {
           onWorktreeRemoved: path => terminals.removeWhere(session => session.cwd === path),
         })) return;
         if (await handlePlatformRoute({ ...ctx, agents, auth, terminals, runner, version, wsClients: hub.clientCount })) return;
-        if (await handleThreadPowerRoute({ ...ctx, runner, createThread, broadcastThread: hub.broadcastThread })) return;
+        if (await handleThreadPowerRoute({ ...ctx, runner, subagents, createThread, broadcastThread: hub.broadcastThread })) return;
         if (handleStorageRoute({ ...ctx, version, isRunning: id => {
           const thread = store.getThread(id);
           return runner.isRunning(id) || Boolean(thread && runner.isProjectLocked(thread.projectId));
         }, revokeToken: id => mcpBridge.revokeToken(id) })) return;
-        if (await handleThreadsAndAgentsRoute({ ...ctx, agents, auth, runner, mcpBridge, createThread, version })) return;
+        if (await handleThreadsAndAgentsRoute({ ...ctx, agents, auth, runner, mcpBridge, createThread, pruneWorktree, version })) return;
       } else if (!/^\/ws(?:\/|$)/.test(path)) {
         return await serveWeb(req, res, root, path);
       }
@@ -253,6 +297,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
   const closeHttp = server.close.bind(server);
   function close(callback?: (error?: Error) => void) {
     if (!closing) {
+      clearInterval(autoSettle);
       hub.close();
       const drained = new Promise<void>((resolve, reject) => closeHttp(error =>
         error && (error as NodeJS.ErrnoException).code !== "ERR_SERVER_NOT_RUNNING" ? reject(error) : resolve()));

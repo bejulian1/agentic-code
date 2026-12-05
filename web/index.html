@@ -8,17 +8,22 @@
     <title>Agentic Code</title>
     <script>
       try {
-        const mode = localStorage.getItem("agentic-code.theme");
-        if (mode === "dark" || mode === "light") document.documentElement.dataset.theme = mode;
+        const root = document.documentElement;
+        const saved = JSON.parse(localStorage.getItem("agentic-code.appearance"));
+        if (saved) {
+          for (const key of ["theme", "themePreset", "density", "fontSize", "chatWidth", "panelAnimations"]) {
+            if (typeof saved.attributes?.[key] === "string") root.dataset[key] = saved.attributes[key];
+          }
+          for (const key of ["--app-ui-font", "--app-mono-font", "--app-composer-font", "--custom-accent", "--custom-on-accent"]) {
+            if (typeof saved.properties?.[key] === "string") root.style.setProperty(key, saved.properties[key]);
+          }
+        } else {
+          const mode = localStorage.getItem("agentic-code.theme");
+          root.dataset.theme = ["system", "dark", "light"].includes(mode) ? mode : "dark";
+        }
       } catch {}
     </script>
-    <style>
-      :root { color-scheme: light; background: #fafafa; }
-      :root[data-theme="dark"] { color-scheme: dark; background: #0b0c0f; }
-      @media (prefers-color-scheme: dark) {
-        :root:not([data-theme="light"], .light) { color-scheme: dark; background: #0b0c0f; }
-      }
-    </style>
+
   </head>
   <body>
     <div id="root"></div>

@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import {
-  Bell, Bot, Database, FolderGit2, FolderKanban, GitBranch, Info, Keyboard, ListTree, MessageSquareText, Palette,
+  Archive, Bell, Bot, Database, FlaskConical, FileDiff, HeartPulse, Plug, FolderGit2, FolderKanban, GitBranch, Info, Keyboard, ListTree, MessageSquareText, Palette,
   Plus, Search, Settings2, Trash2, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
@@ -11,13 +11,20 @@ import type { AgentStatus, AppSettings, PermissionMode, Project, ReasoningEffort
 import { useDefaultPlanMode, writeDefaultPlanMode } from "../lib/device-prefs.ts";
 import { playChime, requestNotificationPermission } from "../lib/notify.ts";
 import {
-  DROPPED_SETTINGS_MESSAGE, EDITOR_OPTIONS, SETTINGS_GROUPS, SHORTCUTS, agentDisplayName, droppedSettingKeys,
-  normalizeSectionId, resolvePreferences, searchSettings, textMatches,
+  DROPPED_SETTINGS_MESSAGE, EDITOR_OPTIONS, SETTINGS_GROUPS, SETTINGS_SECTIONS, PREFERENCE_DEFAULTS, rankSettings, agentDisplayName, droppedSettingKeys,
+  normalizeSectionId, resolvePreferences, textMatches,
 } from "../lib/settings-compat.ts";
 import type {
-  Density, EditorId, ExtendedSettings, FontSize, SettingsPatch, SettingsSectionId,
+  EditorId, ExtendedSettings, SettingsPatch, SettingsSectionId,
 } from "../lib/settings-compat.ts";
-import { ProvidersSection } from "./ProviderSettings.tsx";
+import { AppearanceSettings } from "./AppearanceSettings.tsx";
+import { EditorBrandIcon } from "./BrandIcons.tsx";
+import { DiagnosticsSettings } from "./DiagnosticsSettings.tsx";
+import { KeybindingsSettings } from "./KeybindingsSettings.tsx";
+import { ThreadPreferences, ArchiveSettings } from "./ThreadPreferences.tsx";
+import { ToolsSettings } from "./ToolsSettings.tsx";
+import { APPEARANCE_DEFAULTS } from "../lib/themes.ts";
+import { ConfigInput, ProvidersSection } from "./ProviderSettings.tsx";
 import {
   BrandBadge, Disclosure, Highlight, PanelSegments, SettingRow, SettingsCard, SettingsSearchContext, SwitchRow,
   actionError, buttonClass, cardClass, detailClass, errorClass, inputClass, outlineButtonClass, primaryButtonClass,
@@ -32,10 +39,10 @@ if (import.meta.env) void import("../styles/t3-panels.css");
 export * from "./SettingsPrimitives.tsx";
 
 const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
-  general: Settings2, appearance: Palette, chat: MessageSquareText, shortcuts: Keyboard,
-  providers: Bot, threads: ListTree,
+  general: Settings2, appearance: Palette, chat: MessageSquareText, diffs: FileDiff, shortcuts: Keyboard,
+  providers: Bot, tools: Plug, threads: ListTree, archive: Archive,
   projects: FolderKanban, "source-control": GitBranch, worktrees: FolderGit2,
-  storage: Database, about: Info,
+  storage: Database, diagnostics: HeartPulse, labs: FlaskConical, about: Info,
 };
 
 const EFFORT_OPTIONS: readonly (readonly [ReasoningEffort, string])[] = [
@@ -57,6 +64,7 @@ export interface SettingsModalProps {
   initialAgentId?: string;
   /** Starts with this search, for example from the command palette. */
   initialQuery?: string;
+  initialSetting?: string;
   onClose: () => void;
   onUpdateSettings: (patch: SettingsPatch) => ActionResult;
   onProbeAgent: (agentId: string) => ActionResult;
@@ -88,7 +96,7 @@ function isTextEntry(target: EventTarget | null) {
 }
 
 function SettingsContent({
-  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialQuery = "",
+  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialQuery = "", initialSetting,
   onClose, onUpdateSettings, onProbeAgent, onAutoDetect, onOpenProjectSettings, onUpdateProject, onDataChanged,
   renderAgentIcon, renderGitHostIcon,
 }: Omit<SettingsModalProps, "open">) {
@@ -98,6 +106,9 @@ function SettingsContent({
   const [section, setSection] = useState<SettingsSectionId>(() =>
     initialAgentId && !initialTab ? "providers" : normalizeSectionId(initialTab));
   const [query, setQuery] = useState(initialQuery);
+  const [jump, setJump] = useState(initialSetting);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const contentRef = useRef<HTMLDivElement>(null);
   const [wizard, setWizard] = useState<{ agentId?: string } | null>(null);
   const [focusAgentId, setFocusAgentId] = useState(initialAgentId);
   const [showHosts, setShowHosts] = useState(false);
@@ -109,11 +120,29 @@ function SettingsContent({
   const navRef = useRef<HTMLElement>(null);
   const id = useId();
   const busy = pending !== null;
-  const results = searchSettings(query);
-  const visible = results.map(({ section: meta }) => meta.id);
-  const active: SettingsSectionId = query && results.length && !visible.includes(section) ? visible[0] : section;
-  const activeMeta = results.find(({ section: meta }) => meta.id === active)?.section
-    ?? searchSettings("").find(({ section: meta }) => meta.id === active)!.section;
+  const results = rankSettings(query);
+  const active = section;
+  const activeMeta = SETTINGS_SECTIONS.find(meta => meta.id === active)!;
+
+  useLayoutEffect(() => {
+    if (!jump) { if (contentRef.current) contentRef.current.scrollTop = 0; return; }
+    const target = [...(contentRef.current?.querySelectorAll<HTMLElement>("[data-setting]") ?? [])].find(row => row.dataset.setting === jump);
+    const node = target ?? contentRef.current;
+    if (!node) return;
+    node.classList.add("t3-setting-jump");
+    node.tabIndex = -1;
+    node.scrollIntoView({ block: "nearest" });
+    node.focus({ preventScroll: true });
+    const timer = setTimeout(() => node.classList.remove("t3-setting-jump"), 2200);
+    return () => { clearTimeout(timer); node.classList.remove("t3-setting-jump"); };
+  }, [active, jump]);
+
+  function openResult(result: (typeof results)[number]) {
+    setSection(result.section.id);
+    setJump(result.label === result.section.label ? undefined : result.label);
+    setQuery("");
+    if (result.section.id === "source-control") setShowHosts(true);
+  }
 
   async function run(key: string, action: () => ActionResult) {
     setPending(key);
@@ -144,6 +173,7 @@ function SettingsContent({
 
   function selectSection(next: SettingsSectionId) {
     setSection(next);
+    setJump(undefined);
     setError("");
   }
 
@@ -261,41 +291,16 @@ function SettingsContent({
                 }}><Bell size={14} aria-hidden="true" /> Spill av</button>
               </SettingRow>
             )}
+            <NumberPreference label="Automatisk ferdigstilling etter antall dager" detail="Verdien 0 slår av automatisk ferdigstilling."
+              value={settings.sidebarAutoSettleDays ?? 0} max={3650} disabled={busy}
+              onSave={sidebarAutoSettleDays => save({ sidebarAutoSettleDays })} />
             <SwitchRow label="Ferdigstill tråder automatisk" checked={preferences.autoSettleOnMerge} disabled={busy}
               detail="Arkiverer tråden når den tilknyttede pull- eller merge-forespørselen er slått sammen."
               onChange={(autoSettleOnMerge) => void save({ autoSettleOnMerge })} />
           </SettingsCard>
         </div>
       );
-      case "appearance": return (
-        <div className="t3-settings-stack">
-          <SettingsCard>
-            <SettingRow label="Tema" detail="Følg systemet, eller velg obsidian (mørkt) eller papir (lyst).">
-              <PanelSegments label="Tema" value={settings.theme} disabled={busy}
-                options={[["system", "System"], ["dark", "Mørkt"], ["light", "Lyst"]]}
-                onChange={(theme) => void save({ theme })} />
-            </SettingRow>
-            <SettingRow label="Tetthet" detail="Kompakt viser flere tråder og meldinger på skjermen.">
-              <PanelSegments<Density> label="Tetthet" value={preferences.density} disabled={busy}
-                options={[["compact", "Kompakt"], ["comfortable", "Komfortabel"]]}
-                onChange={(density) => void save({ density })} />
-            </SettingRow>
-            <SettingRow label="Skriftstørrelse" detail="Skalerer all tekst i appen.">
-              <PanelSegments<FontSize> label="Skriftstørrelse" value={preferences.fontSize} disabled={busy}
-                options={[["sm", "Liten"], ["md", "Normal"], ["lg", "Stor"]]}
-                onChange={(fontSize) => void save({ fontSize })} />
-            </SettingRow>
-            <SettingRow label="Komponiststil" detail="Høyden på skrivefeltet når det er tomt.">
-              <PanelSegments label="Komponiststil" value={settings.composerStyle} disabled={busy}
-                options={[["compact", "Kompakt"], ["roomy", "Romslig"]]}
-                onChange={(composerStyle) => void save({ composerStyle })} />
-            </SettingRow>
-            <SwitchRow label="Vis matematikk (LaTeX)" checked={preferences.renderMath} disabled={busy}
-              detail="Rendrer LaTeX-formler med KaTeX direkte i meldinger."
-              onChange={(renderMath) => void save({ renderMath })} />
-          </SettingsCard>
-        </div>
-      );
+      case "appearance": return <AppearanceSettings settings={settings} busy={busy} save={save} />;
       case "chat": return (
         <div className="t3-settings-stack">
           <SettingsCard>
@@ -310,26 +315,37 @@ function SettingsContent({
               detail={preferences.enterToSend ? "Enter sender, og Shift+Enter gir ny linje."
                 : "Ctrl/⌘+Enter sender, og Enter gir ny linje."}
               onChange={(enterToSend) => void save({ enterToSend })} />
+            <SwitchRow label="Vis tokenantall" detail="Vis samlet tokenbruk i tråden." checked={settings.showTokenCounts ?? false}
+              disabled={busy} onChange={showTokenCounts => void save({ showTokenCounts })} />
+            <ConfigInput label="Tittelinstruksjoner" value={settings.threadTitleInstructions ?? ""} disabled={busy}
+              detail="Bruk {title} for den foreslåtte tittelen og {project} for prosjektnavnet." placeholder="{project} · {title}"
+              onSave={threadTitleInstructions => save({ threadTitleInstructions })} />
+            <NumberPreference label="Automatisk komprimering" detail="Minutter uten aktivitet før eldre samtalekontekst forkortes. Verdien 0 slår av funksjonen."
+              value={settings.idleCompactionMinutes ?? 0} max={10_080} disabled={busy}
+              onSave={idleCompactionMinutes => save({ idleCompactionMinutes })} />
           </SettingsCard>
         </div>
       );
-      case "shortcuts": {
-        const matching = SHORTCUTS.filter(([label, keys]) => textMatches(`${label} ${keys}`, query));
-        const rows = matching.length ? matching : SHORTCUTS;
-        return (
-          <table className={`${cardClass} t3-shortcut-table`}>
-            <thead><tr><th scope="col">Handling</th><th scope="col">Snarvei</th></tr></thead>
-            <tbody>{rows.map(([label, keys]) => (
-              <tr key={label} data-match={textMatches(`${label} ${keys}`, query) || undefined}>
-                <th scope="row"><Highlight text={label} /></th>
-                <td>{keys.split(" eller ").map((key, index) => (
-                  <span key={key}>{index > 0 && " eller "}<kbd>{key}</kbd></span>
-                ))}</td>
-              </tr>
-            ))}</tbody>
-          </table>
-        );
-      }
+      case "shortcuts": return <KeybindingsSettings overrides={settings.keybindings} busy={busy} save={save} />;
+      case "diffs": return <SettingsCard title="Diff og gjennomgang">
+        <SettingRow label="Diffvisning">
+          <PanelSegments label="Diffvisning" value={settings.diffLayout ?? "stacked"} disabled={busy}
+            options={[["stacked", "Samlet"], ["split", "Side om side"]]} onChange={diffLayout => void save({ diffLayout })} />
+        </SettingRow>
+        <SwitchRow label="Linjebryting" detail="Vis hele linjen uten vannrett rulling." checked={settings.diffWordWrap ?? false}
+          disabled={busy} onChange={diffWordWrap => void save({ diffWordWrap })} />
+        <SwitchRow label="Skjul testfiler" detail="Skjul vanlige testfiler fra listen over endringer." checked={settings.diffHideTestFiles ?? false}
+          disabled={busy} onChange={diffHideTestFiles => void save({ diffHideTestFiles })} />
+      </SettingsCard>;
+      case "tools": return <ToolsSettings projects={projects ?? []} disabledSkills={settings.disabledSkills ?? []} />;
+      case "archive": return <ArchiveSettings projects={projects ?? []} threads={threads ?? []}
+        timestampFormat={settings.timestampFormat} onDataChanged={onDataChanged} />;
+      case "diagnostics": return <DiagnosticsSettings />;
+      case "labs": return <SettingsCard title="Eksperimenter">
+        <SwitchRow label="Tråddetaljer" detail="Vis sjekkpunkter, underagenter og tokenbruk for den aktive tråden."
+          checked={settings.labs?.threadDetails ?? false} disabled={busy}
+          onChange={threadDetails => void save({ labs: { ...settings.labs, threadDetails } })} />
+      </SettingsCard>;
       case "providers": return (
         <ProvidersSection key={focusAgentId ?? ""} settings={settings} agents={agents} busy={busy} initialAgentId={focusAgentId}
           save={save} run={run}
@@ -355,6 +371,7 @@ function SettingsContent({
               </select>
             </SettingRow>
           </SettingsCard>
+          <ThreadPreferences settings={settings} busy={busy} save={save} />
         </div>
       );
       case "projects": return (
@@ -364,9 +381,16 @@ function SettingsContent({
       case "source-control": return (
         <div className="t3-settings-stack">
           <SettingsCard>
-            <SettingRow label="Standard editor" detail="Brukes av «Åpne i editor» i Git-panelet og arbeidsområdet.">
-              <PanelSegments<EditorId> label="Standard editor" options={EDITOR_OPTIONS} value={preferences.defaultEditor}
-                disabled={busy} onChange={(defaultEditor) => void save({ defaultEditor })} />
+            <SettingRow label="Standard editor" detail="Brukes av «Åpne i editor» i arbeidsområdet.">
+              <EditorBrandIcon editor={preferences.defaultEditor} />
+              <select aria-label="Standard editor" value={preferences.defaultEditor} disabled={busy} className={selectClass}
+                onChange={event => void save({ defaultEditor: event.target.value as EditorId })}>
+                {EDITOR_OPTIONS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            </SettingRow>
+            <SettingRow label="Standard flettemetode">
+              <PanelSegments label="Standard flettemetode" value={settings.mergeMethod ?? "merge"} disabled={busy}
+                options={[["merge", "Flett"], ["squash", "Slå sammen commits"], ["rebase", "Rebase"]]} onChange={mergeMethod => void save({ mergeMethod })} />
             </SettingRow>
           </SettingsCard>
           <SettingsCard title="Git-leverandører">
@@ -387,7 +411,21 @@ function SettingsContent({
           </SettingsCard>
         </div>
       );
-      case "worktrees": return <WorktreesSection preferences={preferences} save={save} />;
+      case "worktrees": return <div className="t3-settings-stack">
+        <WorktreesSection preferences={preferences} save={save} />
+        <SettingsCard title="Opprettelse og opprydding">
+          <ConfigInput label="Mal for grennavn" detail="Bruk {prefix}, {title} og {id} i malen." value={settings.branchNamingTemplate ?? ""}
+            placeholder="{prefix}{title}-{id}" disabled={busy}
+            onSave={branchNamingTemplate => save({ branchNamingTemplate })} />
+          <SwitchRow label="Automatisk opprydding" detail="Fjern ubrukte, rene arbeidstrær når siste tilknyttede tråd slettes."
+            checked={settings.worktreeAutoPrune ?? false} disabled={busy} onChange={worktreeAutoPrune => void save({ worktreeAutoPrune })} />
+          <SettingRow label="Oppsettsskript" detail="Kjøres i mappen når et nytt arbeidstre opprettes." stacked>
+            <textarea key={settings.worktreeSetupScript} className={`${inputClass} min-h-24 w-full font-mono`} aria-label="Oppsettsskript"
+              defaultValue={settings.worktreeSetupScript} disabled={busy}
+              onBlur={event => { if (event.target.value !== (settings.worktreeSetupScript ?? "")) void save({ worktreeSetupScript: event.target.value }); }} />
+          </SettingRow>
+        </SettingsCard>
+      </div>;
       case "storage": return <StorageSection settings={settings} projects={projects} threads={threads} onDataChanged={onDataChanged} />;
       case "about": return (
         <AboutSection appVersion={appVersion} agents={agents} busy={busy} onAutoDetect={onAutoDetect} run={run}
@@ -413,66 +451,77 @@ function SettingsContent({
               aria-controls={`${id}-content`}
               onChange={(event) => setQuery(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === "Escape") {
+                if (event.key === "Enter" && results.length) { event.preventDefault(); openResult(results[0]); }
+                if (event.key === "ArrowDown") {
                   event.preventDefault();
-                  if (query) setQuery(""); else onClose();
-                } else if (event.key === "Enter" || event.key === "ArrowDown") {
-                  event.preventDefault();
-                  if (results.length) {
-                    setSection(results[0].section.id);
-                    navRef.current?.querySelector<HTMLButtonElement>("[data-settings-nav]")?.focus();
-                  }
+                  navRef.current?.querySelector<HTMLButtonElement>("[data-settings-nav]")?.focus();
                 }
               }} />
-            <kbd aria-hidden="true">/</kbd>
+            {query ? <button type="button" className="t3-icon-button t3-clear-settings-search" aria-label="Tøm søk" onClick={() => {
+              setQuery(""); searchRef.current?.focus();
+            }}><X size={14} /></button> : <kbd aria-hidden="true">/</kbd>}
           </div>
-          {SETTINGS_GROUPS.map((group) => {
-            const items = results.filter(({ section: meta }) => meta.group === group);
-            if (!items.length) return null;
-            return (
-              <div key={group} role="group" aria-labelledby={`${id}-group-${group}`} className="t3-settings-group">
-                <p id={`${id}-group-${group}`} className="t3-settings-group-label">{group}</p>
-                <ul>
-                  {items.map(({ section: meta, matches }) => {
-                    const Icon = SECTION_ICONS[meta.id];
-                    return (
-                      <li key={meta.id}>
-                        <button type="button" className="t3-settings-tab" data-settings-nav=""
-                          aria-current={meta.id === active ? "page" : undefined}
-                          data-modal-initial={meta.id === active ? "" : undefined}
-                          onClick={() => selectSection(meta.id)} onKeyDown={navKey}>
-                          <Icon size={16} aria-hidden="true" />
-                          <span><Highlight text={meta.label} /></span>
-                          {query && matches.length > 0 && <span className="t3-nav-count" aria-label={`${matches.length} treff`}>{matches.length}</span>}
-                        </button>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            );
-          })}
-          {!results.length && <p className="t3-muted t3-settings-empty" role="status">Ingen treff for «{query.trim()}».</p>}
+          {query.trim() ? <ul className="t3-settings-search-results" aria-label="Søketreff">
+            {results.map(result => <li key={`${result.section.id}/${result.label}`}>
+              <button type="button" data-settings-nav="" className="t3-settings-search-result" onClick={() => openResult(result)}
+                onKeyDown={event => {
+                  const buttons = [...(navRef.current?.querySelectorAll<HTMLButtonElement>("[data-settings-nav]") ?? [])];
+                  const position = buttons.indexOf(event.currentTarget);
+                  if (event.key === "ArrowUp" || event.key === "ArrowDown") {
+                    event.preventDefault();
+                    if (!position && event.key === "ArrowUp") searchRef.current?.focus();
+                    else buttons[position + (event.key === "ArrowDown" ? 1 : -1)]?.focus();
+                  }
+                }}>
+                <strong className="text-sm font-medium"><Highlight text={result.label} /></strong>
+                <span className="t3-muted">{result.section.label}</span>
+              </button>
+            </li>)}
+            {!results.length && <li className="t3-muted t3-settings-empty" role="status">Ingen treff for «{query.trim()}».</li>}
+          </ul> : SETTINGS_GROUPS.map(group => <div key={group} role="group" aria-labelledby={`${id}-group-${group}`} className="t3-settings-group">
+            <p id={`${id}-group-${group}`} className="t3-settings-group-label">{group}</p>
+            <ul>{SETTINGS_SECTIONS.filter(meta => meta.group === group).map(meta => {
+              const Icon = SECTION_ICONS[meta.id];
+              return <li key={meta.id}>
+                <button type="button" className="t3-settings-tab" data-settings-nav="" aria-current={meta.id === active ? "page" : undefined}
+                  data-modal-initial={meta.id === active ? "" : undefined} onClick={() => selectSection(meta.id)} onKeyDown={navKey}>
+                  <Icon size={16} aria-hidden="true" /><span>{meta.label}</span>
+                </button>
+              </li>;
+            })}</ul>
+          </div>)}
         </nav>
         <div className="t3-settings-main">
           <header className="t3-settings-header">
             <p className="t3-breadcrumb"><span>Innstillinger</span><span aria-hidden="true">/</span><strong>{activeMeta.label}</strong></p>
+            <div className="ml-auto flex items-center gap-2">
+              <button type="button" className={buttonClass} disabled={busy} onClick={() => setConfirmReset(true)}>Tilbakestill standarder</button>
             <button type="button" className="t3-icon-button" aria-label="Lukk innstillingene" onClick={onClose}>
               <X size={17} aria-hidden="true" />
             </button>
+            </div>
           </header>
-          <div id={`${id}-content`} className="t3-settings-content" role="region" aria-label={activeMeta.label}>
-            {query && !results.length ? (
-              <p className="t3-empty" role="status">Ingen innstillinger samsvarer med «{query.trim()}». Prøv et annet ord, for eksempel «tema» eller «Codex».</p>
-            ) : (
-              <>
-                {error && <p role="alert" className={`mb-4 ${errorClass}`}>{error}</p>}
-                {notice && <p role="status" className="t3-notice">{notice}</p>}
-                {content()}
-              </>
-            )}
+          <div id={`${id}-content`} ref={contentRef} className="t3-settings-content" role="region" aria-label={activeMeta.label}>
+            {error && <p role="alert" className={`mb-4 ${errorClass}`}>{error}</p>}
+            {notice && <p role="status" className="t3-notice">{notice}</p>}
+            {content()}
           </div>
         </div>
+        {confirmReset && <ModalFrame title="Tilbakestill innstillinger?" onClose={() => setConfirmReset(false)} widthClass="max-w-md">
+          <div className="grid gap-3 p-5">
+            <p>Gjenopprett standardvalg for appen, utseende, chat, Git og tastatursnarveier.</p>
+            <div className="t3-panel-actions">
+              <button className={buttonClass} onClick={() => setConfirmReset(false)}>Avbryt</button>
+              <button className={primaryButtonClass} disabled={busy} onClick={() => void save({
+                ...PREFERENCE_DEFAULTS, ...APPEARANCE_DEFAULTS, composerStyle: "roomy", sidebarGroupByProject: false,
+                sidebarSeparateWorking: true, sidebarAutoSettleDays: 0, showTokenCounts: false,
+                threadTitleInstructions: "", idleCompactionMinutes: 0, diffLayout: "stacked", diffWordWrap: false,
+                diffHideTestFiles: false, keybindings: {}, snoozePresets: [60, 240, 1440],
+                mergeMethod: "merge", branchNamingTemplate: "", worktreeAutoPrune: false, worktreeSetupScript: "", labs: {},
+              }).then(ok => { if (ok) { writeDefaultPlanMode(false); setConfirmReset(false); } })}>Tilbakestill</button>
+            </div>
+          </div>
+        </ModalFrame>}
         {wizard && <SetupWizard agents={agents} settings={settings} focusedAgentId={wizard.agentId}
           enabledAgentIds={settings.enabledAgents} fallbackAgentId={settings.fallbackAgentId}
           onClose={() => setWizard(null)} onAutoDetect={onAutoDetect} onProbeAgent={onProbeAgent}
@@ -486,6 +535,20 @@ function SettingsContent({
       </div>
     </SettingsSearchContext.Provider>
   );
+}
+
+function NumberPreference({ label, detail, value, max, disabled, onSave }: {
+  label: string; detail: string; value: number; max: number; disabled: boolean; onSave: (value: number) => Promise<boolean>;
+}) {
+  const id = useId();
+  return <SettingRow label={label} detail={detail} htmlFor={id}>
+    <input id={id} key={value} className={`${inputClass} w-24`} type="number" min={0} max={max} step={1} defaultValue={value} disabled={disabled}
+      onBlur={event => {
+        const input = event.currentTarget;
+        const next = input.valueAsNumber;
+        if (input.validity.valid && Number.isInteger(next) && next !== value) void onSave(next);
+      }} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+  </SettingRow>;
 }
 
 function GitHostForm({ id, hostId, existing, busy, onAdd, onCancel }: {

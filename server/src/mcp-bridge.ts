@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Thread } from "../../shared/protocol.ts";
 import type { AcpMcpServer } from "./acp-client.ts";
+import type { Subagents } from "./subagents.ts";
 import type { TurnRunner } from "./runner.ts";
 import { AppError, asRecord, getThread, type AppStoreLike } from "./store-types.ts";
 
@@ -19,7 +20,28 @@ const tool = (name: string, description: string, keys: Array<keyof typeof descri
     required: keys, additionalProperties: false },
   annotations: { readOnlyHint },
 });
+const openTool = (name: string, description: string, properties: Record<string, unknown>,
+  required: string[] = [], readOnlyHint = true) => ({
+  name, description, inputSchema: { type: "object", properties, required, additionalProperties: false }, annotations: { readOnlyHint },
+});
+const textField = { type: "string" };
+const taskSelector = { taskId: textField, childThreadId: textField };
 const tools = [
+  openTool("orchestrator_capabilities", "Vis tilgjengelige leverandører og det aktive modellvalget.", {}),
+  openTool("delegate_task", "Start en underagent med egen tråd. Velg delt arbeidsområde eller eget arbeidstre.", {
+    task: { type: "string", maxLength: 256_000 }, title: textField, role: textField,
+    target: { type: "object", additionalProperties: false, properties: {
+      agentId: textField, modelId: { type: ["string", "null"] }, reasoningEffort: { enum: ["low", "medium", "high", "xhigh", "max"] },
+    } },
+    isolation: { enum: ["shared", "worktree"] }, branch: textField, mode: { enum: ["async", "wait"] },
+    timeoutMs: { type: "integer", minimum: 0 }, clientRequestId: textField,
+  }, ["task"], false),
+  openTool("task_status", "Vis status for en oppgave delegert fra denne tråden.", taskSelector),
+  openTool("task_cancel", "Stopp en oppgave delegert fra denne tråden.", taskSelector, [], false),
+  openTool("ac_thread_details", "Vis tråddetaljer. Uten tråd-ID vises denne tråden.", { threadId: textField }),
+  openTool("html_render", "Vis HTML eller SVG i tråden. Forhåndsvisningen støtter HTML, CSS og SVG.", {
+    html: textField, title: textField, height: { type: "integer", minimum: 1, maximum: 2000 },
+  }, ["html"], false),
   tool("ac_thread_list", "Vis trådene i dette prosjektet.", []),
   tool("ac_thread_search", "Finn tråder etter tittel, prosjekt eller tråd-ID.", ["query"]),
   tool("ac_thread_read", "Les tidslinjen til en tråd i prosjektet eller i et søkeresultat.", ["threadId"]),
@@ -43,12 +65,14 @@ function requireString(value: unknown, name: string, max = 512): string {
 export class McpBridge {
   private readonly store: Store;
   private readonly runner: Runner;
+  private readonly subagents: Subagents;
   private readonly grants = new Map<string, Grant>();
   private readonly tokens = new Map<string, Grant>();
 
-  constructor(store: Store, runner: Runner) {
+  constructor(store: Store, runner: Runner, subagents: Subagents) {
     this.store = store;
     this.runner = runner;
+    this.subagents = subagents;
   }
 
   issueToken(threadId: string): string {
@@ -93,7 +117,7 @@ export class McpBridge {
     return grant;
   }
 
-  handleMcpCall(token: string, body: unknown): unknown {
+  async handleMcpCall(token: string, body: unknown): Promise<unknown> {
     const grant = this.authenticate(token);
     const request = asRecord(body);
     const id = request?.id;
@@ -119,7 +143,7 @@ export class McpBridge {
       case "tools/call":
         if (!params || typeof params.name !== "string") return fail(-32602, "Oppgi et verktøynavn.");
         try {
-          const value = this.callTool(grant, params.name, asRecord(params.arguments) ?? {});
+          const value = await this.callTool(grant, params.name, asRecord(params.arguments) ?? {});
           return result({ content: [{ type: "text", text: JSON.stringify(value) }] });
         } catch (error) {
           const message = error instanceof AppError ? error.message : "Trådverktøyet kunne ikke fullføre forespørselen.";
@@ -149,15 +173,24 @@ export class McpBridge {
       return results;
     }
 
+    if (name === "orchestrator_capabilities") return this.subagents.capabilities(caller.id);
+    if (name === "delegate_task") return this.subagents.delegate(caller.id, args);
+    if (name === "task_status" || name === "task_cancel") {
+      const id = requireString(args.taskId ?? args.childThreadId, "oppgave-ID");
+      return name === "task_status" ? this.subagents.status(caller.id, id) : this.subagents.cancel(caller.id, id);
+    }
+    if (name === "html_render") return this.subagents.renderHtml(caller.id, args);
+
     const write = name === "ac_thread_send" || name === "ac_thread_regenerate_title";
-    if (name !== "ac_thread_read" && !write) throw new AppError(400, "unknown_tool", "Ukjent trådverktøy.");
+    if (name !== "ac_thread_read" && name !== "ac_thread_details" && !write) throw new AppError(400, "unknown_tool", "Ukjent trådverktøy.");
     if (write && caller.planMode) throw new AppError(403, "plan_mode", "Tråden er i planmodus. Trådverktøyene har bare lesetilgang.");
-    const threadId = requireString(args.threadId, "tråd-ID");
+    const threadId = requireString(name === "ac_thread_details" ? args.threadId ?? caller.id : args.threadId, "tråd-ID");
     const target = this.store.getThread(threadId);
     if (!target || (target.projectId !== caller.projectId && !grant.discovered.has(threadId))) {
       throw new AppError(404, "thread_not_found", "Søk opp tråden før du åpner den.");
     }
     switch (name) {
+      case "ac_thread_details": return this.subagents.details(threadId);
       case "ac_thread_read": return this.store.getTimeline(threadId);
       case "ac_thread_send":
         return this.runner.startTurn(threadId, { requestId: randomUUID(), text: requireString(args.text, "melding", 256_000) });

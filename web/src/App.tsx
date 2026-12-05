@@ -13,13 +13,16 @@ import { Sidebar, useNarrowSidebar } from "./components/Sidebar.tsx";
 import { Timeline } from "./components/Timeline.tsx";
 import { TopBar } from "./components/TopBar.tsx";
 import { UsageView } from "./components/UsageView.tsx";
+import { FileExplorer, WorkspaceTerminal } from "./components/WorkspaceTools.tsx";
+import { ThreadDetailsPanel } from "./components/ThreadDetailsPanel.tsx";
+import { commandFor, type CommandId, type CommandScope } from "./lib/keybindings.ts";
 import { WorkspaceGit } from "./components/WorkspaceGit.tsx";
 import type { GitPanelView } from "./components/GitPanel.tsx";
 import { useCompletionNotifier } from "./lib/notify.ts";
 import { useAppStore } from "./state/store.tsx";
 
 type Overlay = { kind: "settings" | "palette" | "add" }
-  | { kind: "project" | "review" | "delete"; id: string }
+  | { kind: "project" | "review" | "delete" | "details"; id: string }
   | { kind: "setup"; agentId?: string };
 
 const renderAgentIcon: RenderAgentIcon = (brand, size) => <AgentBrandIcon brand={brand} size={size} />;
@@ -32,9 +35,12 @@ export function App() {
   const [desktopSidebar, setDesktopSidebar] = useState(true);
   const [drawer, setDrawer] = useState(false);
   const [gitOpen, setGitOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [findRequest, setFindRequest] = useState(0);
   const [gitView, setGitView] = useState<{ view: GitPanelView; at: number }>({ view: "surfaces", at: 0 });
   /** Opens the Git panel on a view; an open panel switches to it. */
-  const openGit = (view: GitPanelView) => { setGitView({ view, at: Date.now() }); setGitOpen(true); };
+  const openGit = (view: GitPanelView) => { setGitView({ view, at: Date.now() }); setFilesOpen(false); setGitOpen(true); };
   const toggleGit = () => gitOpen ? setGitOpen(false) : openGit("surfaces");
   const [usage, setUsage] = useState(false);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
@@ -58,7 +64,9 @@ export function App() {
   }, [toast]);
 
   useEffect(() => { if (!narrow) setDrawer(false); }, [narrow]);
-  useEffect(() => { if (!project) setGitOpen(false); }, [project]);
+  useEffect(() => {
+    if (!project) { setGitOpen(false); setFilesOpen(false); setTerminalOpen(false); }
+  }, [project]);
   useEffect(() => {
     if (overlay?.kind === "project" && !settingsProject ||
         (overlay?.kind === "delete" || overlay?.kind === "review") && !targetThread) setOverlay(null);
@@ -119,19 +127,48 @@ export function App() {
     document.getElementById("git-toggle")?.focus();
   }
 
-  useEffect(() => {
-    function shortcut(event: KeyboardEvent) {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey) return;
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key === ",") {
-        event.preventDefault();
-        if (overlay?.kind !== "settings" && !document.querySelector("dialog[open]")) show({ kind: "settings" });
+  function runCommand(action: CommandId) {
+    switch (action) {
+      case "palette": return show({ kind: "palette" });
+      case "settings": return show({ kind: "settings" });
+      case "new-thread": return newDraft();
+      case "sidebar": return narrow ? setDrawer(value => !value) : setDesktopSidebar(value => !value);
+      case "git-panel": return project ? toggleGit() : show({ kind: "add" });
+      case "diff": if (project) return gitOpen && gitView.view === "diff" ? closeGit() : openGit("diff"); return;
+      case "files": if (project) { setGitOpen(false); setFilesOpen(value => !value); } return;
+      case "terminal": if (project) setTerminalOpen(value => !value); return;
+      case "find-thread": if (thread) { setUsage(false); setFindRequest(value => value + 1); } return;
+      case "pin-thread": if (thread) void store.updateThread(thread.id, { pinned: !thread.pinned }).catch(reportError); return;
+      case "settle-thread": if (thread && !store.running) void store.updateThread(thread.id, { archived: true, unread: false }).catch(reportError); return;
+      case "model-picker":
+      case "permissions": {
+        const button = main.current?.querySelector<HTMLButtonElement>(`[data-command="${action}"]`);
+        if (button && !button.disabled) { button.focus(); button.click(); }
         return;
       }
-      if (event.ctrlKey || event.metaKey) return;
-      if (event.altKey && event.key.toLowerCase() === "n" && !overlay && !document.querySelector("dialog[open]")) {
+    }
+  }
+
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.defaultPrevented || event.repeat || event.isComposing) return;
+      const modal = document.querySelector("dialog[open]:not(#workspace-sidebar)");
+      if (overlay?.kind === "palette") {
+        const command = commandFor(event, settings.keybindings, new Set<CommandScope>(["global"]));
+        if (command?.id === "palette") { event.preventDefault(); closeOverlay(); }
+        return;
+      }
+      if (overlay || modal) return;
+      const scopes = new Set<CommandScope>(["global", "workspace"]);
+      if (project && !drawer) scopes.add("project");
+      if (thread && !usage && !drawer) scopes.add("thread");
+      if (!drawer && main.current?.querySelector("[data-composer-input]")) scopes.add("composer");
+      const command = commandFor(event, settings.keybindings, scopes);
+      if (command) {
         event.preventDefault();
-        newDraft();
-      } else if (event.key === "Escape" && !event.altKey && !store.pendingApproval && gitOpen && !overlay && !drawer && !document.querySelector('dialog[open], [aria-haspopup="dialog"][aria-expanded="true"], [data-overflow]')) {
+        runCommand(command.id);
+      } else if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey
+        && !store.pendingApproval && gitOpen && !drawer && !document.querySelector('[aria-haspopup="dialog"][aria-expanded="true"], [data-overflow]')) {
         event.preventDefault();
         closeGit();
       }
@@ -142,15 +179,16 @@ export function App() {
 
   function paletteAction(action: PaletteActionId) {
     switch (action) {
-      case "new-thread": return newDraft();
-      case "settings": return show({ kind: "settings" });
       case "setup": return show({ kind: "setup" });
       case "usage": return openUsage();
-      case "git-panel": return project ? toggleGit() : show({ kind: "add" });
+      case "details": if (thread) show({ kind: "details", id: thread.id }); return;
       case "toggle-theme": {
-        const dark = getComputedStyle(document.documentElement).colorScheme === "dark";
+        const mode = settings.theme;
+        const dark = mode === "dark" || mode === "system" && matchMedia("(prefers-color-scheme: dark)").matches;
         void store.updateSettings({ theme: dark ? "light" : "dark" }).catch(reportError);
+        return;
       }
+      default: return runCommand(action);
     }
   }
 
@@ -217,14 +255,18 @@ export function App() {
             <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} onBack={navigateWorkspace} />
           </div> : <div className={thread ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
             <div className={thread ? "contents" : "my-auto w-full py-8"}>
-              {thread ? <Timeline onOpenDiff={project ? () => openGit("diff") : undefined} /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
+              {thread ? <Timeline findRequest={findRequest} onOpenThread={id => { store.selectThread(id); navigateWorkspace(); }} onOpenDiff={project ? () => openGit("diff") : undefined} /> : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
                 onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
                 onOpenGitPanel={project ? () => openGit("diff") : undefined} />}
             </div>
           </div>}
+          {terminalOpen && project && <WorkspaceTerminal key={`${project.id}/${thread?.id ?? ""}`} project={project} thread={thread} onClose={() => setTerminalOpen(false)} />}
         </main>
+        {filesOpen && project && !narrow && <div className="w-[min(34%,26rem)] min-w-64">
+          <FileExplorer key={`${project.id}/${thread?.id ?? ""}`} project={project} thread={thread} onClose={() => setFilesOpen(false)} />
+        </div>}
         {gitOpen && !narrow && <div className="w-[min(34%,26rem)] min-w-64">{git}</div>}
       </div>
     </div>
@@ -232,7 +274,13 @@ export function App() {
       <div className="h-[min(70dvh,40rem)]">{git}</div>
       {notification}
     </ModalFrame>}
-    <CommandPalette open={overlay?.kind === "palette"} onClose={closeOverlay} onAction={paletteAction}
+    {filesOpen && project && narrow && <ModalFrame title="Filutforsker" widthClass="max-w-lg" onClose={() => setFilesOpen(false)}>
+      <div className="h-[min(70dvh,40rem)]"><FileExplorer key={`${project.id}/${thread?.id ?? ""}`} project={project} thread={thread} onClose={() => setFilesOpen(false)} /></div>
+    </ModalFrame>}
+    {overlay?.kind === "details" && <ThreadDetailsPanel threadId={overlay.id} agents={agents} onClose={closeOverlay}
+      onSelect={id => { closeOverlay(); store.selectThread(id); navigateWorkspace(); }} />}
+    <CommandPalette settingsKeybindings={settings.keybindings} hasProject={!!project} hasThread={!!thread}
+      canShowDetails={!!settings.labs?.threadDetails} open={overlay?.kind === "palette"} onClose={closeOverlay} onAction={paletteAction}
       projects={projects} threads={threads} agents={agents} renderAgentIcon={renderAgentIcon}
       onSelectProject={newDraft} onSelectThread={id => { store.selectThread(id); navigateWorkspace(); }}
       onSelectAgent={id => {

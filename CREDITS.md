@@ -55,3 +55,34 @@ Agentic Code was built with AI coding agents working under the author's directio
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.
 
 The Google Antigravity brand mark comes from [SVGL](https://svgl.app/library/antigravity.svg).
+
+### Offline editor, MCP, project and site marks
+
+The VS Code, Zed, Neovim, Antigravity and Model Context Protocol marks are sourced from [SVGL](https://svgl.app/). The existing Cursor mark is shared with the provider catalog.
+
+- [TypeScript](https://svgl.app/library/typescript.svg)
+- [Vite](https://svgl.app/library/vite.svg)
+- [Python](https://svgl.app/library/python.svg)
+- [Rust](https://svgl.app/library/rust_dark.svg)
+- [Docker](https://svgl.app/library/docker.svg)
+- [Vue](https://svgl.app/library/vue.svg)
+- [Svelte](https://svgl.app/library/svelte.svg)
+- [Electron](https://svgl.app/library/electron.svg)
+- [PostgreSQL](https://svgl.app/library/postgresql.svg)
+- [SQLite](https://svgl.app/library/sqlite.svg)
+- [Linear](https://svgl.app/library/linear.svg)
+- [Notion](https://svgl.app/library/notion.svg)
+- [Figma](https://svgl.app/library/figma.svg)
+- [Vercel](https://svgl.app/library/vercel_dark.svg)
+- [Cloudflare](https://svgl.app/library/cloudflare.svg)
+- [Supabase](https://svgl.app/library/supabase.svg)
+- [NPM](https://svgl.app/library/npm.svg)
+- [YouTube](https://svgl.app/library/youtube.svg)
+- [Discord](https://svgl.app/library/discord.svg)
+- [Stripe](https://svgl.app/library/stripe.svg)
+- [OpenAI](https://svgl.app/library/openai_dark.svg)
+- [Anthropic](https://svgl.app/library/anthropic_white.svg)
+- [Next.js](https://svgl.app/library/nextjs_icon_dark.svg)
+- [Tailwind CSS](https://svgl.app/library/tailwindcss.svg)
+- [Node.js](https://svgl.app/library/nodejs.svg)
+- [Go](https://svgl.app/library/golang.svg)

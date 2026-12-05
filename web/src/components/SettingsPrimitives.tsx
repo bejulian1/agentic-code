@@ -251,7 +251,7 @@ export function SwitchRow({ detail, ...props }: Parameters<typeof PanelSwitch>[0
 
 export function SettingsCard({ title, actions, children }: { title?: string; actions?: ReactNode; children: ReactNode }) {
   return (
-    <section className="t3-settings-card">
+    <section className="t3-settings-card" data-setting={title}>
       {(title || actions) && <div className="t3-section-heading">{title && <h4><Highlight text={title} /></h4>}{actions}</div>}
       {children}
     </section>

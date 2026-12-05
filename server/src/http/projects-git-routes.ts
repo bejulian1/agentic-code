@@ -31,7 +31,7 @@ class InvalidProjectInput extends Error {}
 const actionTimeoutMs = 30_000;
 const actionOutputLimit = 64 * 1024;
 
-function runProjectAction(action: ProjectAction, cwd: string): Promise<ProjectActionRunResult> {
+export function runProjectAction(action: ProjectAction, cwd: string): Promise<ProjectActionRunResult> {
   const started = performance.now();
   const grouped = process.platform !== "win32";
   // Execute the saved command as a shell script, with no arguments from the request.
@@ -89,7 +89,7 @@ function runProjectAction(action: ProjectAction, cwd: string): Promise<ProjectAc
 }
 
 const projectFields = new Set([
-  "name", "color", "pinned", "archived", "permissionMode", "defaultAgentId", "defaultModelId",
+  "name", "color", "icon", "pinned", "archived", "permissionMode", "defaultAgentId", "defaultModelId",
   "fallbackAgentId", "defaultWorkspaceMode", "actions",
 ]);
 
@@ -124,6 +124,9 @@ function projectPatch(fields: Record<string, unknown>): UpdateProject {
     if (value !== undefined && value !== null && (typeof value !== "string" || value.includes("\0"))) {
       throw new InvalidProjectInput(`${key} må være tekst eller null.`);
     }
+  }
+  if (fields.icon !== undefined && fields.icon !== null && (typeof fields.icon !== "string" || !/^[a-z0-9-]{1,64}$/.test(fields.icon))) {
+    throw new InvalidProjectInput("Ugyldig prosjektikon.");
   }
   for (const key of ["pinned", "archived"]) {
     if (fields[key] !== undefined && typeof fields[key] !== "boolean") {

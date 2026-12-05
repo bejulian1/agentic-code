@@ -281,9 +281,9 @@ export function AccessPopover({ id, level, onChange, onClose, className = "" }: 
 }
 
 /** Trigger plus popover. `compact` is the slim picker-footer variant with a chevron. */
-export function AccessControl({ permissionMode, planMode, onChange, disabled, compact = false, className = "" }: {
+export function AccessControl({ permissionMode, planMode, onChange, disabled, compact = false, className = "", command }: {
   permissionMode: PermissionMode; planMode: boolean; onChange: (level: AccessLevel) => void;
-  disabled?: boolean; compact?: boolean; className?: string;
+  disabled?: boolean; compact?: boolean; className?: string; command?: "permissions";
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
@@ -307,7 +307,7 @@ export function AccessControl({ permissionMode, planMode, onChange, disabled, co
     <span ref={root} className={`relative inline-flex min-w-0 ${className}`}>
       {open && <AccessPopover id={popoverId} level={level} onChange={onChange}
         onClose={() => { setOpen(false); button.current?.focus(); }} />}
-      <button ref={button} type="button" disabled={disabled} aria-haspopup="dialog" aria-expanded={open}
+      <button ref={button} type="button" data-command={command} disabled={disabled} aria-haspopup="dialog" aria-expanded={open}
         aria-controls={open ? popoverId : undefined} title={`Tillatelser: ${current.label}. ${current.hint}`}
         onClick={() => setOpen(!open)}
         className={compact
@@ -460,7 +460,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }
 
   return (
-    <div className={`relative mx-auto w-full min-w-0 max-w-[808px] shrink-0 px-6 ${className}`}>
+    <div className={`relative mx-auto w-full min-w-0 max-w-[var(--chat-width)] shrink-0 px-6 ${className}`}>
       {pickerOpen && <ModelPickerView id={pickerId} agents={agents} favorites={settings.favoriteModels}
         agentId={agentId} modelId={modelId} effort={reasoningEffort} permissionMode={permissionMode} planMode={planMode}
         onPick={pick} onToggleFavorite={(key) => { void toggleFavorite(key).catch(reportError); }}
@@ -490,10 +490,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             <Paperclip size={16} aria-hidden="true" />
           </button>
           <div className="ml-auto flex min-w-0 items-center gap-1">
-            {!enterToSend && <span id={sendHintId} className="hidden shrink-0 text-[0.6875rem] text-faint @md:inline" title="Endres under Innstillinger › Chat og tidslinje">
+            {!enterToSend && <span id={sendHintId} className="hidden shrink-0 text-[0.6875rem] text-faint @md:inline" title="Endres under Innstillinger › Chat">
               <kbd className="font-sans">Ctrl/⌘+Enter</kbd> sender
             </span>}
-            <button ref={trigger} type="button" disabled={locked} aria-haspopup="dialog"
+            <button ref={trigger} type="button" data-command="model-picker" disabled={locked} aria-haspopup="dialog"
               aria-expanded={pickerOpen} aria-controls={pickerId}
               title={agent ? `${agent.name} · ${modelLabel} · Tenkeinnsats ${EFFORT_LABELS[reasoningEffort].toLocaleLowerCase("nb")}` : "Velg agent og modell"}
               onClick={() => setPickerOpen(!pickerOpen)}
@@ -502,7 +502,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
               <span className="min-w-0 truncate font-medium text-foreground">{modelLabel}</span>
               <span className="shrink-0 text-muted">{EFFORT_LABELS[reasoningEffort]}</span>
             </button>
-            <AccessControl permissionMode={permissionMode} planMode={planMode} disabled={locked} onChange={changeAccess} />
+            <AccessControl command="permissions" permissionMode={permissionMode} planMode={planMode} disabled={locked} onChange={changeAccess} />
             {running ? (
               <button type="button" disabled={!canStop || stopping} title={pendingApproval ? "Stopp" : "Stopp (Esc)"}
                 aria-label="Stopp" aria-keyshortcuts={pendingApproval ? undefined : "Escape"}

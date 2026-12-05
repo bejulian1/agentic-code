@@ -1,5 +1,8 @@
 import type {
-  AgentStatus, AntigravityRuntimeStatus, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
+  AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch,
+  Skill, SubagentSummary, ThreadDetails, ThreadSearchResult, ForkThreadRequest, RewindThreadRequest, RewindThreadResult,
+  TurnCheckpoint, CheckpointDiffResult, Attachment, AttachmentUpload, WorkspaceFile, WorkspaceEntry, TerminalSession, CreateTerminalSession,
+  GitBranches, GitCheckoutRequest, GitDiscardRequest, GitWorktreeRemoveRequest, GitSyncRequest, GitPullRequestInput, GitCommit, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
   CommitRequest, CommitResult, CreateProject, CreateThread, GitDiff, GitStatusSummary,
   HealthResponse, LinkReviewRequest, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt,
   UpdateProject, UpdateThread, UsageSummary, WsClientMessage, WsServerEvent,
@@ -70,6 +73,15 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     bootstrap: (signal?: AbortSignal) => request<BootstrapPayload>("/bootstrap", "GET", undefined, signal),
     getSettings: () => request<AppSettings & ExtendedSettings>("/settings"),
     updateSettings: (patch: SettingsPatch) => request<AppSettings & ExtendedSettings>("/settings", "PATCH", patch),
+    getDiagnostics: (signal?: AbortSignal) => request<Diagnostics>("/diagnostics", "GET", undefined, signal),
+    listSecrets: () => request<Record<string, SecretMetadata>>("/secrets"),
+    listMcpServers: (projectId?: string, signal?: AbortSignal) => request<McpServerConfig[]>(`/mcp-servers${query("projectId", projectId)}`, "GET", undefined, signal),
+    addMcpServer: (input: McpServerInput) => request<McpServerConfig>("/mcp-servers", "POST", input),
+    updateMcpServer: (id: string, input: McpServerPatch) => request<McpServerConfig>(`/mcp-servers/${segment(id)}`, "PATCH", input),
+    removeMcpServer: (id: string) => request<void>(`/mcp-servers/${segment(id)}`, "DELETE"),
+    testMcpServer: (id: string) => request<{ ok: boolean; message: string }>(`/mcp-servers/${segment(id)}/test`, "POST"),
+    listSkills: (projectId?: string, signal?: AbortSignal) => request<Skill[]>(`/skills${query("projectId", projectId)}`, "GET", undefined, signal),
+    updateDisabledSkills: (disabledSkills: string[]) => request<{ disabledSkills: string[] }>("/skills/disabled", "PATCH", { disabledSkills }),
     getAntigravityRuntime: (signal?: AbortSignal) =>
       request<AntigravityRuntimeStatus>("/agents/antigravity/runtime", "GET", undefined, signal),
     installAntigravity: () => request<AntigravityRuntimeStatus>("/agents/antigravity/install", "POST"),
@@ -127,6 +139,39 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     createThread: (input: CreateThread) => request<Thread>("/threads", "POST", input),
     updateThread: (id: string, patch: UpdateThread) => request<Thread>(thread(id), "PATCH", patch),
     linkReview: (id: string, input: LinkReviewRequest) => request<Thread>(`${thread(id)}/review`, "PUT", input),
+    getThreadChildren: (id: string) => request<SubagentSummary[]>(`${thread(id)}/children`),
+    getThreadDetails: (id: string) => request<ThreadDetails>(`${thread(id)}/details`),
+    delegateTask: (id: string, input: DelegateTaskRequest) => request<DelegateTaskResult>(`${thread(id)}/delegate`, "POST", input),
+    searchThreads: (q: string, filters?: { projectId?: string; tag?: string; archived?: boolean }, signal?: AbortSignal) =>
+      request<ThreadSearchResult[]>(`/threads/search?${new URLSearchParams({
+        q, ...(filters?.projectId && { projectId: filters.projectId }), ...(filters?.tag && { tag: filters.tag }),
+        ...(filters?.archived !== undefined && { archived: String(filters.archived) }),
+      })}`, "GET", undefined, signal),
+    forkThread: (id: string, input: ForkThreadRequest = {}) => request<Thread>(`${thread(id)}/fork`, "POST", input),
+    rewindThread: (id: string, input: RewindThreadRequest) => request<RewindThreadResult>(`${thread(id)}/rewind`, "POST", input),
+    listCheckpoints: (id: string) => request<TurnCheckpoint[]>(`${thread(id)}/checkpoints`),
+    getCheckpointDiff: (id: string, checkpointId: string) => request<CheckpointDiffResult>(`${thread(id)}/checkpoints/${segment(checkpointId)}/diff`),
+    uploadAttachment: (id: string, input: AttachmentUpload) => request<Attachment>(`${thread(id)}/attachments`, "POST", input),
+    attachmentUrl: (id: string) => `/api/attachments/${segment(id)}`,
+    listWorkspaceFiles: (id: string, path: string, threadId?: string, signal?: AbortSignal) =>
+      request<WorkspaceEntry[]>(`${project(id)}/files?${new URLSearchParams({ path, depth: "1", ...(threadId && { threadId }) })}`, "GET", undefined, signal),
+    readWorkspaceFile: (id: string, path: string, threadId?: string, signal?: AbortSignal) =>
+      request<WorkspaceFile>(`${project(id)}/file?${new URLSearchParams({ path, ...(threadId && { threadId }) })}`, "GET", undefined, signal),
+    searchWorkspaceFiles: (id: string, q: string, threadId?: string, signal?: AbortSignal) =>
+      request<WorkspaceEntry[]>(`${project(id)}/files/search?${new URLSearchParams({ q, ...(threadId && { threadId }) })}`, "GET", undefined, signal),
+    listTerminals: (threadId?: string) => request<TerminalSession[]>(`/terminal/sessions${query("threadId", threadId)}`),
+    createTerminal: (input: CreateTerminalSession) => request<TerminalSession>("/terminal/sessions", "POST", input),
+    terminalInput: (id: string, data: string) => request<void>(`/terminal/sessions/${segment(id)}/input`, "POST", { data }),
+    interruptTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}/interrupt`, "POST"),
+    removeTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}`, "DELETE"),
+    listBranches: (id: string, threadId?: string) => request<GitBranches>(git(id, "branches", threadId)),
+    checkoutBranch: (id: string, input: GitCheckoutRequest, threadId?: string) => request<void>(git(id, "checkout", threadId), "POST", input),
+    discardGitChanges: (id: string, input: GitDiscardRequest, threadId?: string) => request<void>(git(id, "discard", threadId), "POST", input),
+    syncGit: (id: string, input: GitSyncRequest, threadId?: string) => request<void>(git(id, "sync", threadId), "POST", input),
+    gitLog: (id: string, threadId?: string) => request<GitCommit[]>(git(id, "log", threadId)),
+    removeWorktree: (id: string, input: GitWorktreeRemoveRequest) => request<void>(git(id, "worktree"), "DELETE", input),
+    createPullRequest: (id: string, input: GitPullRequestInput, threadId?: string) =>
+      request<{ url: string }>(git(id, "pr", threadId), "POST", input),
     getTimeline: (id: string, signal?: AbortSignal) =>
       request<TimelineItem[]>(`${thread(id)}/timeline`, "GET", undefined, signal),
     startTurn: (id: string, input: StartTurnRequest) =>
@@ -154,6 +199,7 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
   let attempts = 0;
   let closed = false;
   let selectedThread: string | null = null;
+  let selectedTerminal: string | null = null;
 
   function send(message: WsClientMessage) {
     if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
@@ -179,6 +225,7 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
       if (closed || socket !== ws) return;
       attempts = 0;
       if (selectedThread) send({ type: "subscribe", threadId: selectedThread });
+      if (selectedTerminal) send({ type: "terminal.subscribe", sessionId: selectedTerminal });
       onStatus("connected");
     };
     ws.onmessage = ({ data }) => {
@@ -202,6 +249,12 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
       if (selectedThread) send({ type: "unsubscribe", threadId: selectedThread });
       selectedThread = threadId;
       if (selectedThread) send({ type: "subscribe", threadId: selectedThread });
+    },
+    setTerminal(sessionId: string | null) {
+      if (selectedTerminal === sessionId) return;
+      if (selectedTerminal) send({ type: "terminal.unsubscribe", sessionId: selectedTerminal });
+      selectedTerminal = sessionId;
+      if (sessionId) send({ type: "terminal.subscribe", sessionId });
     },
     close() {
       closed = true;

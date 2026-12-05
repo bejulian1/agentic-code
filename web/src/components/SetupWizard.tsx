@@ -2,14 +2,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Check, ExternalLink, RefreshCw, ScanSearch, Search, Terminal } from "lucide-react";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
-import { ANTIGRAVITY_API_KEY } from "../../../shared/protocol.ts";
-import type { AgentStatus, AppSettings, Project } from "../../../shared/protocol.ts";
+import { ANTIGRAVITY_API_KEY, ANTIGRAVITY_AUTH_METHODS } from "../../../shared/protocol.ts";
+import type { AgentStatus, AppSettings, Project, AntigravityAuthMethod } from "../../../shared/protocol.ts";
 import { api } from "../lib/api.ts";
 import {
   agentConfigFor, formatLaunchArgs, parseLaunchArgs, patchAgentConfig,
 } from "../lib/settings-compat.ts";
 import type { AgentConfig, CustomAgent, ExtendedSettings, SettingsPatch } from "../lib/settings-compat.ts";
-import { AntigravitySetup } from "./AntigravitySetup.tsx";
+import { AntigravitySetup, authLabels } from "./AntigravitySetup.tsx";
 import { KnownAgentIcon, matchAgentMark, type KnownAgentMark } from "./BrandIcons.tsx";
 import { AgentLoginPanel, catalogBinary, customAgentId, EnvVarEditor, findCustomStatus, isCodex } from "./ProviderSettings.tsx";
 import {
@@ -23,8 +23,8 @@ if (import.meta.env) void import("../styles/t3-panels.css");
 const steps = ["Leverandør", "Identitet", "Oppsett og innlogging"] as const;
 const registryUrl = "https://agentclientprotocol.com/registry";
 export const FEATURED_AGENTS = [
-  ["acp:codex", "Codex"], ["acp:claude-code", "Claude"], ["acp:antigravity", "Antigravity"],
-  ["acp:opencode", "OpenCode"], ["acp:cursor", "Cursor"], ["pi", "Pi"],
+  ["acp:codex", "Codex"], ["acp:claude-code", "Claude Code"], ["acp:antigravity", "Antigravity"],
+  ["acp:opencode", "OpenCode"], ["acp:cursor", "Cursor"], ["acp:copilot", "GitHub Copilot"], ["pi", "Pi"],
 ] as const;
 type Step = 0 | 1 | 2;
 type Selection = { kind: "agent"; id: string } | { kind: "custom"; id: string };
@@ -87,6 +87,9 @@ interface Draft {
   binaryPath: string;
   args: string;
   envVars: Record<string, string> | null;
+  authMethod?: AntigravityAuthMethod;
+  gcpProject?: string;
+  gcpLocation?: string;
 }
 
 function draftFor(settings: ExtendedSettings | undefined, selection: Selection | null, custom?: CustomAgent): Draft {
@@ -98,6 +101,7 @@ function draftFor(settings: ExtendedSettings | undefined, selection: Selection |
   const legacy = selection ? readProviderProfiles()[selection.id]?.name : undefined;
   return {
     name: config.displayName ?? legacy ?? "", homePath: config.homePath ?? "", shadowHomePath: config.shadowHomePath ?? "",
+    authMethod: config.authMethod, gcpProject: config.gcpProject, gcpLocation: config.gcpLocation,
     binaryPath: config.binaryPath ?? "", args: formatLaunchArgs(config.launchArgs), envVars: config.envVars ?? {},
   };
 }
@@ -194,6 +198,9 @@ function SetupSteps({
       homePath: selected && isCodex(selected) ? draft.homePath : undefined,
       shadowHomePath: selected && isCodex(selected) ? draft.shadowHomePath : undefined,
       launchArgs: parseLaunchArgs(draft.args), envVars: draft.envVars ?? undefined,
+      ...(selected?.brand === "antigravity" && {
+        authMethod: draft.authMethod, gcpProject: draft.gcpProject, gcpLocation: draft.gcpLocation,
+      }),
     });
   }
 
@@ -223,8 +230,8 @@ function SetupSteps({
         ...(makeDefault && { defaultAgentId: agentId }),
         ...(fallback !== undefined && { fallbackAgentId: fallback || null }),
       });
-      if (projectId && model && models.some(({ id }) => id === model)) {
-        await api.updateProject(projectId, { defaultAgentId: agentId, defaultModelId: model });
+      if (projectId && (!model || models.some(({ id }) => id === model))) {
+        await api.updateProject(projectId, { defaultAgentId: agentId, defaultModelId: model || null });
       }
       if (!enabled) await onToggleAgent(agentId, true);
       await onStart(agentId);
@@ -248,7 +255,7 @@ function SetupSteps({
 
   const field = (label: string, key: keyof Omit<Draft, "envVars">, options: { placeholder?: string; detail?: string; mono?: boolean } = {}) => (
     <label className="t3-field">{label}
-      <input className={`${inputClass}${options.mono ? " t3-number" : ""}`} value={draft[key]} placeholder={options.placeholder}
+      <input className={`${inputClass}${options.mono ? " t3-number" : ""}`} value={draft[key] ?? ""} placeholder={options.placeholder}
         spellCheck={false} autoComplete="off" onChange={(event) => setDraft({ ...draft, [key]: event.target.value })} />
       {options.detail && <span className="t3-muted t3-field-detail">{options.detail}</span>}
     </label>
@@ -349,7 +356,19 @@ function SetupSteps({
                       detail: "Holder auth.json for denne kontoen atskilt." })}
                   </>
                 )}
-                {models.length > 0 && (
+                {selected?.brand === "antigravity" && <>
+                  <label className="t3-field">Innloggingsmetode
+                    <select className={selectClass} value={draft.authMethod ?? "google-account"}
+                      onChange={event => setDraft(current => ({ ...current, authMethod: event.target.value as AntigravityAuthMethod }))}>
+                      {ANTIGRAVITY_AUTH_METHODS.map(method => <option key={method} value={method}>{authLabels[method]}</option>)}
+                    </select>
+                  </label>
+                  {(draft.authMethod === "gemini-enterprise" || draft.authMethod === "vertex-ai") && <>
+                    {field("GCP-prosjekt", "gcpProject", { mono: true, placeholder: "mitt-prosjekt" })}
+                    {field("GCP-region", "gcpLocation", { mono: true, placeholder: "europe-west1" })}
+                  </>}
+                </>}
+                {!!projects?.length && (
                   <>
                     <label className="t3-field">Prosjekt for standardmodell
                       <select className={selectClass} value={projectId} disabled={!projects?.length}
@@ -361,7 +380,7 @@ function SetupSteps({
                     <label className="t3-field">Standardmodell (valgfritt)
                       <select className={selectClass} value={model} disabled={!projectId}
                         onChange={(event) => setModel(event.target.value)}>
-                        <option value="">Ingen endring</option>
+                        <option value="">Leverandørens standardmodell</option>
                         {models.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
                       </select>
                     </label>
@@ -425,8 +444,12 @@ function SetupSteps({
                       ? `Innlogget som ${(selected as { accountLabel?: string }).accountLabel}.` : "Du er allerede innlogget."}</p>
                     : <p className="t3-muted">Logg inn for å bruke {selectedName}. Innloggingen lagres av agentens eget verktøy på denne maskinen.</p>}
                   {selected.brand === "antigravity" && <AntigravitySetup agent={selected}
-                    config={agentConfigFor(settings ?? {}, selected.id)} secret={settings?.secretMetadata?.[ANTIGRAVITY_API_KEY]}
-                    onSave={config => onUpdateSettings(patchAgentConfig(settings ?? {}, selected.id, config))} onProbe={onProbeAgent} />}
+                    config={{ ...agentConfigFor(settings ?? {}, selected.id), authMethod: draft.authMethod,
+                      gcpProject: draft.gcpProject, gcpLocation: draft.gcpLocation }} secret={settings?.secretMetadata?.[ANTIGRAVITY_API_KEY]}
+                    onSave={async config => {
+                      await onUpdateSettings(patchAgentConfig(settings ?? {}, selected.id, config));
+                      setDraft(current => ({ ...current, ...config }));
+                    }} onProbe={onProbeAgent} />}
                   <AgentLoginPanel agent={selected} onProbe={onProbeAgent} showProbe={false} />
                 </section>
               )}
@@ -450,7 +473,13 @@ function SetupSteps({
           )}
           {step < 2 ? (
             <button type="button" className={primaryButtonClass} disabled={!canContinue || pending !== null}
-              onClick={() => setStep(step === 0 ? 1 : 2)}>
+              onClick={() => {
+                if (step === 0) { setStep(1); return; }
+                void run("identity", async () => {
+                  await onUpdateSettings(configPatch());
+                  setStep(2);
+                });
+              }}>
               Neste <ArrowRight size={15} aria-hidden="true" />
             </button>
           ) : (

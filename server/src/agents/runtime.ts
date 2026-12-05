@@ -4,7 +4,7 @@ import { access, open, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
 import { promisify } from "node:util";
-import type { AgentRuntimeConfig, CustomAgentDefinition } from "../../../shared/protocol.ts";
+import type { AgentRuntimeConfig, CustomAgentDefinition, ReasoningEffort } from "../../../shared/protocol.ts";
 import { scrubbedAgentEnvironment } from "../acp-client.ts";
 import { asRecord } from "../store-types.ts";
 
@@ -16,6 +16,7 @@ export interface AgentCommand {
   args?: readonly string[];
   env?: NodeJS.ProcessEnv;
   native?: "codex" | "claude";
+  reasoningEfforts?: ReasoningEffort[];
 }
 
 export function expandHome(path: string, home: string): string {
@@ -32,6 +33,8 @@ export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custo
   } else if (id === "acp:claude-code") {
     if (configuredHome) env.CLAUDE_CONFIG_DIR = expandHome(configuredHome, home);
     env.ANTHROPIC_API_KEY ??= process.env.ANTHROPIC_API_KEY;
+  } else if (id === "pi") {
+    env.PI_CODING_AGENT_DIR = expandHome(configuredHome || env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"), home);
   }
   return env;
 }

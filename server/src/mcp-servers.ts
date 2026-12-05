@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { McpServerConfig, McpServerInput } from "../../shared/protocol.ts";
+import type { McpServerConfig, McpServerPatch } from "../../shared/protocol.ts";
 import { findCommands } from "./agents/runtime.ts";
 import type { AcpMcpServer } from "./acp-client.ts";
 import { secretMetadata, type Secrets } from "./secrets.ts";
@@ -58,31 +58,37 @@ export class McpServers {
     return this.records(projectId).map(record => this.view(record));
   }
 
-  save({ env, headers, ...input }: Partial<McpServerInput>, id?: string): McpServerConfig {
+  save({ env, headers, keepEnv, keepHeaders, ...input }: McpServerPatch, id?: string): McpServerConfig {
     const current = id ? this.read(id) : undefined;
     const stamp = Date.now();
     const record = {
       id: current?.id ?? randomUUID(), enabled: true, headers: [], env: [],
       createdAt: stamp, ...current, ...input, updatedAt: stamp,
     } as Stored;
+    if (["agentic-code-threads", "agentic_code_threads"].includes(record.name)) {
+      throw new AppError(400, "invalid_mcp", "Navnet er reservert for den innebygde trådbroen.");
+    }
     if (!record.name || !record.transport || (record.transport === "stdio" ? !record.command : !record.url)) {
       throw new AppError(400, "invalid_mcp", "Oppgi navn, transport og en kommando eller nettadresse for MCP-serveren.");
     }
     if (record.transport === "stdio") {
       delete record.url;
       headers = {};
+      keepHeaders = [];
     } else {
       delete record.command;
       delete record.args;
       env = {};
+      keepEnv = [];
     }
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      for (const [field, entries] of [["env", env], ["headers", headers]] as const) {
-        if (entries === undefined) continue;
-        for (const name of record[field]) this.secrets.remove(secretKey(record.id, field, name));
-        record[field] = Object.keys(entries);
-        for (const [name, value] of Object.entries(entries)) this.secrets.put(secretKey(record.id, field, name), value, true);
+      for (const [field, entries, keep] of [["env", env, keepEnv], ["headers", headers, keepHeaders]] as const) {
+        if (entries === undefined && keep === undefined) continue;
+        const kept = record[field].filter(name => keep?.includes(name) && !Object.hasOwn(entries ?? {}, name));
+        for (const name of record[field]) if (!kept.includes(name)) this.secrets.remove(secretKey(record.id, field, name));
+        record[field] = [...kept, ...Object.keys(entries ?? {})];
+        for (const [name, value] of Object.entries(entries ?? {})) this.secrets.put(secretKey(record.id, field, name), value, true);
       }
       this.db.prepare(`INSERT INTO mcp_servers VALUES (?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET project_id = excluded.project_id, config_json = excluded.config_json`)
@@ -103,7 +109,12 @@ export class McpServers {
   }
 
   forProject(projectId: string, cwd: string): AcpMcpServer[] {
-    return this.records(projectId).filter(record => record.enabled).map(record => {
+    const servers = new Map<string, Stored>();
+    for (const record of this.records(projectId)) {
+      if (!record.enabled || ["agentic-code-threads", "agentic_code_threads"].includes(record.name)) continue;
+      if (record.projectId || !servers.has(record.name)) servers.set(record.name, record);
+    }
+    return [...servers.values()].map(record => {
       const name = record.name;
       return record.transport === "stdio"
         ? { name, command: this.command(record, cwd), args: record.args ?? [], env: this.values(record, "env") }

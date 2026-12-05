@@ -1,10 +1,11 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent, ReactNode } from "react";
-import { ArrowDown, ArrowUp, Check, ChevronRight, Code2, Copy, ExternalLink, FileCode, FileDiff as FileDiffIcon, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, LayoutGrid, LayoutPanelTop, Link2, Minus, Monitor, Play, Plus, RefreshCw, SquarePen, SquareTerminal, Unlink, type LucideIcon } from "lucide-react";
+import { ArrowDown, ArrowUp, Check, ChevronRight, Copy, ExternalLink, FileCode, FileDiff as FileDiffIcon, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitPullRequest, LayoutGrid, LayoutPanelTop, Link2, Minus, Monitor, Play, Plus, RefreshCw, SquarePen, SquareTerminal, Unlink, type LucideIcon } from "lucide-react";
 import type { CustomGitHostConfig, GitHostCatalogEntry } from "../../../shared/git-hosts.ts";
 import type { GitDiff, GitStatusSummary, GitWorktree, ProjectAction, Thread } from "../../../shared/protocol.ts";
 import { EDITOR_OPTIONS, editorLink, editorShellCommand, openInEditorLabel, type EditorId } from "../lib/settings-compat.ts";
 import { useAppStore } from "../state/store.tsx";
+import { EditorBrandIcon } from "./BrandIcons.tsx";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
 import { describeReview } from "./LinkReviewModal.tsx";
 import {
@@ -198,7 +199,7 @@ export function GitPanel({
   onCreateWorktree, onOpenWorktreeThread, onRunProjectAction, actions, runningActionId,
   onOpenLinkReview, onUnlinkReview, onLoadFileDiff, renderGitHostIcon, viewRequest,
 }: GitPanelProps) {
-  const { project, preferences } = useAppStore();
+  const { project, preferences, settings } = useAppStore();
   const editor = preferences.defaultEditor;
   const editorName = EDITOR_OPTIONS.find(([id]) => id === editor)?.[1] ?? "VS Code";
   const [expandedFiles, setExpandedFiles] = useState<Set<string>>(() => new Set());
@@ -217,7 +218,11 @@ export function GitPanel({
   const review = thread?.linkedReview;
   const reviewHost = review ? describeReview(review, gitHosts, customGitHosts) : null;
   const busy = pending !== null || !!loading;
-  const changedFiles = new Set(gitStatus ? sections.flatMap(([scope]) => gitStatus[scope]) : []).size;
+  const visibleChanges = gitStatus && sections.map(([scope, label]) => ({
+    scope, label, paths: settings.diffHideTestFiles ? gitStatus[scope].filter(path => !isTestFile(path)) : gitStatus[scope],
+  }));
+  const changedFiles = new Set(visibleChanges?.flatMap(({ paths }) => paths)).size;
+  const testFilesHidden = changedFiles === 0 && !!gitStatus && sections.some(([scope]) => gitStatus[scope].length);
   const activePath = thread?.worktreePath || project?.path;
   const staged = diff?.staged ?? "";
   const unstaged = diff?.unstaged ?? "";
@@ -338,16 +343,16 @@ export function GitPanel({
             {!gitStatus && <p className="t3-empty" role="status">{loading ? "Laster Git-status…" : "Git-status er ikke tilgjengelig."}</p>}
             {gitStatus && !gitStatus.isRepo && <p className="t3-empty">Arbeidsområdet har ikke et Git-repo.</p>}
             {gitStatus?.isRepo && changedFiles === 0 && <p className="t3-empty t3-panel-actions">
-              <Check size={15} aria-hidden="true" /> Arbeidsmappen er ren
+              <Check size={15} aria-hidden="true" /> {testFilesHidden ? "Bare skjulte testfiler er endret" : "Arbeidsmappen er ren"}
             </p>}
             {gitStatus?.isRepo && changedFiles > 0 && (
               <section className="t3-settings-stack" aria-labelledby={`${id}-changes`}>
                 <h3 id={`${id}-changes`}>{changedFiles} {changedFiles === 1 ? "endret fil" : "endrede filer"}</h3>
-                {sections.filter(([scope]) => gitStatus[scope].length > 0).map(([scope, label]) => (
+                {visibleChanges?.filter(({ paths }) => paths.length > 0).map(({ scope, label, paths }) => (
                   <div key={scope} className="t3-diff-group">
-                    <h4>{label} <span>{gitStatus[scope].length}</span></h4>
+                    <h4>{label} <span>{paths.length}</span></h4>
                     <ul>
-                      {gitStatus[scope].map((path, index) => {
+                      {paths.map((path, index) => {
                         const key = `${scope}/${path}`;
                         const expanded = expandedFiles.has(key);
                         const diffId = `${id}-${scope}-${index}`;
@@ -370,7 +375,7 @@ export function GitPanel({
                               </button>
                             </div>
                             {expanded && <FileDiff key={`${thread?.id}-${scope}-${path}`} id={diffId} path={path} scope={scope}
-                              patch={patch} onLoad={onLoadFileDiff} />}
+                              patch={patch} onLoad={onLoadFileDiff} split={settings.diffLayout === "split"} wrap={settings.diffWordWrap} />}
                           </li>
                         );
                       })}
@@ -391,7 +396,7 @@ export function GitPanel({
                 onClick={() => void copy(activePath, "Mappestien er kopiert.")}><Copy size={14} aria-hidden="true" /></button>}
             </div>
             {activePath && <details className="t3-workspace-disclosure">
-              <summary>{editor === "terminal" ? <FolderOpen size={15} aria-hidden="true" /> : <Code2 size={15} aria-hidden="true" />} {openInEditorLabel(editor)}</summary>
+              <summary><EditorBrandIcon editor={editor} size={15} /> {openInEditorLabel(editor)}</summary>
               <div className="t3-panel-actions">
                 {!(typeof window !== "undefined" && window.agenticDesktopBridge) && editorUrl(activePath, editor) &&
                   <a href={editorUrl(activePath, editor)} className={outlineButtonClass}>{openInEditorLabel(editor)}</a>}
@@ -550,8 +555,33 @@ function ExternalGitLink({ url, className, children }: { url: string; className:
   return <a href={destination.href} target="_blank" rel="noopener noreferrer" className={className}>{children}</a>;
 }
 
-function FileDiff({ id, patch, path, scope, onLoad }: {
+export function isTestFile(path: string) {
+  return /(?:^|\/)(?:__tests__|tests?|specs?)(?:\/|$)|\.(?:test|spec)\.[^/]+$|(?:^|\/)test_[^/]+\.py$|_test\.(?:go|py)$/.test(path);
+}
+
+function splitLines(lines: ReturnType<typeof visibleDiffLines>) {
+  const result: Array<{ before?: typeof lines[number]; after?: typeof lines[number]; full?: typeof lines[number] }> = [];
+  for (let index = 0; index < lines.length;) {
+    const line = lines[index];
+    if (line.kind !== "deletion" && line.kind !== "addition") {
+      result.push(line.kind === "context" ? { before: line, after: line } : { full: line });
+      index++;
+      continue;
+    }
+    const before: typeof lines = [];
+    const after: typeof lines = [];
+    while (lines[index]?.kind === "deletion" || lines[index]?.kind === "addition") {
+      const edit = lines[index++];
+      (edit.kind === "deletion" ? before : after).push(edit);
+    }
+    for (let row = 0; row < Math.max(before.length, after.length); row++) result.push({ before: before[row], after: after[row] });
+  }
+  return result;
+}
+
+function FileDiff({ id, patch, path, scope, onLoad, split, wrap }: {
   id: string; patch: string; path: string; scope: ChangeScope; onLoad: GitPanelProps["onLoadFileDiff"];
+  split: boolean; wrap?: boolean;
 }) {
   const [loaded, setLoaded] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -570,9 +600,20 @@ function FileDiff({ id, patch, path, scope, onLoad }: {
 
   const lines = visibleDiffLines(patch || loaded || "");
   return (
-    <div id={id} className="t3-diff-content">
+    <div id={id} className="t3-diff-content" data-wrap={wrap || undefined}>
       {error && !patch ? <p role="alert" className={errorClass}>{error}</p> : lines.length > 0 ? (
-        <pre aria-label={`Diff for ${path}`}><code>{lines.map((line, index) => (
+        split ? <pre aria-label={`Diff side om side for ${path}`}><code className="t3-diff-split">
+          {splitLines(lines).map(({ before, after, full }, index) => full
+            ? <span className="t3-diff-split-hunk" key={index}>{full.text}</span>
+            : <span className="t3-diff-split-pair" key={index}>
+              <span className="t3-diff-split-cell" data-kind={before?.kind || "empty"}>
+                <span aria-hidden="true">{before?.old}</span><span>{before?.text ?? " "}</span>
+              </span>
+              <span className="t3-diff-split-cell" data-kind={after?.kind || "empty"}>
+                <span aria-hidden="true">{after?.next}</span><span>{after?.text ?? " "}</span>
+              </span>
+            </span>)}
+        </code></pre> : <pre aria-label={`Diff for ${path}`}><code>{lines.map((line, index) => (
           <span key={index} className="t3-diff-line" data-kind={line.kind}>
             <span aria-hidden="true">{line.old}</span><span aria-hidden="true">{line.next}</span>
             <span>{line.text || " "}</span>

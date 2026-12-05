@@ -5,7 +5,7 @@
 import { useId } from "react";
 import type { AgentBrandId } from "../../../shared/agents.ts";
 import { GIT_HOST_CATALOG } from "../../../shared/git-hosts.ts";
-import { EXTRA_AGENT_MARKS, OFFICIAL_AGENT_MARKS, OFFICIAL_GIT_MARKS, type BrandMark } from "./brand-marks.ts";
+import { EDITOR_MARKS, TOOL_MARKS, STACK_AND_SITE_MARKS, EXTRA_AGENT_MARKS, OFFICIAL_AGENT_MARKS, OFFICIAL_GIT_MARKS, type BrandMark } from "./brand-marks.ts";
 
 const agentMarks: Record<AgentBrandId, BrandMark> = {
   ...OFFICIAL_AGENT_MARKS,
@@ -133,4 +133,38 @@ export function GitHostBrandIcon({ icon, size = 15, className = "shrink-0", labe
       role={label ? "img" : undefined} aria-label={label} aria-hidden={!label} data-host={key}
       dangerouslySetInnerHTML={html} />
   );
+}
+
+function OfflineMark({ mark, size = 16, label, className = "shrink-0" }: IconProps & { mark: BrandMark }) {
+  const html = useMarkHtml(mark);
+  return <svg width={size} height={size} viewBox={mark.viewBox} className={className}
+    role={label ? "img" : undefined} aria-label={label} aria-hidden={!label} dangerouslySetInnerHTML={html} />;
+}
+
+const terminalMark: BrandMark = {
+  viewBox: "0 0 24 24",
+  body: '<path d="m4 6 6 6-6 6m9 0h7" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+};
+
+export function EditorBrandIcon({ editor, ...props }: IconProps & { editor: keyof typeof EDITOR_MARKS | "terminal" }) {
+  return <OfflineMark mark={editor === "terminal" ? terminalMark : EDITOR_MARKS[editor]} {...props} />;
+}
+
+export function McpBrandIcon(props: IconProps) {
+  return <OfflineMark mark={TOOL_MARKS.mcp} {...props} />;
+}
+
+const reactMark: BrandMark = {
+  viewBox: "0 0 24 24",
+  body: '<g fill="none" stroke="#149eca"><ellipse cx="12" cy="12" rx="11" ry="4"/><ellipse cx="12" cy="12" rx="11" ry="4" transform="rotate(60 12 12)"/><ellipse cx="12" cy="12" rx="11" ry="4" transform="rotate(120 12 12)"/></g><circle cx="12" cy="12" r="1.75" fill="#149eca"/>',
+};
+
+export function hasSiteOrStackIcon(name: string) {
+  return name === "react" || Object.hasOwn(STACK_AND_SITE_MARKS, name);
+}
+
+export function SiteOrStackIcon({ name, ...props }: IconProps & { name: string }) {
+  if (!hasSiteOrStackIcon(name)) return null;
+  const mark = name === "react" ? reactMark : STACK_AND_SITE_MARKS[name as keyof typeof STACK_AND_SITE_MARKS];
+  return <OfflineMark mark={mark} {...props} />;
 }
