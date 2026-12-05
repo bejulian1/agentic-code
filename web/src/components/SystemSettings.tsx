@@ -1,3 +1,4 @@
+import { ProjectIcon } from "./ProjectIcon.tsx";
 import { useEffect, useId, useState } from "react";
 import { Download, ExternalLink, FileJson, FileText, RefreshCw, Settings2, Trash2 } from "lucide-react";
 import type { AgentStatus, PermissionMode, Project, Thread } from "../../../shared/protocol.ts";
@@ -68,7 +69,7 @@ export function ProjectsSection({ projects: given, threads, defaultPermissionMod
     const count = threads?.filter(({ projectId, archived }) => projectId === project.id && !archived).length;
     return (
       <li key={project.id} className="t3-project-row" data-archived={project.archived || undefined}>
-        <span className="t3-project-dot" style={{ background: project.color ?? "var(--accent)" }} aria-hidden="true" />
+        <ProjectIcon project={project} size={20} />
         <div className="min-w-0 flex-1">
           <p className="t3-project-name"><Highlight text={project.name} />{project.archived && <span className="t3-tag">Arkivert</span>}</p>
           <p className="t3-muted t3-number t3-truncate" title={project.path}>{project.path}</p>

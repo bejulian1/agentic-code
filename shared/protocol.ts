@@ -30,7 +30,7 @@
  * DELETE  /secrets/:key                             — → void (204)
  * GET     /mcp-servers?projectId=…                   — → McpServerConfig[]
  * POST    /mcp-servers                              McpServerInput → McpServerConfig (201)
- * PATCH   /mcp-servers/:id                          Partial<McpServerInput> → McpServerConfig
+ * PATCH   /mcp-servers/:id                          McpServerPatch → McpServerConfig
  * DELETE  /mcp-servers/:id                          — → void (204)
  * POST    /mcp-servers/:id/test                     — → { ok, status?, message }
  * GET     /skills?projectId=…                        — → Skill[]
@@ -63,6 +63,9 @@
  * POST    /threads                                  CreateThread → Thread (201)
  * PATCH   /threads/:threadId                        UpdateThread → Thread
  * PUT     /threads/:threadId/review                 LinkReviewRequest → Thread
+ * GET     /threads/:threadId/children                — → SubagentSummary[]
+ * GET     /threads/:threadId/details                 — → ThreadDetails
+ * POST    /threads/:threadId/delegate                DelegateTaskRequest → DelegateTaskResult (201)
  * GET     /threads/:threadId/timeline               — → TimelineItem[] (oldest first)
  * POST    /threads/:threadId/turns                  StartTurnRequest → TurnReceipt (202)
  * POST    /threads/:threadId/cancel                 CancelRequest → void (204)
@@ -93,6 +96,8 @@ import type { CustomGitHostConfig, DetectedGitHost, GitHostCatalogEntry, LinkedR
 
 export type { AgentAuthMethod, AgentBrandId, AgentTier, CustomGitHostConfig, DetectedGitHost, LinkedReview };
 
+export const THEME_PRESETS = ["obsidian", "paper", "t3-chat", "grove", "ocean", "ember", "iris", "midnight", "nord", "high-contrast"] as const;
+export type ThemePreset = typeof THEME_PRESETS[number];
 export type ThemeMode = "system" | "dark" | "light";
 export type PermissionMode = "ask" | "auto" | "full";
 export type ComposerStyle = "roomy" | "compact";
@@ -123,6 +128,7 @@ export interface AgentStatus {
   driverMode?: "native-cli" | "acp" | "demo";
   description?: string;
   models: AgentModelOption[];
+  reasoningEfforts?: ReasoningEffort[];
   error?: string | null;
   installCommand: string;
   canTerminalInstall: boolean;
@@ -180,6 +186,7 @@ export interface Project {
   name: string;
   path: string;
   color?: string | null;
+  icon?: string | null;
   pinned: boolean;
   archived: boolean;
   permissionMode: PermissionMode;
@@ -214,6 +221,8 @@ export interface Thread {
   lastStatus?: "idle" | "done" | "error" | "stopped";
   linkedReview?: LinkedReview | null;
   parentThreadId?: string | null;
+  role?: string | null;
+  isolation?: DelegationIsolation | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -230,6 +239,56 @@ export interface PlanStep {
   status: "pending" | "in_progress" | "completed";
 }
 
+export type DelegationIsolation = "shared" | "worktree";
+export type SubagentStatus = "running" | "done" | "error" | "stopped";
+
+export interface DelegateTaskRequest {
+  task: string;
+  title?: string;
+  role?: string;
+  target?: { agentId?: string; modelId?: string | null; reasoningEffort?: ReasoningEffort };
+  isolation?: DelegationIsolation;
+  branch?: string;
+  mode?: "async" | "wait";
+  timeoutMs?: number;
+  clientRequestId?: string;
+}
+
+export interface SubagentSummary {
+  taskId: string;
+  childThreadId: string;
+  title: string;
+  role?: string;
+  isolation: DelegationIsolation;
+  agentId: string;
+  modelId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  status: SubagentStatus;
+  running: boolean;
+  awaitingApproval: boolean;
+  summary?: string;
+  error?: string;
+}
+
+export type DelegateTaskResult = SubagentSummary & { waitTimedOut: boolean };
+
+export interface ThreadUsage { inputTokens: number; outputTokens: number; turns: number }
+
+export interface ThreadDetails {
+  threadId: string;
+  parentThreadId: string | null;
+  children: SubagentSummary[];
+  agentId: string;
+  modelId: string | null;
+  worktreePath: string | null;
+  branch: string | null;
+  tags: string[];
+  linkedReview: LinkedReview | null;
+  checkpoints: TurnCheckpoint[];
+  usage: ThreadUsage;
+}
+
 export type TimelineItem = TimelineBase & (
   | { type: "user"; text: string; attachmentIds?: string[] }
   | { type: "assistant"; text: string; streaming: boolean }
@@ -239,6 +298,8 @@ export type TimelineItem = TimelineBase & (
   | { type: "approval"; approvalId: string; title: string; detail?: string; status: "pending" | "allowed" | "denied" | "cancelled" }
   | { type: "plan"; steps: PlanStep[] }
   | { type: "notice"; level: "info" | "warning" | "error"; text: string }
+  | ({ type: "subagent" } & Omit<SubagentSummary, "running" | "awaitingApproval" | "error">)
+  | { type: "html_preview"; title?: string; html: string; height?: number }
   | { type: "model_switch"; agentId: string; modelId: string | null; previousAgentId: string; previousModelId: string | null }
 );
 
@@ -349,10 +410,12 @@ export interface AppSettings {
   worktreePrefix?: string;
   agentConfigs?: Record<string, AgentRuntimeConfig>;
   customAgents?: CustomAgentDefinition[];
-  themePreset?: "obsidian" | "paper" | "midnight" | "nord" | "high-contrast";
+  themePreset?: ThemePreset;
   accentColor?: string;
   fontFamily?: string;
   monoFontFamily?: string;
+  composerFontFamily?: string;
+  chatWidth?: "comfortable" | "wide" | "full";
   panelAnimations?: boolean;
   timestampFormat?: "locale" | "12-hour" | "24-hour";
   diffLayout?: "stacked" | "split";
@@ -462,6 +525,8 @@ export interface McpServerInput {
   enabled?: boolean;
   projectId?: string | null;
 }
+export type McpServerPatch = Partial<McpServerInput> & { keepEnv?: string[]; keepHeaders?: string[] };
+
 export interface McpServerConfig extends Omit<McpServerInput, "headers" | "env" | "enabled"> {
   id: string;
   headers: Record<string, SecretMetadata>;

@@ -15,7 +15,7 @@ import {
 import { highlight, languageLabel, normalizeLanguage } from "../lib/highlight.ts";
 import { classifyLink, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, type LinkInfo } from "../lib/links.ts";
 import { cachedMermaid, isMermaidLanguage, renderMermaid, type MermaidResult } from "../lib/mermaid.ts";
-import { GitHostBrandIcon } from "./BrandIcons.tsx";
+import { GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
 
 if (import.meta.env) void import("katex/dist/katex.min.css");
@@ -97,8 +97,21 @@ function MathFormula({ tex, display }: { tex: string; display: boolean }) {
 
 const siteIcons: Record<string, LucideIcon> = { docs: BookOpen, npm: Package, local: Server, video: CirclePlay, mail: Mail };
 
-function LinkIcon({ info }: { info: LinkInfo }) {
+const siteMarks: Record<string, string> = {
+  "npmjs.com": "npm", "npmjs.org": "npm", "youtube.com": "youtube", "m.youtube.com": "youtube", "youtu.be": "youtube",
+  "linear.app": "linear", "notion.so": "notion", "notion.site": "notion", "figma.com": "figma", "vercel.com": "vercel",
+  "cloudflare.com": "cloudflare", "supabase.com": "supabase", "discord.com": "discord", "discord.gg": "discord",
+  "stripe.com": "stripe", "openai.com": "openai", "anthropic.com": "anthropic", "nextjs.org": "nextjs",
+  "tailwindcss.com": "tailwindcss", "nodejs.org": "nodejs", "go.dev": "go", "react.dev": "react",
+  "typescriptlang.org": "typescript", "vite.dev": "vite", "python.org": "python", "rust-lang.org": "rust",
+  "docker.com": "docker", "vuejs.org": "vue", "svelte.dev": "svelte", "electronjs.org": "electron",
+  "postgresql.org": "postgresql", "sqlite.org": "sqlite",
+};
+
+function LinkIcon({ info, hostname }: { info: LinkInfo; hostname: string }) {
   if (info.kind === "git") return <GitHostBrandIcon icon={info.host} size={13} className="md-link-icon" />;
+  const host = Object.keys(siteMarks).find(key => hostname === key || hostname.endsWith("." + key));
+  if (host) return <SiteOrStackIcon name={siteMarks[host]} size={13} className="md-link-icon" />;
   if (info.kind === "site") {
     const Icon = siteIcons[info.site];
     return <Icon size={13} strokeWidth={2} aria-hidden="true" className="md-link-icon" />;
@@ -117,7 +130,7 @@ function SmartLink({ href, label, bare }: { href: string; label?: ReactNode; bar
     <a href={href.trim().replace(/^<(.*)>$/, "$1")} target="_blank" rel="noopener noreferrer" referrerPolicy="no-referrer" title={title}
       data-link={info.kind === "git" ? info.host : info.kind === "site" ? info.site : "external"}
       className={ref ? "md-ref" : "md-link"}>
-      <LinkIcon info={info} />
+      <LinkIcon info={info} hostname={url.hostname} />
       <span className="md-link-text">{text}</span>
       {info.kind === "external" && <ExternalLink size={11} strokeWidth={2.25} aria-hidden="true" className="md-link-external" />}
     </a>
@@ -469,23 +482,34 @@ export function previewThemeTokens(scheme: ColorScheme): Record<string, string> 
  * The document for a sandboxed preview. The frame runs without allow-same-origin, so it has an
  * opaque origin; the CSP blocks every network request, and the only message it sends is its height.
  */
-export function buildPreviewDocument(code: string, lang: string, scheme: ColorScheme) {
+export function buildPreviewDocument(code: string, lang: string, scheme: ColorScheme, staticPreview = false) {
   const svg = normalizeLanguage(lang) === "svg";
   const tokens = Object.entries(previewThemeTokens(scheme)).map(([name, value]) => `${name}:${value}`).join(";");
   const head = [
+    '<base target="_blank">',
     "<meta charset=\"utf-8\">",
-    "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:\">",
+    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${staticPreview ? "'none'" : "'unsafe-inline'"}; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'">`,
     "<meta name=\"referrer\" content=\"no-referrer\">",
     `<style>:root{color-scheme:${scheme};${tokens}}html,body{margin:0;height:auto}body{padding:16px;font:14px/1.55 var(--font-sans);`
       + "background:var(--background);color:var(--foreground)}"
       + (svg ? "body{display:flex;justify-content:center;align-items:center;min-height:120px}svg{max-width:100%;height:auto}" : "")
       + "img,video,canvas{max-width:100%}</style>",
-    "<script>(()=>{let last=0;const post=()=>{const b=document.body;if(!b)return;const h=Math.ceil(b.getBoundingClientRect().height);"
+    staticPreview ? "" : "<script>(()=>{let last=0;const post=()=>{const b=document.body;if(!b)return;const h=Math.ceil(b.getBoundingClientRect().height);"
       + "if(h!==last){last=h;parent.postMessage({agenticPreviewHeight:h},\"*\")}};"
       + "new ResizeObserver(post).observe(document.documentElement);addEventListener(\"DOMContentLoaded\",()=>{post();"
       + "new ResizeObserver(post).observe(document.body)});addEventListener(\"load\",post)})()</script>",
   ].join("");
-  const body = code.replace(/^\s*<!doctype[^>]*>/i, "");
+  let body = code.replace(/^\s*<!doctype[^>]*>/i, "");
+  if (staticPreview) {
+    const template = document.createElement("template");
+    template.innerHTML = body;
+    for (const element of template.content.querySelectorAll("a, area")) {
+      while (element.firstChild) element.before(element.firstChild);
+      element.remove();
+    }
+    for (const element of template.content.querySelectorAll("meta[http-equiv], base, iframe, frame, object, embed, template")) element.remove();
+    body = template.innerHTML;
+  }
   return `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
 }
 
@@ -507,6 +531,16 @@ function PreviewFrame({ code, lang }: { code: string; lang: string }) {
     <iframe ref={frame} title="Forhåndsvisning" className="md-preview" sandbox="allow-scripts" referrerPolicy="no-referrer"
       loading="lazy" srcDoc={srcDoc} style={{ height }} />
   );
+}
+
+export function HtmlTimelinePreview({ html, title, height }: { html: string; title?: string; height?: number }) {
+  const scheme = useColorScheme();
+  const srcDoc = useMemo(() => buildPreviewDocument(html, "html", scheme, true), [html, scheme]);
+  return <section className="overflow-hidden rounded-lg border border-border" aria-label={title || "HTML-forhåndsvisning"}>
+    {title && <h3 className="border-b border-border px-3 py-2 text-sm font-medium">{title}</h3>}
+    <iframe title={title || "HTML-forhåndsvisning"} className="md-preview" sandbox="" referrerPolicy="no-referrer" loading="lazy"
+      style={{ height: Math.max(80, Math.min(2000, height ?? 300)) }} srcDoc={srcDoc} />
+  </section>;
 }
 
 async function copyText(value: string) {

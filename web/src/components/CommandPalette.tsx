@@ -1,7 +1,8 @@
-import { useEffect, useId, useState } from "react";
+import { useId, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
-import { Box, Command, Folder, GitBranch, MessageSquare, Plus, Search, Settings, SunMoon, WandSparkles } from "lucide-react";
+import { Box, Command, Folder, GitBranch, MessageSquare, Search, SunMoon, WandSparkles, Info, Keyboard } from "lucide-react";
 import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
+import { bindingFor, COMMANDS, keyLabel, type CommandId, type Keybindings } from "../lib/keybindings.ts";
 import { BrandBadge, ModalFrame } from "./SettingsModal.tsx";
 import type { RenderAgentIcon } from "./SettingsModal.tsx";
 
@@ -31,21 +32,22 @@ export function filterPaletteItems<T extends PaletteItem>(items: readonly T[], q
 }
 
 const actions = [
-  { id: "new-thread", label: "Ny tråd", detail: "Alt+N", icon: Plus },
-  { id: "settings", label: "Innstillinger", keywords: ["settings"], icon: Settings },
   { id: "setup", label: "Sett opp flere agenter…", keywords: ["installasjon", "setup", "oppsett"], icon: WandSparkles },
   { id: "usage", label: "Bruk", keywords: ["tokens", "usage"], icon: Command },
   { id: "toggle-theme", label: "Bytt tema", keywords: ["lys", "mørk", "theme"], icon: SunMoon },
-  { id: "git-panel", label: "Git-panel", keywords: ["commit", "diff", "PR", "MR"], icon: GitBranch },
+  { id: "details", label: "Tråddetaljer", icon: Info },
 ] as const;
-export type PaletteActionId = typeof actions[number]["id"];
+export type PaletteActionId = typeof actions[number]["id"] | CommandId;
 
 export interface CommandPaletteProps {
   open: boolean;
   threads: readonly Thread[];
   projects: readonly Project[];
   agents: readonly AgentStatus[];
-  onOpen?: () => void;
+  settingsKeybindings?: Keybindings;
+  hasProject?: boolean;
+  hasThread?: boolean;
+  canShowDetails?: boolean;
   onClose: () => void;
   onAction: (action: PaletteActionId) => void;
   onSelectThread: (threadId: string) => void;
@@ -59,19 +61,7 @@ interface CommandItem extends PaletteItem {
   run: () => void;
 }
 
-export function CommandPalette({ open, onOpen, onClose, ...props }: CommandPaletteProps) {
-  useEffect(() => {
-    if (!onOpen) return;
-    const show = (event: globalThis.KeyboardEvent) => {
-      if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey || event.shiftKey ||
-        !(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== "k") return;
-      event.preventDefault();
-      if (!open) onOpen();
-    };
-    window.addEventListener("keydown", show);
-    return () => window.removeEventListener("keydown", show);
-  }, [onOpen, open]);
-
+export function CommandPalette({ open, onClose, ...props }: CommandPaletteProps) {
   return (
     <ModalFrame open={open} onClose={onClose} title="Kommandopalett" widthClass="max-w-xl" header={false}>
       <PaletteSearch {...props} onClose={onClose} />
@@ -80,15 +70,20 @@ export function CommandPalette({ open, onOpen, onClose, ...props }: CommandPalet
 }
 
 function PaletteSearch({
-  threads, projects, agents, renderAgentIcon, onClose, onAction, onSelectThread, onSelectProject, onSelectAgent,
-}: Omit<CommandPaletteProps, "open" | "onOpen">) {
+  threads, projects, agents, renderAgentIcon, settingsKeybindings, hasProject, hasThread, canShowDetails, onClose, onAction, onSelectThread, onSelectProject, onSelectAgent,
+}: Omit<CommandPaletteProps, "open">) {
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const listId = useId();
   const projectNames = new Map(projects.map(({ id, name }) => [id, name]));
   const commands: CommandItem[] = [
-    ...actions.map(({ id, label, icon: Icon, ...search }): CommandItem => ({
+    ...actions.filter(({ id }) => id !== "details" || hasThread && canShowDetails).map(({ id, label, icon: Icon, ...search }): CommandItem => ({
       id, group: "Handlinger", label, ...search, icon: <Icon size={16} />, run: () => onAction(id),
+    })),
+    ...COMMANDS.filter(command => command.id !== "palette"
+      && (command.scope !== "project" || hasProject) && (command.scope !== "thread" || hasThread)).map((command): CommandItem => ({
+      id: command.id, group: "Handlinger", label: command.label, detail: keyLabel(bindingFor(command, settingsKeybindings)),
+      icon: command.id === "git-panel" ? <GitBranch size={16} /> : <Keyboard size={16} />, run: () => onAction(command.id),
     })),
     ...threads.filter((thread) => !thread.archived).map((thread): CommandItem => ({
       id: thread.id, group: "Tråder", label: thread.title, detail: projectNames.get(thread.projectId),
@@ -109,7 +104,7 @@ function PaletteSearch({
 
   function execute(item: CommandItem) {
     onClose();
-    item.run();
+    requestAnimationFrame(item.run);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLInputElement>) {

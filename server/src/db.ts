@@ -1,17 +1,17 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, closeSync, openSync, statSync } from "node:fs";
-import { basename, dirname } from "node:path";
+import { chmodSync, closeSync, fstatSync, openSync, readSync, statSync, constants } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { SQLInputValue } from "node:sqlite";
 import { ANTIGRAVITY_API_KEY, DEFAULT_REASONING_EFFORT, REASONING_EFFORTS, USAGE_PERIOD_MS, USAGE_PERIODS } from "../../shared/protocol.ts";
 import type {
-  AppSettings, ReasoningEffort, CreateProject, CreateThread, LinkedReview, Project, Thread, TimelineItem,
-  ThreadSearchResult, AgentUsageWindow, StorageStats, TurnReceipt, UpdateProject, UpdateThread, UsagePeriod, UsageSummary, UsageWindow,
+  AppSettings, ReasoningEffort, CreateProject, LinkedReview, Project, Thread, TimelineItem,
+  ThreadSearchResult, AgentUsageWindow, StorageStats, TurnReceipt, UpdateProject, ThreadUsage, UsagePeriod, UsageSummary, UsageWindow,
 } from "../../shared/protocol.ts";
 
 import { Attachments } from "./attachments.ts";
 import { releaseCheckpoint, type StoredCheckpoint } from "./checkpoints.ts";
-import { AppError } from "./store-types.ts";
+import { AppError, type NewThread, type ThreadPatch } from "./store-types.ts";
 import { canonicalAgentId } from "./agents.ts";
 import { McpServers } from "./mcp-servers.ts";
 import { Secrets } from "./secrets.ts";
@@ -43,7 +43,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   worktreePrefix: "ac/",
   agentConfigs: {},
   customAgents: [],
-  themePreset: "obsidian", accentColor: "", fontFamily: "", monoFontFamily: "", panelAnimations: true,
+  themePreset: "obsidian", accentColor: "", fontFamily: "", monoFontFamily: "", composerFontFamily: "", chatWidth: "comfortable", panelAnimations: true,
   timestampFormat: "locale", diffLayout: "stacked", diffWordWrap: false, diffHideTestFiles: false,
   showTokenCounts: false, threadTitleInstructions: "", idleCompactionMinutes: 0,
   sidebarAutoSettleDays: 0, sidebarProjectSortOrder: "updated_at", sidebarThreadSortOrder: "updated_at",
@@ -56,7 +56,7 @@ const FIVE_HOURS = 5 * 60 * 60 * 1000;
 const SEVEN_DAYS = 7 * 24 * 60 * 60 * 1000;
 
 const PROJECT_FIELDS = `
-  id, name, path, color, pinned, archived, permission_mode AS permissionMode,
+  id, name, path, color, icon, pinned, archived, permission_mode AS permissionMode,
   default_agent_id AS defaultAgentId, default_model_id AS defaultModelId,
   fallback_agent_id AS fallbackAgentId, default_workspace_mode AS defaultWorkspaceMode,
   actions_json AS actions, created_at AS createdAt, updated_at AS updatedAt`;
@@ -66,7 +66,7 @@ const THREAD_FIELDS = `
   worktree_path AS worktreePath,
   branch, pinned, archived, unread, snoozed_until AS snoozedUntil, running,
   awaiting_approval AS awaitingApproval, last_status AS lastStatus,
-  linked_review_json AS linkedReview, parent_thread_id AS parentThreadId,
+  linked_review_json AS linkedReview, parent_thread_id AS parentThreadId, role, isolation,
   created_at AS createdAt, updated_at AS updatedAt`;
 
 type ProjectRow = Omit<Project, "pinned" | "archived" | "actions"> & {
@@ -86,10 +86,42 @@ type ThreadRow = Omit<Thread, "planMode" | "reasoningEffort" | "pinned" | "archi
   linkedReview: string | null;
   lastStatus: Thread["lastStatus"] | null;
 };
-type NewThread = Omit<CreateThread, "branch"> & { id?: string; worktreePath?: string | null; branch?: string | null; agentId: string };
-type ThreadPatch = UpdateThread & Partial<Pick<Thread,
-  "running" | "awaitingApproval" | "lastStatus" | "linkedReview" | "worktreePath" | "branch"
->>;
+function detectProjectIcon(root: string): string | null {
+  const has = (...paths: string[]) => paths.some(path => {
+    try { return statSync(join(root, path), { throwIfNoEntry: false })?.isFile(); }
+    catch { return false; }
+  });
+  let dependencies: Record<string, unknown> = {};
+  try {
+    const fd = openSync(join(root, "package.json"), constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const file = fstatSync(fd);
+      const { size } = file;
+      if (size > 0 && size <= 256 * 1024 && file.isFile()) {
+        const buffer = Buffer.alloc(size);
+        const content = JSON.parse(buffer.subarray(0, readSync(fd, buffer)).toString("utf8"));
+        dependencies = { ...content.dependencies, ...content.devDependencies };
+      }
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    // Other root markers still apply when the Node manifest is missing or unreadable.
+  }
+  if (dependencies.next || has("next.config.js", "next.config.mjs", "next.config.ts")) return "nextjs";
+  if (dependencies.electron || has("electron.vite.config.ts", "electron-builder.yml")) return "electron";
+  if (dependencies.svelte || has("svelte.config.js", "svelte.config.ts")) return "svelte";
+  if (dependencies.vue || dependencies.nuxt) return "vue";
+  if (dependencies.react) return "react";
+  if (dependencies.vite || has("vite.config.ts", "vite.config.js", "vite.config.mjs")) return "vite";
+  if (has("tsconfig.json")) return "typescript";
+  if (has("package.json")) return "nodejs";
+  if (has("pyproject.toml", "requirements.txt", "Pipfile", "setup.py")) return "python";
+  if (has("Cargo.toml")) return "rust";
+  if (has("go.mod", "go.work")) return "go";
+  if (has("Dockerfile", "compose.yml", "compose.yaml", "docker-compose.yml", "docker-compose.yaml")) return "docker";
+  return null;
+}
 
 function toProject(row: ProjectRow): Project {
   return { ...row, defaultAgentId: row.defaultAgentId && canonicalAgentId(row.defaultAgentId),
@@ -184,7 +216,15 @@ export class AppStore {
         this.db.exec("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT");
       }
       if (!threadColumns.some(({ name }) => name === "tags_json")) this.db.exec("ALTER TABLE threads ADD COLUMN tags_json TEXT");
+      for (const column of ["role", "isolation", "delegation_request_id"]) {
+        if (!threadColumns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE threads ADD COLUMN ${column} TEXT`);
+      }
+      const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as { name: string }[];
+      if (!projectColumns.some(({ name }) => name === "icon")) this.db.exec("ALTER TABLE projects ADD COLUMN icon TEXT");
       this.db.exec(`
+        CREATE INDEX IF NOT EXISTS threads_by_parent ON threads(parent_thread_id);
+        CREATE UNIQUE INDEX IF NOT EXISTS delegation_requests ON threads(parent_thread_id, delegation_request_id)
+          WHERE delegation_request_id IS NOT NULL;
         CREATE TABLE IF NOT EXISTS turn_checkpoints (
           id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
           checkpoint_json TEXT NOT NULL
@@ -403,12 +443,13 @@ export class AppStore {
   createProject(input: CreateProject): Project {
     const now = Date.now();
     const row = this.db.prepare(`
-      INSERT INTO projects (id, name, path, color, pinned, archived, permission_mode, default_agent_id,
+      INSERT INTO projects (id, name, path, color, icon, pinned, archived, permission_mode, default_agent_id,
         default_model_id, fallback_agent_id, default_workspace_mode, actions_json, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       RETURNING ${PROJECT_FIELDS}
     `).get(
       randomUUID(), input.name ?? (basename(input.path) || input.path), input.path, input.color ?? null,
+      input.icon === undefined ? detectProjectIcon(input.path) : input.icon,
       Number(input.pinned ?? false), Number(input.archived ?? false), input.permissionMode ?? this.getSettings().defaultPermissionMode ?? "ask",
       input.defaultAgentId ?? null, input.defaultModelId ?? null, input.fallbackAgentId ?? null,
       input.defaultWorkspaceMode ?? "local", JSON.stringify(input.actions ?? []), now, now,
@@ -420,6 +461,7 @@ export class AppStore {
     const row = this.update<ProjectRow>("projects", PROJECT_FIELDS, id, {
       name: patch.name,
       color: patch.color,
+      icon: patch.icon,
       pinned: flag(patch.pinned),
       archived: flag(patch.archived),
       permission_mode: patch.permissionMode,
@@ -466,12 +508,35 @@ export class AppStore {
     return row ? toThread(row) : null;
   }
 
+  listChildThreads(parentThreadId: string): Thread[] {
+    return (this.db.prepare(`SELECT ${THREAD_FIELDS} FROM threads WHERE parent_thread_id = ? ORDER BY created_at, rowid`)
+      .all(parentThreadId) as ThreadRow[]).map(toThread);
+  }
+
+  findDelegation(parentThreadId: string, requestId: string): Thread | null {
+    const row = this.db.prepare(`SELECT ${THREAD_FIELDS} FROM threads WHERE parent_thread_id = ? AND delegation_request_id = ?`)
+      .get(parentThreadId, requestId) as ThreadRow | undefined;
+    return row ? toThread(row) : null;
+  }
+
+  getTimelineItem(threadId: string, itemId: string): TimelineItem | null {
+    const row = this.db.prepare("SELECT item_json FROM timeline_items WHERE thread_id = ? AND id = ?")
+      .get(threadId, itemId) as { item_json: string } | undefined;
+    return row ? JSON.parse(row.item_json) as TimelineItem : null;
+  }
+
+  getThreadUsage(threadId: string): ThreadUsage {
+    return this.db.prepare(`SELECT COALESCE(SUM(input_tokens), 0) AS inputTokens,
+      COALESCE(SUM(output_tokens), 0) AS outputTokens, COUNT(*) AS turns FROM usage_events WHERE thread_id = ?`)
+      .get(threadId) as unknown as ThreadUsage;
+  }
+
   createThread(input: NewThread): Thread {
     const now = Date.now();
     const row = this.db.prepare(`
       INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, plan_mode, reasoning_effort,
-        worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, tags_json, created_at, updated_at)
-      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, tags_json, role, isolation, delegation_request_id, created_at, updated_at)
+      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM projects WHERE id = ?
       RETURNING ${THREAD_FIELDS}
     `).get(
@@ -480,7 +545,7 @@ export class AppStore {
       input.reasoningEffort ?? this.getSettings().defaultReasoningEffort ?? DEFAULT_REASONING_EFFORT, input.worktreePath ?? null,
       input.branch ?? null, Number(input.pinned ?? false), Number(input.archived ?? false),
       Number(input.unread ?? false), input.snoozedUntil ?? null, input.parentThreadId ?? null, JSON.stringify(input.tags ?? []),
-      now, now, input.projectId,
+      input.role ?? null, input.isolation ?? null, input.delegationRequestId ?? null, now, now, input.projectId,
     ) as ThreadRow | undefined;
     if (!row) throw new Error("Fant ikke prosjektet.");
     return toThread(row);
@@ -636,6 +701,12 @@ export class AppStore {
     this.db.prepare(`INSERT INTO turn_checkpoints VALUES (?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET checkpoint_json = excluded.checkpoint_json`)
       .run(checkpoint.id, checkpoint.threadId, JSON.stringify(checkpoint));
+  }
+
+  htmlPreviewCounts(threadId: string, turnId: string | null) {
+    return this.db.prepare(`SELECT count(*) AS thread, count(*) FILTER (WHERE turn_id IS ?) AS turn
+      FROM timeline_items WHERE thread_id = ? AND json_extract(item_json, '$.type') = 'html_preview'`)
+      .get(turnId, threadId) as { thread: number; turn: number };
   }
 
   getTimeline(threadId: string): TimelineItem[] {

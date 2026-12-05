@@ -6,6 +6,7 @@ export type ThreadPatch = UpdateThread & Partial<Pick<Thread, "running" | "await
 
 export type NewThread = Omit<CreateThread, "branch"> & {
   id?: string; agentId: string; worktreePath?: string | null; branch?: string | null;
+  role?: Thread["role"]; isolation?: Thread["isolation"]; delegationRequestId?: string;
 };
 
 export interface AppStoreLike {

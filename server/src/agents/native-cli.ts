@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
+import { mkdtempSync, readdirSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawn } from "node:child_process";
 import { stripVTControlCharacters } from "node:util";
 import type { Thread } from "../../../shared/protocol.ts";
-import { AcpFailure, classifyAgentError } from "../acp-client.ts";
+import { AcpFailure, classifyAgentError, scrubbedAgentEnvironment, type AcpMcpServer } from "../acp-client.ts";
+import { bridgeEnvironment, bridgeTokenEnv, localBridgeName } from "../mcp-transport.ts";
 import { asRecord } from "../store-types.ts";
 import { terminateProcess } from "./child-process.ts";
 import type { AgentCommand } from "./runtime.ts";
@@ -24,20 +30,111 @@ function display(value: unknown) {
   return stripVTControlCharacters(typeof value === "string" ? value : JSON.stringify(value)).slice(0, 16_000);
 }
 
-function argumentsFor(runtime: AgentCommand, thread: Thread, modelId: string | null): string[] {
+function argumentsFor(runtime: AgentCommand, thread: Thread, modelId: string | null, mcpArgs: string[], allowBridge: boolean): string[] {
   const model = modelId ? ["--model", modelId] : [];
   const extra = runtime.args ?? [];
   if (runtime.native === "codex") {
     const sandbox = thread.planMode || thread.permissionMode === "ask" ? "read-only"
       : thread.permissionMode === "full" ? "danger-full-access" : "workspace-write";
     const effort = thread.reasoningEffort === "max" ? "xhigh" : thread.reasoningEffort ?? "high";
-    return ["--ask-for-approval", "never", "exec", ...extra, "--json", "--skip-git-repo-check",
-      "--sandbox", sandbox, "-c", 'model_reasoning_effort="' + effort + '"', ...model, "--", "-"];
+    return ["--ask-for-approval", "never", "exec", ...extra, ...mcpArgs, "--json", "--skip-git-repo-check",
+      "--sandbox", sandbox, "-c", 'shell_environment_policy.exclude=["AGENTIC_CODE_MCP_*"]', "-c", 'model_reasoning_effort="' + effort + '"', ...model, "--", "-"];
   }
   const mode = thread.planMode ? "plan" : thread.permissionMode === "full" ? "bypassPermissions"
     : thread.permissionMode === "auto" ? "acceptEdits" : "default";
-  return ["-p", ...extra, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-    "--permission-mode", mode, ...model, ...(thread.planMode ? ["--tools", "Read,Glob,Grep"] : [])];
+  return ["-p", ...extra, ...mcpArgs, "--output-format", "stream-json", "--verbose", "--include-partial-messages",
+    "--permission-mode", mode, ...model,
+    ...(allowBridge && mode !== "bypassPermissions" ? ["--allowedTools", `mcp__${localBridgeName}__*`] : []),
+    ...(thread.reasoningEffort && runtime.reasoningEfforts?.includes(thread.reasoningEffort) ? ["--effort", thread.reasoningEffort] : []),
+    ...(thread.planMode ? ["--tools", "Read,Glob,Grep"] : [])];
+}
+
+function configName(name: string) {
+  if (/^[a-z0-9_-]{1,64}$/i.test(name)) return name;
+  const base = name.replace(/[^a-z0-9_-]+/gi, "_").slice(0, 44);
+  const suffix = createHash("sha256").update(name).digest("hex").slice(0, 8);
+  return `${base}_${suffix}`;
+}
+
+export function sweepMcpDirectories(directory = tmpdir()) {
+  try {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const match = /^agentic-code-mcp-(?:(\d+)-)?[a-zA-Z0-9]{6}$/.exec(entry.name);
+      if (!match || !entry.isDirectory()) continue;
+      const path = join(directory, entry.name);
+      try {
+        if (match[1]) {
+          try { process.kill(Number(match[1]), 0); continue; }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") continue; }
+        } else if (Date.now() - statSync(path).mtimeMs < 86_400_000) {
+          // Older versions did not record the owner's PID.
+          continue;
+        }
+        rmSync(join(path, "servers.json"), { force: true });
+        rmdirSync(path);
+      } catch { /* Another process may have removed the directory. */ }
+    }
+  } catch { /* Temporary storage can be unavailable during startup. */ }
+}
+
+function mcpConfiguration(runtime: AgentCommand, servers: readonly AcpMcpServer[]) {
+  const env: NodeJS.ProcessEnv = { ...(runtime.env ?? scrubbedAgentEnvironment()) };
+  const args: string[] = [];
+  let directory: string | undefined;
+  const cleanup = () => { if (directory) rmSync(directory, { recursive: true, force: true }); };
+  if (!servers.length) return { env, args, cleanup };
+  if (runtime.native === "codex") {
+    for (const [index, server] of servers.entries()) {
+      const bridge = bridgeEnvironment(server);
+      const prefix = `mcp_servers.${bridge ? "agentic_code_threads" : configName(server.name)}.`;
+      const config = (name: string, value: string) => args.push("-c", prefix + name + "=" + value);
+      if (!("type" in server)) {
+        if (!server.env.length) {
+          config("command", JSON.stringify(server.command));
+          config("args", JSON.stringify(server.args));
+        } else {
+          // Resolve secret variables inside the stdio process instead of exposing values in argv.
+          const variables = Object.fromEntries(server.env.map(({ name, value }, i) => {
+            const variable = `AGENTIC_CODE_MCP_${index}_${i}`;
+            env[variable] = value;
+            return [name, variable];
+          }));
+          config("command", JSON.stringify(process.execPath));
+          config("args", JSON.stringify([fileURLToPath(new URL("../mcp-stdio-command.mjs", import.meta.url)),
+            JSON.stringify(variables), server.command, ...server.args]));
+          config("env_vars", JSON.stringify(Object.values(variables)));
+        }
+      } else if (server.type === "http") {
+        config("url", JSON.stringify(server.url));
+        if (bridge) {
+          env[bridgeTokenEnv] = bridge[bridgeTokenEnv];
+          config("bearer_token_env_var", JSON.stringify(bridgeTokenEnv));
+          config("tool_timeout_sec", "50");
+        } else if (server.headers.length) {
+          const headers = server.headers.map(({ name, value }, i) => {
+            const variable = `AGENTIC_CODE_MCP_${index}_${i}`;
+            env[variable] = value;
+            return `${JSON.stringify(name)} = "${variable}"`;
+          });
+          config("env_http_headers", `{ ${headers.join(", ")} }`);
+        }
+      }
+    }
+  } else {
+    directory = mkdtempSync(join(tmpdir(), `agentic-code-mcp-${process.pid}-`));
+    const path = join(directory, "servers.json");
+    try {
+      const mcpServers = Object.fromEntries(servers.map(server => [configName(server.name), "type" in server
+        ? { type: server.type, url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }
+        : { type: "stdio", command: server.command, args: server.args, env: Object.fromEntries(server.env.map(({ name, value }) => [name, value])) }]));
+      writeFileSync(path, JSON.stringify({ mcpServers }), { mode: 0o600, flag: "wx" });
+      args.push("--mcp-config", path);
+    } catch (error) {
+      cleanup();
+      throw error;
+    }
+  }
+  return { env, args, cleanup };
 }
 
 function consumeEvents(provider: AgentCommand["native"], streams: Streams) {
@@ -143,11 +240,19 @@ function consumeEvents(provider: AgentCommand["native"], streams: Streams) {
 const maxFrame = 2 * 1024 * 1024;
 export async function runNativeTurn(
   runtime: AgentCommand, cwd: string, thread: Thread, modelId: string | null, prompt: string, signal: AbortSignal, streams: Streams,
+  mcpServers: readonly AcpMcpServer[] = [],
 ): Promise<Usage> {
   signal.throwIfAborted();
-  const child = spawn(runtime.command, argumentsFor(runtime, thread, modelId), {
-    cwd, env: runtime.env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
-  });
+  const mcp = mcpConfiguration(runtime, mcpServers);
+  let child;
+  try {
+    child = spawn(runtime.command, argumentsFor(runtime, thread, modelId, mcp.args, mcpServers.some(server => !!bridgeEnvironment(server))), {
+      cwd, env: mcp.env, stdio: ["pipe", "pipe", "pipe"], detached: process.platform !== "win32", windowsHide: true,
+    });
+  } catch (error) {
+    mcp.cleanup();
+    throw error;
+  }
   const closed = new Promise<number | null>(resolve => child.once("close", resolve));
   let stopping: Promise<void> | undefined;
   const stop = () => { stopping ??= terminateProcess(child, closed); };
@@ -197,6 +302,6 @@ export async function runNativeTurn(
   } finally {
     signal.removeEventListener("abort", stop);
     stop();
-    await stopping;
+    try { await stopping; } finally { mcp.cleanup(); }
   }
 }

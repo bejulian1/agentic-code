@@ -1,12 +1,14 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowRight, Brain, Check, ChevronRight, Circle, CircleAlert, FileDiff, ListChecks, LoaderCircle,
+  ArrowRight, Bot, Brain, Check, ChevronRight, Circle, CircleAlert, FileDiff, ListChecks, LoaderCircle,
   ShieldAlert, Terminal, X,
 } from "lucide-react";
-import type { AgentStatus, ApprovalResponse, TimelineItem } from "../../../shared/protocol.ts";
+import type { AgentStatus, ApprovalResponse, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
 import { getPendingApproval, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
-import { Markdown, MarkdownSettings, renderInline } from "./RichMarkdown.tsx";
+import { api } from "../lib/api.ts";
+import { formatTimestamp } from "../lib/themes.ts";
+import { HtmlTimelinePreview, Markdown, MarkdownSettings, renderInline } from "./RichMarkdown.tsx";
 
 type Approval = Extract<TimelineItem, { type: "approval" }>;
 type Step = Extract<TimelineItem, { type: "thinking" | "tool" }>;
@@ -43,7 +45,7 @@ export function ApprovalCard({
             <X size={14} aria-hidden="true" /> Avslå <kbd className="font-sans opacity-70">Esc</kbd>
           </button>
           <button type="button" disabled={busy} aria-keyshortcuts="Enter" onClick={() => onDecision("allow")}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-xs font-semibold text-on-accent hover:opacity-90 disabled:opacity-50">
+            className="inline-flex items-center gap-1.5 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-accent hover:bg-primary-hover disabled:opacity-50">
             <Check size={14} aria-hidden="true" /> Tillat <kbd className="font-sans opacity-75">Enter</kbd>
           </button>
         </div>
@@ -253,10 +255,12 @@ interface TimelineProps {
   className?: string;
   /** Opens the diff in the Git panel. */
   onOpenDiff?: () => void;
+  onOpenThread?: (id: string) => void;
+  findRequest?: number;
 }
 
-export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
-  const { timeline, threadId, thread, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences } = useAppStore();
+export function Timeline({ className = "", onOpenDiff, onOpenThread, findRequest = 0 }: TimelineProps) {
+  const { timeline, threadId, thread, draftText, agents, running, respondingToApproval, respondToApproval, reportError, preferences, settings, threads } = useAppStore();
   const answeredBy = useMemo(() => turnAgents(timeline, thread?.agentId ?? null, thread?.modelId ?? null),
     [timeline, thread?.agentId, thread?.modelId]);
   function agentFor(turnId: string | null): TurnAgent | null {
@@ -269,6 +273,39 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
   const scroller = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const previousThread = useRef<string | null>(null);
+
+  const [findOpen, setFindOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [matchIndex, setMatchIndex] = useState(0);
+  const [usage, setUsage] = useState<{ threadId: string; value: ThreadUsage }>();
+  const findInput = useRef<HTMLInputElement>(null);
+  const seenFind = useRef(0);
+  const matches = useMemo(() => {
+    const term = query.trim().toLocaleLowerCase("nb-NO");
+    return term ? timeline.filter(item => (item.type === "user" || item.type === "assistant")
+      && item.text.toLocaleLowerCase("nb-NO").includes(term)).map(item => item.id) : [];
+  }, [query, timeline]);
+  const selectedMatch = matches[Math.min(matchIndex, matches.length - 1)];
+
+  useLayoutEffect(() => {
+    if (findRequest <= seenFind.current) return;
+    seenFind.current = findRequest;
+    setFindOpen(true);
+    requestAnimationFrame(() => { findInput.current?.focus(); findInput.current?.select(); });
+  }, [findRequest]);
+
+  useLayoutEffect(() => {
+    if (selectedMatch) scroller.current?.querySelector(`[data-message-id="${CSS.escape(selectedMatch)}"]`)?.scrollIntoView({ block: "center" });
+  }, [selectedMatch]);
+
+  useEffect(() => {
+    if (!threadId || !settings.showTokenCounts || running) return;
+    let active = true;
+    void api.getThreadDetails(threadId).then(details => {
+      if (active) setUsage({ threadId, value: details.usage });
+    }).catch(() => {});
+    return () => { active = false; };
+  }, [threadId, settings.showTokenCounts, running]);
 
   useLayoutEffect(() => {
     if (previousThread.current !== threadId) {
@@ -299,15 +336,35 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
     const { item } = row;
     switch (item.type) {
       case "user":
-        return <div key={item.id} className="ml-auto w-fit max-w-[88%] rounded-2xl border border-border bg-surface px-4 py-2.5" aria-label="Du">
+        return <div key={item.id} data-message-id={item.id} data-find-match={selectedMatch === item.id || undefined}
+          title={formatTimestamp(item.createdAt, settings.timestampFormat, true)} className="ml-auto w-fit max-w-[88%] rounded-2xl border border-border bg-surface px-4 py-2.5" aria-label="Du">
           <Markdown text={item.text} />
         </div>;
       case "assistant":
-        return <article key={item.id} aria-label="Agent" aria-busy={item.streaming} className={muted ? "text-[0.8125rem] text-muted" : ""}>
+        return <article key={item.id} data-message-id={item.id} data-find-match={selectedMatch === item.id || undefined}
+          title={formatTimestamp(item.createdAt, settings.timestampFormat, true)} aria-label="Agent" aria-busy={item.streaming} className={muted ? "text-[0.8125rem] text-muted" : ""}>
           <Markdown text={item.text} />
           {item.streaming && <span role="status" className="mt-1 inline-block size-2 rounded-full bg-accent motion-safe:animate-pulse"
             aria-label="Agenten skriver" />}
         </article>;
+      case "html_preview":
+        return <HtmlTimelinePreview key={item.id} html={item.html} title={item.title} height={item.height} />;
+      case "subagent": {
+        const child = threads.find(thread => thread.id === item.childThreadId);
+        const provider = agents.find(agent => agent.id === item.agentId);
+        const status = child?.awaitingApproval && item.status === "running" ? "Venter på godkjenning"
+          : { running: "Pågår", done: "Ferdig", error: "Feilet", stopped: "Stoppet" }[item.status];
+        return <section key={item.id} className="rounded-xl border border-border bg-surface p-3 text-sm" aria-label="Underagent">
+          <div className="flex items-center gap-2">
+            {provider ? <AgentBrandIcon brand={provider.brand} /> : <Bot size={16} />}
+            <button type="button" className="min-w-0 truncate rounded text-left font-medium hover:underline disabled:opacity-65"
+              disabled={!child || !onOpenThread} onClick={() => onOpenThread?.(item.childThreadId)}>{item.title}</button>
+            <span className="ml-auto shrink-0 text-xs text-muted" role="status">{status}</span>
+          </div>
+          <p className="mt-1 text-xs text-muted">{[provider?.name, item.role, item.branch].filter(Boolean).join(" · ")}</p>
+          {item.summary && <div className="mt-2 border-t border-border pt-2"><Markdown text={item.summary} /></div>}
+        </section>;
+      }
       case "diff":
         return <Diff key={item.id} path={item.path} patch={item.patch} />;
       case "approval":
@@ -352,6 +409,20 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
   }
 
   return (
+    <>
+    {findOpen && <form className="flex items-center gap-2 border-b border-border px-4 py-2" data-shortcut-scope=""
+      onSubmit={event => { event.preventDefault(); if (matches.length) setMatchIndex(index => (index + 1) % matches.length); }}>
+      <input ref={findInput} aria-label="Finn i tråd" placeholder="Finn i tråd" className="min-w-0 flex-1 rounded border border-border bg-surface px-2 py-1 text-sm"
+        value={query} onChange={event => { setQuery(event.target.value); setMatchIndex(0); }}
+        onKeyDown={event => {
+          if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); setQuery(""); setFindOpen(false); }
+        }} />
+      <span className="text-xs text-muted" aria-live="polite">{matches.length ? `${Math.min(matchIndex + 1, matches.length)} av ${matches.length}` : "Ingen treff"}</span>
+      <button type="submit" className="rounded px-2 py-1 text-xs hover:bg-hover" disabled={!matches.length}>Neste</button>
+      <button type="button" className="rounded p-1 hover:bg-hover" aria-label="Lukk søk i tråd" onClick={() => { setQuery(""); setFindOpen(false); }}>
+        <X size={15} />
+      </button>
+    </form>}
     <div ref={scroller} aria-label="Tidslinje" className={`min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain ${className}`}
       onScroll={(event) => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
@@ -359,7 +430,10 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
       }}>
       <MarkdownSettings math={preferences.renderMath}>
       <div className="w-[100cqw]">
-        <div className="mx-auto max-w-[808px] space-y-5 px-6 pt-10 pb-8 text-[0.875rem] leading-relaxed">
+        <div className="mx-auto max-w-[var(--chat-width)] space-y-5 px-6 pt-10 pb-8 text-[0.875rem] leading-relaxed">
+          {settings.showTokenCounts && usage && usage.threadId === threadId && <p className="text-right text-xs text-muted">
+            {usage.value.inputTokens.toLocaleString("nb-NO")} inn · {usage.value.outputTokens.toLocaleString("nb-NO")} ut
+          </p>}
           {splitTurns(timeline).map(({ turnId, items }, index) => {
             const live = running && turnId !== null && turnId === latestTurn;
             const { visible, folded, diffs, durationMs } = foldTurn(items, live || turnId === null);
@@ -389,5 +463,6 @@ export function Timeline({ className = "", onOpenDiff }: TimelineProps) {
       </div>
       </MarkdownSettings>
     </div>
+    </>
   );
 }

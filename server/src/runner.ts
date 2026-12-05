@@ -1,11 +1,12 @@
 import { randomUUID } from "node:crypto";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
   AgentStatus, Attachment, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
 } from "../../shared/protocol.ts";
-import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, type AcpMcpServer } from "./acp-client.ts";
+import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, sessionReasoningOptions, type AcpMcpServer } from "./acp-client.ts";
 import { canonicalAgentId, defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
+import { localBridgeStdio } from "./mcp-transport.ts";
 import { findCommands, type AgentCommand } from "./agents/runtime.ts";
 import { runNativeTurn } from "./agents/native-cli.ts";
 import type { Attachments } from "./attachments.ts";
@@ -26,20 +27,24 @@ export interface TurnRunnerOptions {
   broadcastThread?: (threadId: string, event: WsServerEvent) => void;
   bridgeServer?: (threadId: string) => AcpMcpServer;
   mcpServers?: (threadId: string) => readonly AcpMcpServer[];
+  releaseMcp?: (threadId: string) => void;
   attachments?: Attachments;
   saveCheckpoint?: (checkpoint: StoredCheckpoint) => void;
   onError?: (error: unknown) => void;
 }
 
 interface Run {
+  ancestors: string[];
   attachments: Attachment[];
   agentId: string;
+  modelId: string | null;
   thread: Thread;
   project: Project;
   receipt: TurnReceipt;
   controller: AbortController;
   approvals: Set<string>;
   emittedOutput: boolean;
+  compactHistory: boolean;
   completion?: Promise<void>;
 }
 
@@ -97,6 +102,7 @@ export class TurnRunner {
   private readonly options: TurnRunnerOptions;
   private readonly agents: NonNullable<TurnRunnerOptions["agents"]>;
   private readonly active = new Map<string, Run>();
+  private readonly pendingChildren = new Map<AbortController, string[]>();
   private readonly lockedProjects = new Set<string>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private closing = false;
@@ -108,6 +114,54 @@ export class TurnRunner {
   }
 
   isRunning(threadId: string): boolean { return this.active.has(threadId); }
+
+  turnContext(threadId: string) {
+    const run = this.active.get(threadId);
+    if (run) return { turnId: run.receipt.turnId, agentId: run.agentId, modelId: run.modelId };
+  }
+
+  private ancestors(parentId?: string | null) {
+    const ids: string[] = [];
+    while (parentId && !ids.includes(parentId)) {
+      ids.push(parentId);
+      parentId = this.store.getThread(parentId)?.parentThreadId;
+    }
+    return ids;
+  }
+
+  private checkCapacity(ancestors: string[]) {
+    const paths = [...this.pendingChildren.values()];
+    for (const run of this.active.values()) if (run.thread.isolation) paths.push(run.ancestors);
+    if (paths.filter(path => path[0] === ancestors[0]).length >= 8 ||
+        paths.filter(path => path.at(-1) === ancestors.at(-1)).length >= 16) {
+      throw new AppError(409, "delegation_limit", "Du kan kjøre opptil åtte underagenter per tråd og seksten i hele trådtreet samtidig.");
+    }
+    if (this.closing || ancestors.some(id => this.active.get(id)?.controller.signal.aborted)) {
+      throw new AppError(409, "delegation_stopped", "Den overordnede turen er stoppet.");
+    }
+  }
+
+  reserveChild(parentId: string) {
+    const ancestors = this.ancestors(parentId);
+    this.checkCapacity(ancestors);
+    const controller = new AbortController();
+    this.pendingChildren.set(controller, ancestors);
+    return { signal: controller.signal, release: () => this.pendingChildren.delete(controller) };
+  }
+
+  hasRunningDescendant(threadId: string) {
+    return [...this.active.values()].some(run => run.ancestors.includes(threadId)) ||
+      [...this.pendingChildren.values()].some(path => path.includes(threadId));
+  }
+
+  cancelTree(threadId: string) {
+    for (const [controller, path] of this.pendingChildren) {
+      if (path.includes(threadId)) controller.abort(new AppError(409, "delegation_stopped", "Delegeringen ble stoppet."));
+    }
+    for (const run of this.active.values()) {
+      if (run.thread.id === threadId || run.ancestors.includes(threadId)) run.controller.abort(new AcpFailure("aborted"));
+    }
+  }
 
   get runningCount() { return this.active.size; }
 
@@ -143,13 +197,17 @@ export class TurnRunner {
       throw new AppError(413, "attachments_too_large", "Vedleggene kan til sammen være opptil 32 MiB per melding.");
     }
     const receipt = { threadId, requestId: input.requestId, turnId: randomUUID() };
-    const run: Run = { thread, project, receipt, attachments, agentId: thread.agentId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
+    const interval = (this.store.getSettings().idleCompactionMinutes ?? 0) * 60_000;
+    const compactHistory = interval > 0 && Date.now() - thread.updatedAt >= interval;
+    const ancestors = this.ancestors(thread.parentThreadId);
+    if (thread.isolation) this.checkCapacity(ancestors);
+    const run: Run = { ancestors, thread, project, receipt, attachments, compactHistory, agentId: thread.agentId, modelId: thread.modelId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
     this.active.set(threadId, run);
     try {
       this.store.saveTurnReceipt(receipt);
       this.write(this.item(run, { type: "user", text: input.text, ...(attachments.length && { attachmentIds: attachments.map(({ id }) => id) }) }));
       const title = thread.title === "Ny tråd" || thread.title === "New thread"
-        ? cleanTitle(input.text, 64) || "Kodeforespørsel"
+        ? this.applyTitleTemplate(cleanTitle(input.text, 64) || "Kodeforespørsel", project.name)
         : thread.title;
       this.patchThread(threadId, { ...(title !== thread.title && { title }), running: true, awaitingApproval: false, lastStatus: "idle" });
     } catch (error) {
@@ -163,7 +221,7 @@ export class TurnRunner {
   cancel(threadId: string, turnId: string): void {
     getThread(this.store, threadId);
     const run = this.active.get(threadId);
-    if (run?.receipt.turnId === turnId) run.controller.abort(new AcpFailure("aborted"));
+    if (run?.receipt.turnId === turnId) this.cancelTree(threadId);
   }
 
   resolveApproval(threadId: string, approvalId: string, decision: Decision): void {
@@ -186,15 +244,22 @@ export class TurnRunner {
   }
 
   regenerateThreadTitle(threadId: string): { title: string; source: "local" } {
-    getThread(this.store, threadId);
+    const thread = getThread(this.store, threadId);
     const items = this.store.getTimeline(threadId);
     const titles = (type: "user" | "assistant") => items.flatMap((item) => item.type === type ? [cleanTitle(item.text)] : []);
     const userTitles = titles("user");
     const assistantTitles = titles("assistant");
     if (!userTitles.length && !assistantTitles.length) throw new AppError(400, "no_messages", "Legg til en melding før du lager en ny tittel.");
-    const title = userTitles.find(Boolean) ?? assistantTitles.find(Boolean) ?? "Samtale om kode";
+    const title = this.applyTitleTemplate(userTitles.find(Boolean) ?? assistantTitles.find(Boolean) ?? "Samtale om kode",
+      getProject(this.store, thread.projectId).name);
     this.patchThread(threadId, { title });
     return { title, source: "local" };
+  }
+
+  private applyTitleTemplate(title: string, project: string) {
+    const template = this.store.getSettings().threadTitleInstructions;
+    if (!template?.includes("{title}")) return title;
+    return template.replace(/\{(title|project)\}/g, (_, key) => key === "title" ? title : project).trim().slice(0, 256) || title;
   }
 
   private async execute(run: Run, prompt: string): Promise<void> {
@@ -216,7 +281,7 @@ export class TurnRunner {
       } catch (initial) {
         const settings = this.store.getSettings();
         const fallback = project.fallbackAgentId ?? settings.fallbackAgentId;
-        if (run.emittedOutput || controller.signal.aborted || !fallback || fallback === agentId || !isRetryable(initial)) throw initial;
+        if (thread.isolation || run.emittedOutput || controller.signal.aborted || !fallback || fallback === agentId || !isRetryable(initial)) throw initial;
         const ready = await this.readyAgent(fallback, controller.signal).catch(() => undefined);
         controller.signal.throwIfAborted();
         if (!ready?.ready) throw initial;
@@ -230,6 +295,7 @@ export class TurnRunner {
           : `${initial.message} Prøver på nytt med ${ready.name}.` });
         agentId = selection.agentId;
         run.agentId = agentId;
+        run.modelId = selection.modelId;
         usage = await this.drive(run, agentId, selection.modelId, prompt, streams);
       }
       controller.signal.throwIfAborted();
@@ -237,6 +303,7 @@ export class TurnRunner {
       this.options.broadcastGlobal?.({ type: "usage.updated", usage: this.store.getUsageSummary() });
     } catch (error) {
       const stopped = controller.signal.aborted || (error instanceof AcpFailure && error.kind === "aborted");
+      if (stopped) this.cancelTree(thread.id);
       status = stopped ? "stopped" : "error";
       if (!stopped && !(error instanceof AcpFailure)) this.options.onError?.(error);
       streams.finish(true);
@@ -261,6 +328,7 @@ export class TurnRunner {
         this.patchThread(thread.id, { running: false, awaitingApproval: false, lastStatus: status });
       } finally {
         this.active.delete(thread.id);
+        this.options.releaseMcp?.(thread.id);
       }
     }
   }
@@ -310,10 +378,11 @@ export class TurnRunner {
     run.controller.signal.throwIfAborted();
     const command = this.agents.commandFor(agentId);
     if (!agent.installed || !command) throw new AcpFailure("crash", `${agent.name} er utilgjengelig på denne maskinen.`);
+    if (run.thread.isolation && !agent.enabled) throw new AcpFailure("protocol", "Den valgte leverandøren er deaktivert.");
     if (!agent.ready) throw new AcpFailure(this.agents.failureFor?.(agentId) ?? "protocol", agent.error ?? `${agent.name} er ikke klar. Test agenten og prøv igjen.`);
     if (command.native) {
       return runNativeTurn(command, run.thread.worktreePath ?? run.project.path, run.thread, modelId,
-        this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams);
+        this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams, this.allServers(run.thread));
     }
     return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
   }
@@ -365,8 +434,11 @@ export class TurnRunner {
     const { thread } = run;
     const history = this.store.getTimeline(thread.id).filter((item) => item.turnId !== run.receipt.turnId &&
       (item.type === "user" || (item.type === "assistant" && !item.streaming))).slice(-20);
-    const transcript = history.map((item) => item.type === "user" || item.type === "assistant"
-      ? `${item.type === "user" ? "Bruker" : "Assistent"}: ${item.text}` : "").join("\n").slice(-24_000);
+    const transcript = history.map((item, index) => {
+      if (item.type !== "user" && item.type !== "assistant") return "";
+      const text = run.compactHistory && index < history.length - 6 && item.text.length > 480 ? item.text.slice(0, 479) + "…" : item.text;
+      return `${item.type === "user" ? "Bruker" : "Assistent"}: ${text}`;
+    }).join("\n").slice(-24_000);
     const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
     return `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
   }
@@ -416,9 +488,13 @@ export class TurnRunner {
         outputTokens: tokenCount(reported.outputTokens ?? reported.output_tokens ?? reported.output),
       };
     };
+    const mcpServers = pi ? this.allServers(thread) : [];
     const createClient = () => new AcpClient({
       ...command, cwd, signal,
-      ...(pi && { args: [...command.args ?? [], "--no-session", ...(thread.planMode || thread.permissionMode === "ask" ? ["--tools", "read"] : [])] }),
+      ...(pi && mcpServers.length && { env: { ...command.env, AGENTIC_CODE_PI_MCP_SERVERS: JSON.stringify(mcpServers) } }),
+      ...(pi && { args: [...command.args ?? [], "--no-session",
+        ...(thread.planMode || thread.permissionMode === "ask" ? ["--tools", "read"] : []),
+        ...(mcpServers.length ? ["--extension", fileURLToPath(new URL("./agents/pi-mcp.mjs", import.meta.url))] : [])] }),
       onUpdate: (update) => {
         if (signal.aborted) return;
         const content = asRecord(update.content);
@@ -474,6 +550,9 @@ export class TurnRunner {
           const separator = modelId.indexOf("/");
           if (separator < 1) throw new AcpFailure("protocol", "Velg en av de tilgjengelige Pi-modellene.");
           await client.piCommand("set_model", { provider: modelId.slice(0, separator), modelId: modelId.slice(separator + 1) });
+        }
+        if (thread.reasoningEffort && thread.isolation) {
+          await client.piCommand("set_thinking_level", { level: thread.reasoningEffort });
         }
         let failure: AcpFailure | undefined;
         const readResult = (entry: unknown, includeUsage: boolean) => {
@@ -531,6 +610,10 @@ export class TurnRunner {
         const model = findSessionConfig(session, "model");
         const currentModel = model?.currentValue ?? asRecord(session.models)?.currentModelId;
         if (modelId && modelId !== currentModel) await client.setModel(modelId, textValue(model?.id) || undefined);
+        const reasoning = sessionReasoningOptions(session);
+        if (thread.reasoningEffort && reasoning?.efforts.includes(thread.reasoningEffort) && reasoning.value !== thread.reasoningEffort) {
+          await client.setConfigOption(reasoning.id, thread.reasoningEffort);
+        }
         if (thread.planMode) {
           const config = findSessionConfig(session, "mode");
           const modes = asRecord(session.modes);
@@ -553,11 +636,21 @@ export class TurnRunner {
     }
   }
 
+  private configuredServers(thread: Thread) {
+    return thread.planMode || thread.permissionMode === "ask" ? [] : this.options.mcpServers?.(thread.id) ?? [];
+  }
+
+  private allServers(thread: Thread) {
+    const bridge = this.options.bridgeServer?.(thread.id);
+    return [...(bridge ? [bridge] : []), ...this.configuredServers(thread)];
+  }
+
   private async sessionServers(run: Run, capabilities?: Record<string, unknown>, env?: NodeJS.ProcessEnv) {
     const supports = (server: AcpMcpServer) => !("type" in server) || capabilities?.[server.type] === true;
     const bridge = this.options.bridgeServer?.(run.thread.id);
-    const builtIn = bridge && supports(bridge) ? [bridge] : [];
-    const configured = this.options.mcpServers?.(run.thread.id) ?? [];
+    const transport = bridge && (supports(bridge) ? bridge : localBridgeStdio(bridge));
+    const builtIn = transport ? [transport] : [];
+    const configured = this.configuredServers(run.thread);
     const servers: AcpMcpServer[] = [];
     for (const server of configured.filter(supports)) {
       if ("command" in server) {

@@ -1,5 +1,7 @@
 import type { Project } from "../../../shared/protocol.ts";
 
+import { hasSiteOrStackIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
+
 /** Up to two letters taken from the words (or the start) of a project name. */
 export function projectInitials(name: string): string {
   const words = name.normalize("NFKC").split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -16,11 +18,12 @@ export function projectHue(name: string): number {
 }
 
 export function ProjectIcon({ project, name, size = 16, className = "" }: {
-  project?: Pick<Project, "name" | "color"> | null;
+  project?: Pick<Project, "name" | "color" | "icon"> | null;
   name?: string;
   size?: number;
   className?: string;
 }) {
+  if (project?.icon && hasSiteOrStackIcon(project.icon)) return <SiteOrStackIcon name={project.icon} size={size} className={`shrink-0 ${className}`} />;
   const label = project?.name ?? name ?? "";
   if (!label) {
     return <span aria-hidden="true" style={{ width: size, height: size }}

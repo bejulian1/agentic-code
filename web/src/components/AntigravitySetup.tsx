@@ -8,7 +8,7 @@ import type { ActionResult } from "./SettingsPrimitives.tsx";
 const sourceLabels = {
   managed: "Agentic Code", "t3-managed": "T3 Code", override: "Valgt binærfil", path: "PATH", missing: "Ikke installert",
 };
-const authLabels: Record<AntigravityAuthMethod, string> = {
+export const authLabels: Record<AntigravityAuthMethod, string> = {
   "google-account": "Google-konto", "gemini-enterprise": "Gemini Enterprise",
   "gemini-api-key": "Gemini API-nøkkel", "vertex-ai": "Vertex AI",
 };
@@ -90,10 +90,10 @@ export function AntigravitySetup({ agent, config, secret, onSave, onProbe }: {
           </p>
           {runtime.version && !runtime.supportedVersion && <p className="t3-muted">Krever versjon {runtime.minimumVersion} eller nyere.</p>}
           <div className="t3-panel-actions">
-            {(runtime.source === "missing" || runtime.updateAvailable || runtime.source === "t3-managed" || installing) &&
+            {(runtime.source === "missing" || runtime.updateAvailable || runtime.source === "t3-managed" || runtime.source === "managed" || installing) &&
               <button type="button" className={outlineButtonClass} disabled={busy || installing}
                 onClick={() => void run(async () => setRuntime(await api.installAntigravity()))}>
-                {runtime.updateAvailable ? "Oppdater Antigravity" : "Installer Antigravity"}
+                {runtime.updateAvailable ? "Oppdater Antigravity" : runtime.source === "managed" ? "Installer på nytt" : "Installer Antigravity"}
               </button>}
             {runtime.canRemove && <button type="button" className={buttonClass} disabled={busy || installing}
               onClick={() => void run(async () => {

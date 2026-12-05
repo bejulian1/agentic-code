@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { ANTIGRAVITY_API_KEY, type McpServerInput, type WsServerEvent } from "../../../shared/protocol.ts";
+import { ANTIGRAVITY_API_KEY, type McpServerPatch, type WsServerEvent } from "../../../shared/protocol.ts";
 import { canonicalAgentId, type AgentRegistry } from "../agents.ts";
 import type { AuthSessions } from "../agents/auth-sessions.ts";
 import type { AppStore } from "../db.ts";
@@ -32,10 +32,10 @@ interface Context extends PlatformContext {
   version: string;
 }
 
-const mcpFields = new Set(["name", "projectId", "transport", "command", "url", "args", "env", "headers", "enabled"]);
-function mcpPatch(input: unknown): Partial<McpServerInput> {
-  const { name, projectId, transport, command, url, args, env, headers, enabled } = fields(input, mcpFields);
-  const result: Partial<McpServerInput> = {};
+const mcpFields = new Set(["name", "projectId", "transport", "command", "url", "args", "env", "headers", "enabled", "keepEnv", "keepHeaders"]);
+function mcpPatch(input: unknown): McpServerPatch {
+  const { name, projectId, transport, command, url, args, env, headers, enabled, keepEnv, keepHeaders } = fields(input, mcpFields);
+  const result: McpServerPatch = {};
   if (name !== undefined) result.name = string(name, "MCP-navn").trim();
   if (projectId !== undefined) result.projectId = projectId === null ? null : string(projectId, "prosjekt-ID");
   if (transport !== undefined) {
@@ -69,6 +69,8 @@ function mcpPatch(input: unknown): Partial<McpServerInput> {
       return [key, entry];
     }));
   };
+  if (keepEnv !== undefined) result.keepEnv = strings(keepEnv, "lagrede miljøvariabler", 128);
+  if (keepHeaders !== undefined) result.keepHeaders = strings(keepHeaders, "lagrede HTTP-hoder", 128);
   if (env !== undefined) result.env = map(env, /^[a-z_][a-z_0-9]{0,127}$/i);
   if (headers !== undefined) {
     result.headers = map(headers, /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/i);

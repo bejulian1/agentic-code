@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import { normalizeGitHostSshHost, normalizeGitHostWebBase } from "../../../shared/git-hosts.ts";
-import { ANTIGRAVITY_AUTH_METHODS, REASONING_EFFORTS } from "../../../shared/protocol.ts";
+import { ANTIGRAVITY_AUTH_METHODS, REASONING_EFFORTS, THEME_PRESETS } from "../../../shared/protocol.ts";
 import type { AgentRuntimeConfig, AppSettings, CustomAgentDefinition, CustomGitHostConfig, ReasoningEffort } from "../../../shared/protocol.ts";
 import { canonicalAgentId, isAgentId } from "../agents.ts";
 import { AppError, asRecord } from "../store-types.ts";
@@ -9,7 +9,7 @@ const booleanFields = ["sidebarGroupByProject", "sidebarSeparateWorking", "autoF
   "notifyOnComplete", "autoSettleOnMerge", "panelAnimations", "diffWordWrap", "diffHideTestFiles", "showTokenCounts", "worktreeAutoPrune"] as const;
 const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
   "density", "fontSize", "defaultReasoningEffort", "defaultPermissionMode", "defaultEditor", "worktreePrefix", "agentConfigs", "customAgents",
-  "themePreset", "accentColor", "fontFamily", "monoFontFamily", "timestampFormat", "diffLayout",
+  "themePreset", "accentColor", "fontFamily", "monoFontFamily", "composerFontFamily", "chatWidth", "timestampFormat", "diffLayout",
   "threadTitleInstructions", "idleCompactionMinutes", "sidebarAutoSettleDays", "sidebarProjectSortOrder",
   "sidebarThreadSortOrder", "snoozePresets", "threadTagsCatalog", "mergeMethod", "branchNamingTemplate",
   "worktreeSetupScript", "keybindings", "disabledSkills", "labs", ...booleanFields]);
@@ -215,7 +215,8 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     ...(record.worktreePrefix !== undefined && { worktreePrefix: prefix(record.worktreePrefix) }),
     ...(configs !== undefined && { agentConfigs: configs }),
     ...(custom !== undefined && { customAgents: custom }),
-    themePreset: choice(record.themePreset, "temavariant", ["obsidian", "paper", "midnight", "nord", "high-contrast"]),
+    themePreset: choice(record.themePreset, "temavariant", THEME_PRESETS),
+    chatWidth: choice(record.chatWidth, "chatbredde", ["comfortable", "wide", "full"]),
     timestampFormat: choice(record.timestampFormat, "klokkeformat", ["locale", "12-hour", "24-hour"]),
     diffLayout: choice(record.diffLayout, "visning av endringer", ["stacked", "split"]),
     sidebarProjectSortOrder: choice(record.sidebarProjectSortOrder, "sortering av prosjekter", ["updated_at", "created_at", "manual"]),
@@ -223,6 +224,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     mergeMethod: choice(record.mergeMethod, "sammenslåingsmetode", ["merge", "squash", "rebase"]),
     ...(record.accentColor !== undefined && { accentColor: accentColor(record.accentColor) }),
     ...(record.fontFamily !== undefined && { fontFamily: literal(record.fontFamily, 128) }),
+    ...(record.composerFontFamily !== undefined && { composerFontFamily: literal(record.composerFontFamily, 128) }),
     ...(record.monoFontFamily !== undefined && { monoFontFamily: literal(record.monoFontFamily, 128) }),
     ...(record.threadTitleInstructions !== undefined && { threadTitleInstructions: literal(record.threadTitleInstructions, 8_192) }),
     ...(record.branchNamingTemplate !== undefined && { branchNamingTemplate: literal(record.branchNamingTemplate, 256) }),

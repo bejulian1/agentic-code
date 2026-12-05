@@ -7,6 +7,8 @@ import type {
   AgentRuntimeConfig, AgentStatus, AppSettings, PermissionMode, ReasoningEffort,
 } from "../../../shared/protocol.ts";
 
+import { COMMANDS } from "./keybindings.ts";
+
 export type Density = "compact" | "comfortable";
 export type FontSize = "sm" | "md" | "lg";
 export type EditorId = NonNullable<AppSettings["defaultEditor"]>;
@@ -262,36 +264,7 @@ export function formatBytes(bytes: number): string {
   return `${format(bytes / 1024 ** 3)} GB`;
 }
 
-const BRANCH_PART = /^[a-z0-9][a-z0-9._-]*$/i;
-
-/** Mirrors the server's branch rule, so a prefix that passes here also passes there. */
-export function isValidBranchName(name: string) {
-  return name.length > 0 && name.length <= 120 && !name.includes("..") &&
-    name.split("/").every((part) => BRANCH_PART.test(part) && !part.endsWith(".") && !part.endsWith(".lock"));
-}
-
-export function validateWorktreePrefix(prefix: string): string | null {
-  if (!prefix) return null;
-  if (prefix.length > 40) return "Prefikset kan være på høyst 40 tegn.";
-  if (!isValidBranchName(`${prefix}eksempel`)) {
-    return "Bruk små bokstaver, tall, punktum, bindestrek og skråstrek, for eksempel ac/ eller team-ac-.";
-  }
-  return null;
-}
-
-export function slugifyBranch(text: string, maxLength = 40): string {
-  return text.normalize("NFKD").replace(/[\u0300-\u036f]/g, "")
-    .replace(/æ/gi, "ae").replace(/ø/gi, "o").replace(/å/gi, "a")
-    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "")
-    .slice(0, maxLength).replace(/-+$/, "");
-}
-
-/** A readable, unique branch for a new worktree thread, such as ac/fiks-innlogging-3f9a. */
-export function worktreeBranchName(prefix: string, text: string, suffix: string): string {
-  const slug = slugifyBranch(text.split(/\s+/).slice(0, 6).join(" ")) || "trad";
-  const candidate = `${prefix}${slug}-${suffix}`;
-  return isValidBranchName(candidate) ? candidate : `${PREFERENCE_DEFAULTS.worktreePrefix}${slug}-${suffix}`;
-}
+export { isValidBranchName, slugifyBranch, validateWorktreePrefix, worktreeBranchName } from "../../../shared/worktrees.ts";
 
 export const EDITOR_OPTIONS: readonly (readonly [EditorId, string])[] = [
   ["vscode", "VS Code"], ["cursor", "Cursor"], ["zed", "Zed"], ["antigravity", "Antigravity"], ["neovim", "Neovim"], ["terminal", "Terminal"],
@@ -326,10 +299,10 @@ export function editorShellCommand(path: string, editor: EditorId = "vscode") {
  * ---------------------------------------------------------------------------------------------- */
 
 export type SettingsSectionId =
-  | "general" | "appearance" | "chat" | "shortcuts"
-  | "providers" | "threads"
+  | "general" | "appearance" | "chat" | "diffs" | "shortcuts"
+  | "providers" | "tools" | "threads" | "archive"
   | "projects" | "source-control" | "worktrees"
-  | "storage" | "about";
+  | "storage" | "diagnostics" | "labs" | "about";
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -357,29 +330,35 @@ export const SHORTCUTS: readonly (readonly [string, string])[] = [
 export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   { id: "general", group: "App", label: "Generelt", settings: [
     "Grupper tråder etter prosjekt", "Flytt aktive tråder til «Arbeider»-seksjonen", "Standard tillatelsesnivå",
-    "Start nye tråder i planmodus", "Varsel når et svar er ferdig", "Ferdigstill tråder automatisk",
+    "Start nye tråder i planmodus", "Varsel når et svar er ferdig", "Ferdigstill tråder automatisk", "Automatisk ferdigstilling etter antall dager", "Prøv varselet",
   ], keywords: "innboks sidepanel tillatelse planmodus varsel lyd notifikasjon arkiver" },
-  { id: "appearance", group: "App", label: "Utseende", settings: ["Tema", "Tetthet", "Skriftstørrelse", "Komponiststil", "Vis matematikk (LaTeX)"],
+  { id: "appearance", group: "App", label: "Utseende", settings: ["Fargemodus", "Temabibliotek", "Aksentfarge", "Grensesnittskrift", "Kodeskrift", "Skrift i meldingsfeltet", "Tetthet", "Skriftstørrelse", "Chatbredde", "Komponiststil", "Panelanimasjoner", "Tidsstempelformat", "Vis matematikk (LaTeX)"],
     keywords: "mørkt lyst system kompakt komfortabel romslig font skrift skrivefelt matematikk latex katex formler" },
-  { id: "chat", group: "App", label: "Chat og tidslinje", settings: [
-    "Standard tenkeinnsats", "Fold arbeidssteg automatisk", "Enter sender melding",
+  { id: "chat", group: "App", label: "Chat", settings: [
+    "Standard tenkeinnsats", "Fold arbeidssteg automatisk", "Enter sender melding", "Vis tokenantall", "Tittelinstruksjoner", "Automatisk komprimering",
   ], keywords: "resonnering effort jobbet tidslinje ctrl enter send" },
-  { id: "shortcuts", group: "App", label: "Snarveier", settings: SHORTCUTS.map(([label]) => label),
+  { id: "diffs", group: "App", label: "Diff og gjennomgang", settings: ["Diffvisning", "Linjebryting", "Skjul testfiler"],
+    keywords: "split samlet side om side diff kodegjennomgang" },
+  { id: "shortcuts", group: "App", label: "Tastatursnarveier", settings: COMMANDS.map(command => command.label),
     keywords: "tastatur hurtigtast keybindings" },
   { id: "providers", group: "Agenter", label: "Leverandører", settings: [
     "Status", "Visningsnavn", "Binærsti", "CODEX_HOME", "Skyggemappe (Shadow home)", "Startargumenter",
     "Variabler", "Modeller",
   ], keywords: "agent codex claude antigravity innlogging chatgpt google miljø env acp cli" },
-  { id: "threads", group: "Agenter", label: "Tråder og standarder", settings: ["Standardagent", "Reserveagent"],
+  { id: "tools", group: "Agenter", label: "Verktøy og MCP", settings: ["MCP-servere", "Ferdigheter"], keywords: "skills verktøy mcp server" },
+  { id: "threads", group: "Agenter", label: "Tråder", settings: ["Standardagent", "Reserveagent", "Taggkatalog", "Slumrealternativer"],
     keywords: "fallback kvote feil" },
+  { id: "archive", group: "Agenter", label: "Arkiv", settings: ["Arkiverte tråder"], keywords: "gjenopprett slett" },
   { id: "projects", group: "Kode", label: "Prosjekter", settings: ["Prosjektliste", "Tillatelsesnivå per prosjekt"],
     keywords: "mappe skript handlinger" },
-  { id: "source-control", group: "Kode", label: "Kildekontroll og Git", settings: ["Standard editor", "Git-leverandører"],
+  { id: "source-control", group: "Kode", label: "Kildekontroll og Git", settings: ["Standard editor", "Standard flettemetode", "Git-leverandører"],
     keywords: "github gitlab bitbucket gitea forgejo vs code cursor zed terminal editor selvhostet" },
-  { id: "worktrees", group: "Kode", label: "Arbeidstrær", settings: ["Gren-prefiks"], keywords: "worktree gren branch" },
+  { id: "worktrees", group: "Kode", label: "Arbeidstrær", settings: ["Gren-prefiks", "Mal for grennavn", "Automatisk opprydding", "Oppsettsskript"], keywords: "worktree gren branch" },
   { id: "storage", group: "System", label: "Lagring og data", settings: [
     "Databasestørrelse", "Eksporter tråder", "Rydd arkiverte tråder",
   ], keywords: "eksport json markdown slett arkiv database" },
+  { id: "diagnostics", group: "System", label: "Diagnostikk", settings: ["Systemstatus", "Antigravity-kjøremiljø", "Kopier diagnoserapport"] },
+  { id: "labs", group: "System", label: "Eksperimenter", settings: ["Tråddetaljer"], keywords: "labs eksperimenter" },
   { id: "about", group: "System", label: "Om", settings: ["Versjon", "Lisens", "Helsesjekk"],
     keywords: "mit github kildekode verktøy installert" },
 ];
@@ -423,4 +402,18 @@ export function searchSettings(query: string): SettingsSearchResult[] {
     if (!terms.every((term) => haystack.includes(term))) return [];
     return [{ section, matches: section.settings.filter((label) => textMatches(label, query)) }];
   });
+}
+
+
+export function rankSettings(query: string) {
+  const needle = normalizeSearch(query).trim();
+  if (!needle) return [];
+  return SETTINGS_SECTIONS.flatMap(section => [section.label, ...section.settings].flatMap(label => {
+    const name = normalizeSearch(label);
+    const command = section.id === "shortcuts" && COMMANDS.find(entry => entry.label === label);
+    const rank = name === needle ? 0 : name.startsWith(needle) ? 1 : name.includes(needle) ? 2
+      : textMatches(label, needle) ? 3 : command && textMatches(command.keys, needle) ? 4
+      : label === section.label && textMatches(section.keywords ?? "", needle) ? 5 : undefined;
+    return rank === undefined ? [] : [{ section, label, rank }];
+  })).sort((a, b) => a.rank - b.rank).slice(0, 25);
 }

@@ -16,7 +16,7 @@ export interface ThreadsAgentsContext {
   res: ServerResponse;
   url: URL;
   store: AppStoreLike & { getPublicSettings?: () => ReturnType<AppStoreLike["getSettings"]> };
-  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
+  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "hasRunningDescendant" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
   mcpBridge: Pick<McpBridge, "assertAuthorized" | "handleMcpCall" | "revokeToken">;
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "autoDetectAgents">;
   auth?: AuthSessions;
@@ -25,6 +25,7 @@ export interface ThreadsAgentsContext {
   sendJson: (res: ServerResponse, status: number, body: unknown) => void;
   sendError: (res: ServerResponse, status: number, code: string, message: string) => void;
   broadcast: (event: WsServerEvent) => void;
+  pruneWorktree?: (thread: Thread) => Promise<void>;
   createThread?: (input: NewThread, project: Project) => Thread | Promise<Thread>;
 }
 
@@ -157,10 +158,13 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       if (!ctx.createThread && workspaceMode === "worktree") throw new AppError(503, "worktree_unavailable", "Kan ikke opprette arbeidstrær her.");
       const thread = ctx.createThread ? await ctx.createThread(input, project) : store.createThread(input);
       sendThread(thread, 201);
+    } else if (path === "/api/internal/mcp" && (method === "GET" || method === "DELETE")) {
+      mcpBridge.assertAuthorized(mcpBearer(req));
+      res.writeHead(405, { Allow: "POST" }).end();
     } else if (path === "/api/internal/mcp" && method === "POST") {
       const token = mcpBearer(req);
       mcpBridge.assertAuthorized(token);
-      const result = mcpBridge.handleMcpCall(token, await body());
+      const result = await mcpBridge.handleMcpCall(token, await body());
       if (result === undefined) res.writeHead(202).end();
       else json(result);
     } else {
@@ -173,8 +177,10 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       } else if (!action && method === "DELETE") {
         const thread = getThread(store, threadId);
         if (runner.isRunning(threadId) || runner.isProjectLocked?.(thread.projectId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
+        if (runner.hasRunningDescendant(threadId)) throw new AppError(409, "turn_running", "Stopp undertrådene før du sletter tråden.");
         store.deleteThread(threadId);
         mcpBridge.revokeToken(threadId);
+        await ctx.pruneWorktree?.(thread);
         broadcast({ type: "thread.deleted", threadId });
         noContent();
       } else if (action === "review" && method === "PUT") {

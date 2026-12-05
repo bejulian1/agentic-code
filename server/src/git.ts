@@ -232,6 +232,11 @@ export async function removeGitWorktree(cwd: string, path: string, force = false
   await git(main.path, ["worktree", "remove", ...(force ? ["--force"] : []), "--", target]);
 }
 
+export async function rollbackGitWorktree(cwd: string, path: string, branch: string) {
+  await removeGitWorktree(cwd, path, true);
+  await git(cwd, ["branch", "-D", "--", branch]);
+}
+
 export async function listGitBranches(cwd: string): Promise<GitBranches> {
   if (!await isWorkTree(cwd)) return { local: [], remote: [], current: null, ahead: 0, behind: 0, defaultBranch: null };
   const [output, status, base] = await Promise.all([

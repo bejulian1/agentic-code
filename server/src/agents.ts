@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { AGENT_CATALOG, type AgentAuthMethod, type AgentCatalogEntry } from "../../shared/agents.ts";
+import { REASONING_EFFORTS } from "../../shared/protocol.ts";
 import type { AgentModelOption, AgentRuntimeConfig, AgentStatus, AppSettings, CustomAgentDefinition } from "../../shared/protocol.ts";
-import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, type AcpFailureKind } from "./acp-client.ts";
+import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, sessionReasoningOptions, type AcpFailureKind } from "./acp-client.ts";
 import { findCommands, nativeAccount, nativeProviders, runtimeEnvironment, runProbe, versionOf, type AgentCommand } from "./agents/runtime.ts";
 import { AntigravityRuntime, antigravityAuthIssue, antigravityEnvironment, antigravityProfile, clearAntigravityLogin,
   compareVersions, minVersion, prepareAntigravityProfile } from "./agents/antigravity.ts";
@@ -17,7 +18,7 @@ const demoModels: readonly AgentModelOption[] = [
   { id: "demo-rate-limit", name: "Demo med bruksgrense", description: "Simulerer en bruksgrense hos leverandøren" },
 ];
 
-interface Probe extends Pick<AgentStatus, "installed" | "authenticated" | "ready" | "models" | "version" | "error" | "accountLabel" | "driverMode"> {
+interface Probe extends Pick<AgentStatus, "installed" | "authenticated" | "ready" | "models" | "reasoningEfforts" | "version" | "error" | "accountLabel" | "driverMode"> {
   runtime?: AgentCommand;
   failure?: AcpFailureKind;
 }
@@ -96,14 +97,18 @@ async function checkAdapter(entry: Entry, commands: string[], env: NodeJS.Proces
       signal: AbortSignal.any([signal, AbortSignal.timeout(antigravity ? 35_000 : 5_000)]),
     }, pi ? "pi" : "acp");
     let models: AgentModelOption[];
+    let reasoningEfforts: AgentStatus["reasoningEfforts"];
     if (pi) {
       models = modelsFromPi(await client.piCommand("get_available_models"));
+      reasoningEfforts = [...REASONING_EFFORTS];
       if (!models.length) return { ...installed, failure: "auth", error: agent.authHint };
     } else {
       await client.initialize();
-      models = modelsFromSession(await client.newSession(cwd));
+      const session = await client.newSession(cwd);
+      models = modelsFromSession(session);
+      reasoningEfforts = sessionReasoningOptions(session)?.efforts;
     }
-    return { ...installed, authenticated: true, ready: true, models, error: null };
+    return { ...installed, authenticated: true, ready: true, models, reasoningEfforts, error: null };
   } catch (error) {
     signal.throwIfAborted();
     const failure = error instanceof AcpFailure ? error.kind
@@ -123,9 +128,15 @@ async function checkNative(
   const runtime: AgentCommand = { command, args: entry.config.launchArgs, env, native };
   const installed: Probe = { ...unprobed, installed: true, runtime, driverMode: "native-cli" };
   if (version === undefined) return { ...installed, failure: "crash", error: entry.agent.name + " oppga ingen versjon." };
-  const accountLabel = await nativeAccount(native, command, env, signal);
+  const [accountLabel, help] = await Promise.all([
+    nativeAccount(native, command, env, signal),
+    native === "claude" ? runProbe(command, ["--help"], env, signal).then(({ stdout }) => stdout).catch(() => "") : "",
+  ]);
+  const reasoningEfforts = native === "codex" ? REASONING_EFFORTS.filter(effort => effort !== "max") :
+    /--effort(?:[ 	]|=)/.test(help) ? REASONING_EFFORTS.filter(effort => effort !== "xhigh" || /\bxhigh\b/.test(help)) : [];
+  runtime.reasoningEfforts = reasoningEfforts;
   if (!accountLabel) return { ...installed, version, failure: "auth", error: entry.agent.authHint };
-  return { ...installed, version, accountLabel, authenticated: true, ready: true, error: null };
+  return { ...installed, version, accountLabel, reasoningEfforts, authenticated: true, ready: true, error: null };
 }
 
 export class AgentRegistry {
@@ -250,7 +261,9 @@ export class AgentRegistry {
         }
         const env = runtimeEnvironment(id, config, custom);
         const native = nativeProviders.get(id);
-        const adapterCommands = config.binaryPath && !native ? [config.binaryPath] : [agent.command, ...agent.fallbackCommands ?? []];
+        const configuredName = config.binaryPath && basename(config.binaryPath).replace(/\.exe$/i, "");
+        const tryAdapterFirst = !!configuredName && configuredName !== native;
+        const adapterCommands = config.binaryPath ? (tryAdapterFirst ? [config.binaryPath] : []) : [agent.command, ...agent.fallbackCommands ?? []];
         const [adapters, [official]] = await Promise.all([
           findCommands(adapterCommands, env), findCommands(native ? [config.binaryPath || native] : [], env),
         ]);
@@ -259,12 +272,17 @@ export class AgentRegistry {
           onInstalled?.(this.status(entry, enabledIds));
         }
         const secrets = Object.values({ ...custom?.envVars, ...config.envVars });
-        const [adapter, cli] = await Promise.all([
-          adapters.length ? checkAdapter(entry, adapters, env, secrets, signal) : undefined,
-          native && official ? checkNative(entry, native, official, env, secrets, signal) : undefined,
-        ]);
-        current.result = adapter?.ready ? { ...adapter, version: cli?.version ?? adapter.version, accountLabel: cli?.accountLabel }
-          : cli?.ready ? cli : adapter ?? cli ?? { ...unprobed, failure: "crash", error: "Fant ikke " + agent.name + " i PATH." };
+        let adapter: Probe | undefined;
+        if (tryAdapterFirst && adapters.length) {
+          adapter = await checkAdapter(entry, adapters, env, secrets, signal);
+          if (adapter.ready || [agent.command, ...agent.fallbackCommands ?? []].includes(configuredName!)) {
+            current.result = adapter;
+            return;
+          }
+        }
+        const cli = native && official ? await checkNative(entry, native, official, env, secrets, signal) : undefined;
+        if (!cli?.ready && !adapter && adapters.length) adapter = await checkAdapter(entry, adapters, env, secrets, signal);
+        current.result = adapter?.ready ? adapter : cli ?? adapter ?? { ...unprobed, failure: "crash", error: "Fant ikke " + agent.name + " i PATH." };
       }).finally(() => {
         current.pending = undefined;
         this.pending.delete(probe);

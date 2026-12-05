@@ -9,11 +9,11 @@ import type {
   WorkspaceMode, WsServerEvent,
 } from "../../../shared/protocol.ts";
 import { api, ApiRequestError, openEventStream, type ConnectionStatus, type createApi } from "../lib/api.ts";
+import { applyAppearance } from "../lib/themes.ts";
 import { useDefaultPlanMode } from "../lib/device-prefs.ts";
 import { resolvePreferences, worktreeBranchName, type ExtendedSettings, type SettingsPatch } from "../lib/settings-compat.ts";
 import { moveProjectDraft, readActiveProject, readActiveThread, readDrafts, writeActiveProject, writeActiveThread, writeDrafts } from "./workspace-session.ts";
 
-const THEME_KEY = "agentic-code.theme";
 const defaultSettings: ExtendedSettings = {
   theme: "system", composerStyle: "roomy", defaultAgentId: "acp:codex",
   fallbackAgentId: null, favoriteModels: [], enabledAgents: [], autoEnabledAgents: [], customGitHosts: [],
@@ -267,20 +267,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
   }, [project?.id]);
 
   useEffect(() => {
-    if (!data) return;
-    const mode = settings.theme;
-    const html = document.documentElement;
-    html.lang = "nb";
-    html.dataset.density = preferences.density;
-    html.dataset.fontSize = preferences.fontSize;
-    if (mode === "system") delete html.dataset.theme;
-    else html.dataset.theme = mode;
-    try {
-      localStorage.setItem(THEME_KEY, mode);
-    } catch {
-      // The document still follows the selected theme when storage is unavailable.
-    }
-  }, [data !== null, settings.theme, preferences.density, preferences.fontSize]);
+    if (data) applyAppearance(settings);
+  }, [!!data, settings]);
 
   useEffect(() => {
     setGit(null);
@@ -458,7 +446,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
         const created = await createThread({
           projectId: project.id, agentId, modelId, permissionMode, planMode, reasoningEffort, workspaceMode,
           branch: workspaceMode === "worktree"
-            ? draftOptions.branch.trim() || worktreeBranchName(preferences.worktreePrefix, text, crypto.randomUUID().slice(0, 6))
+            ? draftOptions.branch.trim() || worktreeBranchName(preferences.worktreePrefix, text, crypto.randomUUID().slice(0, 6), settings.branchNamingTemplate)
             : undefined,
         });
         id = created.id;
