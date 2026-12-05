@@ -64,6 +64,7 @@ function mcpPatch(input: unknown): Partial<McpServerInput> {
     if (entries.length > 128) invalid("For mange MCP-verdier.");
     return Object.fromEntries(entries.map(([key, entry]) => {
       if (!pattern.test(key) || Object.hasOwn(Object.prototype, key)) invalid("Ugyldig navn på MCP-verdi.");
+      if (entry === null) return [key, null];
       if (typeof entry !== "string" || entry.length > 32_768 || entry.includes("\0")) invalid("Ugyldig MCP-verdi.");
       return [key, entry];
     }));
@@ -72,7 +73,7 @@ function mcpPatch(input: unknown): Partial<McpServerInput> {
   if (headers !== undefined) {
     result.headers = map(headers, /^[a-z0-9!#$%&'*+.^_`|~-]{1,128}$/i);
     const values = Object.values(result.headers);
-    if (values.some(value => /[^\t\x20-\x7e\x80-\xff]/.test(value))) invalid("Ugyldig verdi for HTTP-hode.");
+    if (values.some(value => value !== null && /[^\t\x20-\x7e\x80-\xff]/.test(value))) invalid("Ugyldig verdi for HTTP-hode.");
   }
   return result;
 }
@@ -86,7 +87,7 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
   const body = () => ctx.readJson(req);
   const secret = /^\/api\/secrets\/([^/]+)$/.exec(path);
   const mcp = /^\/api\/mcp-servers\/([^/]+)(\/test)?$/.exec(path);
-  const terminal = /^\/api\/terminal\/sessions\/([^/]+)(?:\/(input|interrupt))?$/.exec(path);
+  const terminal = /^\/api\/terminal\/sessions\/([^/]+)(?:\/(input|interrupt|resize))?$/.exec(path);
   const files = /^\/api\/projects\/([^/]+)\/(files(?:\/search)?|file)$/.exec(path);
   const logout = /^\/api\/agents\/([^/]+)\/auth\/logout$/.exec(path);
 
@@ -108,8 +109,7 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     const id = canonicalAgentId(decodeURIComponent(logout[1]));
     if (runner.isAgentRunning(id)) throw new AppError(409, "agent_busy", "Stopp aktive turer før du logger ut.");
     await auth.cancelAgent(id);
-    await agents.logout(id);
-    if (id === "acp:antigravity") store.secrets.remove(ANTIGRAVITY_API_KEY);
+    if (await agents.logout(id)) store.secrets.remove(ANTIGRAVITY_API_KEY);
     const settings = store.getPublicSettings();
     const agent = agents.listAgents(settings.enabledAgents).find(agent => agent.id === id);
     if (agent) broadcast({ type: "agent.updated", agent });
@@ -165,7 +165,14 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     } else {
       const query = url.searchParams.get("q") ?? "";
       if (query.length > 256) invalid("Søket etter filer er for langt.");
-      json(await searchWorkspaceFiles(cwd, query.trim()));
+      const controller = new AbortController();
+      const cancel = () => controller.abort();
+      res.once("close", cancel);
+      try {
+        json(await searchWorkspaceFiles(cwd, query.trim(), controller.signal));
+      } finally {
+        res.off("close", cancel);
+      }
     }
   } else if (path === "/api/terminal/sessions" && method === "POST") {
     const { threadId, projectId, command } = fields(await body(), new Set(["threadId", "projectId", "command"]));
@@ -179,6 +186,15 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     json(terminals.list(id ?? undefined));
   } else if (terminal && method === "POST" && terminal[2]) {
     const id = decodeURIComponent(terminal[1]);
+    if (terminal[2] === "resize") {
+      const { cols, rows } = fields(await body(), new Set(["cols", "rows"]));
+      const dimension = (value: unknown) => {
+        if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 65535) invalid("Ugyldig terminalstørrelse.");
+        return value;
+      };
+      json({ resized: await terminals.resize(id, dimension(cols), dimension(rows)) });
+      return true;
+    }
     if (terminal[2] === "interrupt") await terminals.interrupt(id);
     else {
       const { data } = fields(await body(), new Set(["data"]));

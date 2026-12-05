@@ -71,6 +71,13 @@ test("file listings, mentions and previews stay inside the project or thread wor
   assert.ok(list.every(entry => !entry.relativePath.includes(".git") && !entry.relativePath.startsWith("node_modules") && entry.name !== "escape.txt"));
   const shallow = await json<WorkspaceEntry[]>(path + "/files?depth=1");
   assert.ok(shallow.every(entry => !entry.relativePath.includes("/")));
+  const deep = Array.from({ length: 25 }, (_, i) => "sub" + i).join("/");
+  await mkdir(join(cwd, deep), { recursive: true });
+  await writeFile(join(cwd, deep, "deep-needle"), "found");
+  await writeFile(join(cwd, ".gitignore"), "ignored-needle\n");
+  await writeFile(join(cwd, "ignored-needle"), "ignored");
+  const deepResults = await json<WorkspaceEntry[]>(path + "/files/search?q=needle");
+  assert.deepEqual(deepResults.map(entry => entry.relativePath), [deep + "/deep-needle"]);
   const found = await json<WorkspaceEntry[]>(path + "/files/search?q=vkt");
   assert.ok(found.some(entry => entry.relativePath === relative));
   const text = await json<WorkspaceFile>(path + "/file?path=" + relative);
@@ -101,6 +108,14 @@ test("terminal keeps shell state, replays bounded output and interrupts a foregr
   assert.equal(session.cwd, cwd);
   const endpoint = "/terminal/sessions/" + session.id;
   const input = (data: string) => json(endpoint + "/input", "POST", { data }, 204);
+  await input("printf 'ACTIVE_SHELL=%s\\n' \"$SHELL\"\n");
+  await first.waitFor(event => event.type === "terminal.output" && event.data.includes("ACTIVE_SHELL=" + session.shell));
+  await json(endpoint + "/resize", "POST", { cols: 0, rows: 32 }, 400);
+  const resize = await json<{ resized: boolean }>(endpoint + "/resize", "POST", { cols: 95, rows: 33 });
+  if (resize.resized) {
+    await input("stty size\n");
+    await first.waitFor(event => event.type === "terminal.output" && event.data.includes("33 95"));
+  }
   await input("AC_SESSION_VAR=state-kept\n");
   await input("printf '%s-%s\\n' \"$AC_SESSION_VAR\" verified\n");
   await first.waitFor(event => event.type === "terminal.output" && event.data.includes("state-kept-verified"));

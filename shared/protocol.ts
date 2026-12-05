@@ -56,6 +56,7 @@
  * GET     /terminal/sessions?threadId=…              — → TerminalSession[]
  * POST    /terminal/sessions                        CreateTerminalSession → TerminalSession (201)
  * POST    /terminal/sessions/:id/input               { data } → void (204)
+ * POST    /terminal/sessions/:id/resize              { cols, rows } → { resized }
  * POST    /terminal/sessions/:id/interrupt          — → void (204)
  * DELETE  /terminal/sessions/:id                    — → void (204)
  * GET     /threads?projectId=:projectId             — → Thread[] (filter optional)
@@ -295,6 +296,8 @@ export interface GitStatusSummary {
 }
 
 export interface AgentRuntimeConfig {
+  /** Redacted environment entries to retain when round-tripping a public configuration. */
+  envSecretKeys?: string[];
   authMethod?: AntigravityAuthMethod;
   gcpProject?: string;
   gcpLocation?: string;
@@ -454,8 +457,8 @@ export interface McpServerInput {
   command?: string;
   args?: string[];
   url?: string;
-  headers?: Record<string, string>;
-  env?: Record<string, string>;
+  headers?: Record<string, string | null>;
+  env?: Record<string, string | null>;
   enabled?: boolean;
   projectId?: string | null;
 }

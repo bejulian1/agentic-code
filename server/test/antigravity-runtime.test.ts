@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { ANTIGRAVITY_API_KEY, type AgentAuthSession, type AgentStatus, type AntigravityRuntimeStatus, type AppSettings, type Thread } from "../../shared/protocol.ts";
+import { ANTIGRAVITY_API_KEY, type AgentAuthSession, type AgentStatus, type AntigravityRuntimeStatus, type AppSettings, type Thread, type TimelineItem } from "../../shared/protocol.ts";
 import { AntigravityRuntime, antigravityAuthIssue, antigravityEnvironment, antigravityProfile, parseRelease, releaseTarget } from "../src/agents/antigravity.ts";
+import { AgentRegistry } from "../src/agents.ts";
 import { AppStore } from "../src/db.ts";
 import { fixture, run, until } from "./platform-fixture.ts";
 
@@ -32,9 +33,12 @@ test("release manifests are pinned to the official archive for their target", ()
 });
 
 test("credential methods isolate Google environment and select the intended source", () => {
-  const base = { PATH: "/bin", GEMINI_API_KEY: "ambient", Google_Api_Key: "ambient",
+  const base = { PATH: "/bin", ELECTRON_RUN_AS_NODE: "1", SSH_CONNECTION: "ambient", SSH_CLIENT: "ambient", GEMINI_API_KEY: "ambient", Google_Api_Key: "ambient",
     GOOGLE_CLOUD_PROJECT: "external", GOOGLE_APPLICATION_CREDENTIALS: "/test/adc.json" };
   const personal = antigravityEnvironment(base, "/test/profile", {}, "stored");
+  assert.equal(personal.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, "1");
+  assert.equal(personal.AGY_ACP_FORCE_FILE_STORAGE, "1");
+  for (const key of ["SSH_CONNECTION", "SSH_CLIENT", "ELECTRON_RUN_AS_NODE"]) assert.equal(personal[key], undefined);
   assert.equal(personal.GEMINI_HOME, "/test/profile");
   for (const name of ["GEMINI_API_KEY", "Google_Api_Key", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT"]) assert.ok(!(name in personal));
   assert.equal(antigravityEnvironment(base, "/test/profile", { authMethod: "gemini-api-key" }, "stored").GEMINI_API_KEY, "stored");
@@ -72,6 +76,8 @@ test("managed runtime falls back to read-only T3 reuse, PATH and explicit overri
   assert.equal((await runtime.status({}, { PATH: bin }, false)).source, "t3-managed");
   await writeFile(join(pointer, "active.json"), JSON.stringify({ releaseId: "../bin" }));
   assert.equal((await runtime.status({}, { PATH: bin }, false)).source, "path");
+  await rename(join(bin, "agy"), join(bin, "antigravity"));
+  assert.equal((await runtime.locate({}, { PATH: bin })).source, "missing");
 });
 
 test("install REST and WS verify, activate, update and remove only a managed release", { skip: !unix }, async t => {
@@ -111,12 +117,18 @@ test("install REST and WS verify, activate, update and remove only a managed rel
   assert.ok(installed.executablePath?.startsWith(join(data, "tools")));
   const active = JSON.parse(await readFile(join(data, "tools", "antigravity-acp", nativeTarget, "active.json"), "utf8"));
   assert.equal(active.releaseId, checksum.slice(0, 64));
+  const versions = join(data, "tools", "antigravity-acp", nativeTarget, "versions");
+  const stale = join(versions, ".install-stale");
+  await mkdir(stale);
+  await utimes(stale, new Date(0), new Date(0));
   await makeRelease("1.5.25");
   await json("/agents/antigravity/install", "POST", undefined, 202);
   const updated = await until(async () => {
     const value = await status();
     return !value.installing && value.version === version && value;
   });
+  await assert.rejects(stat(join(versions, active.releaseId)), { code: "ENOENT" });
+  await assert.rejects(stat(stale), { code: "ENOENT" });
   assert.equal(updated.latestVersion, "1.5.25");
   content = Buffer.from("tampered");
   await json("/agents/antigravity/install", "POST", undefined, 202);
@@ -184,6 +196,15 @@ test("Antigravity sign-in via a configured key probes ACP and logout removes the
     });
   `;
   await writeFile(bin, script, { mode: 0o700 });
+  let storedKey = "valid-key-value";
+  const runtime = new AntigravityRuntime({ profileRoot: join(root, "probe-profile") });
+  const registry = new AgentRegistry(() => ({ agentConfigs: { "acp:antigravity": { binaryPath: bin, authMethod: "gemini-api-key" } } }),
+    runtime, () => storedKey);
+  t.after(async () => { await registry.close(); await runtime.close(); });
+  assert.ok((await registry.probeAgent("acp:antigravity", [])).ready);
+  assert.equal(registry.commandFor("acp:antigravity")?.timeoutMs, 30_000);
+  storedKey = "rotated";
+  assert.equal(registry.commandFor("acp:antigravity"), undefined);
   await json("/secrets/" + ANTIGRAVITY_API_KEY, "PUT", { value: "valid-key-value" });
   await json("/settings", "PATCH", { agentConfigs: { "acp:antigravity": { binaryPath: bin, authMethod: "gemini-api-key" } } });
   const start = await json<AgentAuthSession>("/agents/acp%3Aantigravity/auth/start", "POST", {});
@@ -219,6 +240,7 @@ test("browser sign-in validates personal codes and forwards Enterprise callbacks
     const authLink = redirect => console.log("Open the following link to authenticate the ACP server: " +
       "https://accounts.google.com/o/oauth2/auth?state=test-state&redirect_uri=" + encodeURIComponent(redirect));
     if (process.argv.includes("--login")) {
+      if (!process.env.SSH_CONNECTION || !process.env.SSH_CLIENT) process.exit(1);
       authLink("https://antigravity.google/oauth-callback");
       input.once("line", value => {
         if (value !== "accepted-code") process.exit(1);
@@ -243,7 +265,7 @@ test("browser sign-in validates personal codes and forwards Enterprise callbacks
       if (method === "session/new" && !existsSync(token) && profile.auth.type === "oauth-personal") {
         console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: 401 } }));
       }
-      if (method === "logout") reply({});
+      if (method === "logout") console.log(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601 } }));
     });
   `, { mode: 0o700 });
   const prefix = "/agents/acp%3Aantigravity/auth";
@@ -251,6 +273,7 @@ test("browser sign-in validates personal codes and forwards Enterprise callbacks
   const submit = (sessionId: string, code: string, status = 200) => json<AgentAuthSession>(prefix + "/code", "POST", { sessionId, code }, status);
   const status = (sessionId: string) => json<AgentAuthSession>(prefix + "/status?sessionId=" + sessionId);
   await json("/settings", "PATCH", { agentConfigs: { "acp:antigravity": { binaryPath: bin } } });
+  await json("/secrets/" + ANTIGRAVITY_API_KEY, "PUT", { value: "keep-this-provider-key" });
   const personal = await start();
   assert.equal(personal.status, "awaiting-code");
   await submit(personal.sessionId, "https://example.test/?state=test-state&code=wrong", 400);
@@ -258,6 +281,8 @@ test("browser sign-in validates personal codes and forwards Enterprise callbacks
   assert.equal(signedIn.status, "completed");
   assert.ok(signedIn.agent?.ready);
   await json(prefix + "/logout", "POST", undefined, 204);
+  assert.ok((await json<AppSettings>("/settings")).secretMetadata?.[ANTIGRAVITY_API_KEY]);
+  await json(prefix + "/logout", "POST", undefined, 409);
   assert.equal((await json<AgentStatus>("/agents/acp%3Aantigravity/probe", "POST")).ready, false);
 
   await json("/settings", "PATCH", { agentConfigs: { "acp:antigravity": {
@@ -273,4 +298,32 @@ test("browser sign-in validates personal codes and forwards Enterprise callbacks
     return flow.status === "completed" && flow;
   });
   assert.ok(completed.agent?.authenticated);
+});
+
+test("an OAuth challenge during a turn reports expired authentication without switching agents", { skip: !unix }, async t => {
+  const { json, root, project, cwd } = await fixture(t);
+  const binary = join(root, "agy");
+  await writeFile(binary, `#!${process.execPath}
+    if (process.argv.includes("--version")) { console.log("1.5.22"); process.exit(); }
+    require("node:readline").createInterface({input: process.stdin}).on("line", line => {
+      const { id, method } = JSON.parse(line);
+      if (process.cwd() === ${JSON.stringify(cwd)} && method === "initialize") {
+        console.error("https://accounts.google.com/o/oauth2/auth?state=private");
+        return;
+      }
+      const result = method === "initialize" ? { protocolVersion: 1 } : { sessionId: "id" };
+      console.log(JSON.stringify({ jsonrpc: "2.0", id, result }));
+    });
+  `, { mode: 0o700 });
+  await json("/settings", "PATCH", { fallbackAgentId: "demo", agentConfigs: { "acp:antigravity": { binaryPath: binary } } });
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id, agentId: "acp:antigravity" }, 201);
+  const path = "/threads/" + thread.id;
+  await json(path + "/turns", "POST", { requestId: "expired", text: "Test" }, 202);
+  const timeline = await until(async () => {
+    const items = await json<TimelineItem[]>(path + "/timeline");
+    return items.some(item => item.type === "notice" && item.level === "error") && items;
+  });
+  assert.ok(timeline.some(item => item.type === "notice" && item.text.includes("Logg inn")));
+  assert.ok(!timeline.some(item => item.type === "model_switch"));
+  assert.ok(!JSON.stringify(timeline).includes("state=private"));
 });

@@ -100,6 +100,9 @@ export async function handleThreadPowerRoute(ctx: Context): Promise<boolean> {
         const checkpoint = checkpoints.find(entry => entry.turnId === item.turnId);
         const latest = checkpoints.find(entry => entry.afterTree && entry.cwd === checkpoint?.cwd);
         if (!checkpoint || !latest) throw new AppError(409, "checkpoint_unavailable", "Det finnes ikke et Git-sjekkpunkt for dette elementet.");
+        if (store.hasLaterCheckpointInOtherThread(checkpoint)) {
+          throw new AppError(409, "checkpoint_overlap", "En annen tråd har brukt det samme arbeidstreet etter sjekkpunktet. Du kan spole tilbake samtalen uten å gjenopprette filene.");
+        }
         await restoreCheckpoint(thread.worktreePath ?? getProject(store, thread.projectId).path, checkpoint, latest);
       } else if (runner.isProjectLocked(original.projectId)) {
         throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");

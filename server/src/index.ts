@@ -129,15 +129,17 @@ export function createAppServer(options: ServerOptions | string = {}) {
     broadcastThread: (id, event) => hub.broadcastThread(id, event),
     attachments: store.attachments,
     saveCheckpoint: checkpoint => store.saveCheckpoint(checkpoint),
-    mcpServers: id => {
+    bridgeServer: id => {
       const address = server.address();
       if (!address || typeof address === "string") throw new Error("HTTP-serveren lytter ikke.");
       const hostname = address.family === "IPv6" ? "[::1]" : "127.0.0.1";
+      return mcpBridge.serverForThread(id, `http://${hostname}:${address.port}`);
+    },
+    mcpServers: id => {
       const thread = store.getThread(id);
       if (!thread) return [];
       const project = store.getProject(thread.projectId);
-      const configured = project ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
-      return [mcpBridge.serverForThread(id, `http://${hostname}:${address.port}`), ...configured];
+      return project ? store.mcpServers.forProject(project.id, thread.worktreePath ?? project.path) : [];
     },
   });
   const mcpBridge = new McpBridge(store, runner);

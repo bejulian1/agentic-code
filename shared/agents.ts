@@ -47,7 +47,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
   },
   {
     id: "acp:antigravity", name: "Antigravity", tier: "primary",
-    command: "agy", args: ["acp"], fallbackCommands: ["antigravity"],
+    command: "agy", args: ["acp"],
     installCommand: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
     canTerminalInstall: false, loginCommand: ["agy", "acp", "--login"], authMethod: "google-code",
     authHint: "Logg inn med Antigravity CLI på denne maskinen.",

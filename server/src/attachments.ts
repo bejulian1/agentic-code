@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFileSync, linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, linkSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import type { IncomingMessage } from "node:http";
 import { basename, join } from "node:path";
@@ -9,6 +9,10 @@ import { AppError, asRecord } from "./store-types.ts";
 
 export const attachmentLimit = 10 * 1024 * 1024;
 const uuid = /^[a-f\d-]{36}$/;
+const extensions = new Map(Object.entries({
+  "image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp", "image/bmp": ".bmp",
+  "application/pdf": ".pdf", "text/plain": ".txt",
+}));
 const acceptedImages = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
 
 interface Upload { name: string; mimeType: string; data: Buffer }
@@ -100,7 +104,8 @@ export class Attachments {
 
   path(attachment: Attachment) {
     if (!uuid.test(attachment.id)) throw invalidAttachment();
-    return join(this.threadDirectory(attachment.threadId), attachment.id);
+    const legacyPath = join(this.threadDirectory(attachment.threadId), attachment.id);
+    return existsSync(legacyPath) ? legacyPath : legacyPath + (extensions.get(attachment.mimeType) ?? "");
   }
 
   get(id: string): Attachment {

@@ -22,6 +22,7 @@ const failureMessages: Record<AcpFailureKind, string> = {
 
 export class AcpFailure extends Error {
   readonly kind: AcpFailureKind;
+  mcpServerNames?: string[];
 
   constructor(kind: AcpFailureKind, message = failureMessages[kind]) {
     super(message);
@@ -177,6 +178,7 @@ class AgentProcess {
 
 interface Pending {
   method: string;
+  mcpServerNames?: string[];
   settle: (error?: unknown, result?: unknown) => void;
   resetTimer?: () => void;
   pauseTimer?: () => void;
@@ -346,6 +348,7 @@ export class AcpClient {
       const onAbort = () => settle(this.options.signal!.reason);
       this.pending.set(id, {
         method,
+        mcpServerNames: method === "session/new" ? (params.mcpServers as AcpMcpServer[]).map(server => server.name) : undefined,
         settle,
         ...(resetOnActivity ? { resetTimer: arm, pauseTimer: clear } : {}),
       });
@@ -382,8 +385,14 @@ export class AcpClient {
     if (!isId(message.id)) return;
     const pending = this.pending.get(String(message.id));
     const error = asRecord(message.error);
-    if (error) pending?.settle(classifyAgentError(error.message, error.code));
-    else if ("result" in message) pending?.settle(undefined, message.result);
+    if (error && pending) {
+      const failure = classifyAgentError(error.message, error.code);
+      if (pending.mcpServerNames && typeof error.message === "string") {
+        const message = error.message;
+        failure.mcpServerNames = pending.mcpServerNames.filter(name => message.includes(name));
+      }
+      pending.settle(failure);
+    } else if ("result" in message) pending?.settle(undefined, message.result);
   }
 
   private async handleRequest(id: string | number, method: string, params: Fields): Promise<void> {

@@ -14,7 +14,7 @@ const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fal
   "sidebarThreadSortOrder", "snoozePresets", "threadTagsCatalog", "mergeMethod", "branchNamingTemplate",
   "worktreeSetupScript", "keybindings", "disabledSkills", "labs", ...booleanFields]);
 const hostFields = new Set(["id", "hostId", "name", "webBaseUrl", "sshHost", "iconVariant"]);
-const configFields = new Set(["displayName", "binaryPath", "homePath", "shadowHomePath", "launchArgs", "envVars", "hiddenModels", "modelOrder", "authMethod", "gcpProject", "gcpLocation"]);
+const configFields = new Set(["envSecretKeys", "displayName", "binaryPath", "homePath", "shadowHomePath", "launchArgs", "envVars", "hiddenModels", "modelOrder", "authMethod", "gcpProject", "gcpLocation"]);
 const customAgentFields = new Set(["id", "name", "command", "args", "envVars", "description"]);
 
 export function invalid(message: string): never {
@@ -99,7 +99,7 @@ function args(value: unknown): string[] {
 }
 
 function runtimeConfig(value: unknown): AgentRuntimeConfig {
-  const { displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, hiddenModels, modelOrder, authMethod, gcpProject, gcpLocation } = fields(value, configFields);
+  const { displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, envSecretKeys, hiddenModels, modelOrder, authMethod, gcpProject, gcpLocation } = fields(value, configFields);
   const models = (items: unknown) => [...new Set(array(items, "modell-ID-er", item => string(item, "modell-ID", 768)))];
   return {
     ...(authMethod !== undefined && { authMethod: choice(authMethod, "innloggingsmetode", ANTIGRAVITY_AUTH_METHODS) }),
@@ -110,6 +110,7 @@ function runtimeConfig(value: unknown): AgentRuntimeConfig {
     ...(homePath !== undefined && { homePath: runtimePath(homePath, "hjemmemappe") }),
     ...(shadowHomePath !== undefined && { shadowHomePath: runtimePath(shadowHomePath, "alternativ hjemmemappe") }),
     ...(launchArgs !== undefined && { launchArgs: args(launchArgs) }),
+    ...(envSecretKeys !== undefined && { envSecretKeys: strings(envSecretKeys, "lagrede miljøvariabler") }),
     ...(envVars !== undefined && { envVars: environment(envVars) }),
     ...(hiddenModels !== undefined && { hiddenModels: models(hiddenModels) }),
     ...(modelOrder !== undefined && { modelOrder: models(modelOrder) }),
@@ -169,9 +170,14 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
   const custom = record.customAgents === undefined ? undefined : array(record.customAgents, "egendefinerte agenter", customAgent);
   if (custom && new Set(custom.map(({ id }) => id)).size !== custom.length) invalid("Hver egendefinerte agent må ha en unik ID.");
   const knownAgent = (value: unknown) => agentId(value, custom ?? current.customAgents);
-  const configs = record.agentConfigs === undefined ? undefined : Object.fromEntries(
-    Object.entries(fields(record.agentConfigs)).map(([id, config]) => [knownAgent(id), runtimeConfig(config)]),
-  );
+  const rawConfigs = record.agentConfigs === undefined ? undefined : fields(record.agentConfigs);
+  const configs = rawConfigs && Object.fromEntries(Object.entries(rawConfigs)
+    .filter(([id]) => id !== "acp:gemini").map(([id, config]) => [knownAgent(id), runtimeConfig(config)]));
+  // Legacy clients cannot round-trip the replacement provider's configuration.
+  const primary = current.agentConfigs?.["acp:antigravity"];
+  if (configs && rawConfigs && Object.hasOwn(rawConfigs, "acp:gemini") && !configs["acp:antigravity"] && primary) {
+    configs["acp:antigravity"] = primary;
+  }
   const removed = new Set(custom ? current.customAgents?.filter(old => !custom.some(({ id }) => id === old.id)).map(({ id }) => id) : []);
   if (theme !== undefined && theme !== "system" && theme !== "dark" && theme !== "light") invalid("Ugyldig tema.");
   if (composerStyle !== undefined && composerStyle !== "roomy" && composerStyle !== "compact") invalid("Ugyldig stil for skrivefeltet.");
@@ -179,6 +185,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     const key = string(item, "favorittmodell", 1024);
     const separator = key.indexOf("/");
     if (separator < 1 || !key.slice(separator + 1).trim()) invalid("Favorittmodeller krever en agent-ID og en modell-ID.");
+    if (key.startsWith("acp:gemini/")) return undefined;
     return knownAgent(key.slice(0, separator)) + key.slice(separator);
   };
   const hosts = customGitHosts === undefined ? undefined : array(customGitHosts, "egendefinerte Git-verter", hostConfig);
@@ -197,7 +204,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     ...(defaultAgentId !== undefined && { defaultAgentId: knownAgent(defaultAgentId) }),
     ...(fallbackAgentId !== undefined && { fallbackAgentId: fallbackAgentId === null ? null : knownAgent(fallbackAgentId) }),
     ...(enabledAgents !== undefined && { enabledAgents: [...new Set(array(enabledAgents, "aktiverte agenter", knownAgent))] }),
-    ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorittmodeller", favorite))] }),
+    ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorittmodeller", favorite).filter((key): key is string => key !== undefined))] }),
     ...(hosts !== undefined && { customGitHosts: hosts }),
     ...booleans,
     density: choice(record.density, "tetthet", ["compact", "comfortable"]),

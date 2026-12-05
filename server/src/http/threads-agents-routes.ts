@@ -101,7 +101,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
     } else if (path === "/api/settings" && method === "GET") {
       json(store.getPublicSettings?.() ?? store.getSettings());
     } else if (path === "/api/settings" && method === "PATCH") {
-      const patch = settingsPatch(await body(), store.getSettings());
+      const patch = settingsPatch(await body(), store.getPublicSettings?.() ?? store.getSettings());
       const patched = store.patchSettings(patch);
       const settings = store.getPublicSettings?.() ?? patched;
       json(settings);

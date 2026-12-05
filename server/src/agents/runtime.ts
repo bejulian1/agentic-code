@@ -15,6 +15,8 @@ export interface AgentCommand {
   command: string;
   args?: readonly string[];
   env?: NodeJS.ProcessEnv;
+  timeoutMs?: number;
+  onOutput?: (line: string) => void;
   native?: "codex" | "claude";
 }
 
