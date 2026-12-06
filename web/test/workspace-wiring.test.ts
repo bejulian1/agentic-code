@@ -131,7 +131,7 @@ test("/goal, /steer, /compact and /clear are planned from the draft", () => {
 test("follow-ups steer or queue by setting, and the modifier flips one message", () => {
   assert.deepEqual(followUpSend("steer", false), { delivery: "steer", label: "Styr nå" });
   assert.deepEqual(followUpSend("steer", true), { delivery: "queue", label: "Legg i kø" });
-  assert.deepEqual(followUpSend(undefined, false), { delivery: "queue", label: "Legg i kø" });
+  assert.deepEqual(followUpSend(undefined, false), { delivery: "steer", label: "Styr nå" });
   const key = (ctrlKey: boolean, metaKey: boolean, shiftKey: boolean) => ({ ctrlKey, metaKey, shiftKey });
   assert.equal(isInvertedSend(key(true, false, false), true, false), true, "Ctrl+Enter flips with «Enter sender»");
   assert.equal(isInvertedSend(key(false, true, false), true, true), true, "⌘+Enter on macOS");

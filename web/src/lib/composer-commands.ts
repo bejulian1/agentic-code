@@ -73,7 +73,7 @@ export function planComposerCommand(text: string, state: ComposerCommandState): 
  * one-message flip (Ctrl/⌘+Enter with «Enter sender», Ctrl/⌘+Shift+Enter without it).
  */
 export function followUpSend(defaultBehavior: FollowUpDelivery | undefined, invert: boolean) {
-  const delivery = resolveFollowUpDelivery(defaultBehavior ?? "queue", invert);
+  const delivery = resolveFollowUpDelivery(defaultBehavior ?? "steer", invert);
   return { delivery, label: delivery === "steer" ? "Styr nå" : "Legg i kø" };
 }
 
