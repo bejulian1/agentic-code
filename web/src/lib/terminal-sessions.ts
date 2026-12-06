@@ -159,10 +159,42 @@ export const SOCKET_STATUS_LABEL: Record<SocketStatus, string> = {
   disconnected: "Frakoblet",
 };
 
+/** Largest UTF-8 payload one `terminal.input` frame (or REST batch) carries; big pastes are split into slices. */
+export const TERMINAL_INPUT_CHUNK_BYTES = 4 * 1024;
+
+/**
+ * Splits terminal input into slices of at most `limit` UTF-8 bytes without cutting a surrogate pair, so a large
+ * paste never exceeds the WebSocket frame limit (which would close the socket with code 1009).
+ */
+export function chunkTerminalInput(data: string, limit = TERMINAL_INPUT_CHUNK_BYTES): string[] {
+  if (!data) return [];
+  const chunks: string[] = [];
+  let start = 0;
+  let bytes = 0;
+  for (let index = 0; index < data.length;) {
+    const code = data.codePointAt(index)!;
+    const width = code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    const units = code > 0xffff ? 2 : 1;
+    if (bytes + width > limit && index > start) {
+      chunks.push(data.slice(start, index));
+      start = index;
+      bytes = 0;
+    }
+    bytes += width;
+    index += units;
+  }
+  chunks.push(data.slice(start));
+  return chunks;
+}
+
+const encoder = new TextEncoder();
+const utf8Bytes = (text: string) => encoder.encode(text).length;
+
 /**
  * One FIFO of keystrokes per session. While the socket connects, keys wait and flush in order once it opens; while
- * it is down they go over REST on one promise chain (batched), so a fast typist never sees «ls» arrive as «sl».
- * `pump()` must be called when the socket status changes.
+ * it is down they go over REST on one promise chain (batched up to one chunk), so a fast typist never sees «ls»
+ * arrive as «sl». Large pastes are split into ≤ 4 KiB slices first. `pump()` must be called when the socket status
+ * changes.
  */
 export function terminalInputQueue(deps: {
   status: () => SocketStatus;
@@ -178,7 +210,9 @@ export function terminalInputQueue(deps: {
       const status = deps.status();
       if (status === "connected" && deps.send(pending[0])) { pending.shift(); continue; }
       if (status === "connecting") return;
-      const data = pending.splice(0).join("");
+      // REST batches consecutive slices while they fit in one chunk; the rest follows on the same chain.
+      let data = pending.shift()!;
+      while (pending.length && utf8Bytes(data) + utf8Bytes(pending[0]) <= TERMINAL_INPUT_CHUNK_BYTES) data += pending.shift()!;
       posting = true;
       void deps.rest(data).catch((error) => deps.onError?.(error)).finally(() => {
         posting = false;
@@ -190,11 +224,61 @@ export function terminalInputQueue(deps: {
   return {
     push(data: string) {
       if (!data) return;
-      pending.push(data);
+      pending.push(...chunkTerminalInput(data));
       pump();
     },
     pump,
     get size() { return pending.length; },
     get posting() { return posting; },
   };
+}
+
+type TerminalChannelStream = {
+  setTerminal(sessionId: string | null): void;
+  sendTerminalInput(sessionId: string, data: string): boolean;
+  resizeTerminal(sessionId: string, cols: number, rows: number): boolean;
+  close(): void;
+};
+
+/**
+ * Opens the event stream for one terminal session plus its input queue. The stream may report its status
+ * synchronously while it is being constructed (`openEventStream` calls `onStatus("connecting")` right away), so
+ * both handles are declared before the stream opens and every use of them is guarded — reading them in the
+ * temporal dead zone crashed the whole React tree when a terminal opened.
+ */
+export function openTerminalChannel<S extends TerminalChannelStream, E>(deps: {
+  sessionId: string;
+  open: (handlers: { onStatus: (status: SocketStatus) => void; onEvent: (event: E) => void }) => S;
+  onStatus: (status: SocketStatus) => void;
+  onEvent: (event: E) => void;
+  /** The PTY size to re-send after a reconnect, when this view owns resizing. */
+  resizeOnConnect: () => { cols: number; rows: number } | null;
+  rest: (data: string) => Promise<unknown>;
+  onError?: (error: unknown) => void;
+}) {
+  let status: SocketStatus = "connecting";
+  let events: S | null = null;
+  let inputs: ReturnType<typeof terminalInputQueue> | null = null;
+  events = deps.open({
+    onStatus: (next) => {
+      status = next;
+      deps.onStatus(next);
+      // The PTY may have missed a resize while the socket was down.
+      const size = next === "connected" ? deps.resizeOnConnect() : null;
+      if (size) events?.resizeTerminal(deps.sessionId, size.cols, size.rows);
+      inputs?.pump();
+    },
+    onEvent: deps.onEvent,
+  });
+  const stream = events;
+  // Keystrokes keep their order: buffered while the socket connects, then WS, else one REST chain.
+  inputs = terminalInputQueue({
+    status: () => status,
+    send: (data) => stream.sendTerminalInput(deps.sessionId, data),
+    rest: deps.rest,
+    onError: deps.onError,
+  });
+  stream.setTerminal(deps.sessionId);
+  inputs.pump();
+  return { stream, inputs };
 }

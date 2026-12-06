@@ -52,7 +52,7 @@ export interface SlashCommandV2 extends Omit<SlashCommand, "id"> {
 
 const V2_ADDITIONS: readonly SlashCommandV2[] = [
   { id: "goal", label: "/goal", hint: "Sett et mål agenten jobber mot til det er nådd", argument: "mål", thread: true },
-  { id: "compact", label: "/compact", hint: "Komprimer samtalen for å frigjøre kontekst", thread: true },
+  { id: "compact", label: "/compact", hint: "Be agenten skrive et kompakt sammendrag av tråden (historikken beholdes)", thread: true },
   { id: "steer", label: "/steer", hint: "Styr turen som pågår uten å vente", argument: "melding", thread: true, running: true },
   { id: "find", label: "/find", hint: "Søk i tråden" },
 ];

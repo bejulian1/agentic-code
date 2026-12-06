@@ -449,6 +449,14 @@ export function ProjectsSettingsV2({
             {PROJECT_SORT_CHOICES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </SettingRow>
+        <SettingRow label="Sortering av tråder i sidepanelet" detail="Festede tråder ligger alltid øverst.">
+          <select aria-label="Sortering av tråder i sidepanelet" className={`${selectClass} t3-compact-select`} disabled={working}
+            value={settings.sidebarThreadSortOrder ?? "updated_at"}
+            onChange={(event) => void run("thread-sort", async () => { await save({ sidebarThreadSortOrder: event.target.value as "updated_at" | "created_at" }); })}>
+            <option value="updated_at">Sist oppdatert</option>
+            <option value="created_at">Sist opprettet</option>
+          </select>
+        </SettingRow>
         <SettingRow label="Grupper sidepanelet etter prosjekt" detail="Av: én rolig innboks i tidsrekkefølge. På: tråder under prosjektene sine.">
           <PanelSwitch label="Grupper sidepanelet etter prosjekt" checked={settings.sidebarGroupByProject ?? false} disabled={working}
             onChange={(value) => void run("group", async () => { await save({ sidebarGroupByProject: value }); })} />

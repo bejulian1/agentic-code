@@ -23,6 +23,7 @@ test("openExternal allows web and editor links only", () => {
     ["vscode://file/home/me/repo/src/a.ts:12:3", "vscode://file/home/me/repo/src/a.ts:12:3"],
     ["cursor://file/home/me/repo/a.ts:4", "cursor://file/home/me/repo/a.ts:4"],
     ["zed://file/home/me/repo/a.ts", "zed://file/home/me/repo/a.ts"],
+    ["antigravity://file/home/me/repo/a.ts:7", "antigravity://file/home/me/repo/a.ts:7"],
     ["HTTPS://Example.com/x", "https://example.com/x"],
   ];
   for (const [input, expected] of allowed) assert.equal(policy.safeExternalUrl(input), expected, input);
@@ -34,7 +35,7 @@ test("openExternal allows web and editor links only", () => {
   ]) {
     assert.equal(policy.safeExternalUrl(input), null, String(input).slice(0, 60));
   }
-  assert.deepEqual([...policy.EXTERNAL_PROTOCOLS], ["https:", "http:", "vscode:", "cursor:", "zed:", "mailto:"]);
+  assert.deepEqual([...policy.EXTERNAL_PROTOCOLS], ["https:", "http:", "vscode:", "cursor:", "zed:", "antigravity:", "mailto:"]);
   assert.equal(policy.webUrl("vscode://file/x"), null, "navigation checks stay web-only");
   assert.equal(policy.webUrl("http://127.0.0.1:4321/")?.origin, "http://127.0.0.1:4321");
 });
@@ -87,7 +88,7 @@ test("window bounds persist in the data directory and the server shuts down grac
   assert.match(main, /renameSync\(temporary, windowStateFile\)/, "written atomically");
   assert.match(main, /win\.on\("close", \(\) => \{/);
   assert.match(main, /if \(saved\.isMaximized\) win\.maximize\(\)/);
-  assert.match(main, /app\.on\("before-quit"/);
+  assert.doesNotMatch(main, /app\.on\("before-quit"/, "the server is never stopped before the windows have actually closed");
   assert.match(main, /app\.on\("window-all-closed", \(\) => app\.quit\(\)\)/);
   assert.match(main, /\["SIGINT", "SIGTERM"\]/);
   assert.match(main, /app\.on\("will-quit"/);

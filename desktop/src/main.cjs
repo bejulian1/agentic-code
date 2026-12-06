@@ -5,7 +5,8 @@ const { homedir } = require("node:os");
 const { createInterface } = require("node:readline");
 const { join } = require("node:path");
 const {
-  MIN_WINDOW_SIZE, allowAppPermission, appMenuTemplate, safeExternalUrl, sanitizeWindowState, serializeWindowState, webUrl,
+  MIN_WINDOW_SIZE, UNLOAD_PROMPT, allowAppPermission, appMenuTemplate, closeAfterUnloadPrompt, safeExternalUrl, sanitizeWindowState,
+  serializeWindowState, webUrl,
 } = require("./desktop-policy.cjs");
 
 const serverEntry = join(__dirname, "..", "..", "server", "src", "index.ts");
@@ -166,6 +167,12 @@ async function openWindow(origin) {
     clearTimeout(saveTimer);
     saveWindowState(win);
   });
+  // The page's `beforeunload` guard (unsaved file edits) asks natively; «Lukk uten å lagre» lets the unload proceed.
+  // Closing the window, Ctrl+Q and a signal all pass through here before the server is stopped.
+  win.webContents.on("will-prevent-unload", (event) => {
+    const response = dialog.showMessageBoxSync(win, { ...UNLOAD_PROMPT, buttons: [...UNLOAD_PROMPT.buttons] });
+    if (closeAfterUnloadPrompt(response)) event.preventDefault();
+  });
   const localPort = new URL(origin).port;
   const previewSession = session.fromPartition("agentic-code-preview");
   previewSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -257,7 +264,7 @@ async function openWindow(origin) {
   ipcMain.handle("shell:openExternal", async (event, url) => {
     assertAppFrame(event);
     const target = safeExternalUrl(url);
-    if (!target) throw new Error("Only https, http and editor links (vscode, cursor, zed) can be opened.");
+    if (!target) throw new Error("Only https, http and editor links (vscode, cursor, zed, antigravity) can be opened.");
     await shell.openExternal(target);
   });
   win.on("resize", layoutPreview);
@@ -283,22 +290,30 @@ function ensureWindow() {
   }).finally(() => { opening = null; });
 }
 
-app.whenReady().then(() => {
-  // A minimal menu: editing, zoom and window roles. Reload and DevTools only with AGENTIC_CODE_DEVTOOLS=1.
-  Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform, devTools: process.env.AGENTIC_CODE_DEVTOOLS === "1" })));
-  ensureWindow();
-});
+// One app per user: a second launch focuses the existing window instead of starting a second server.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    const [win] = BrowserWindow.getAllWindows();
+    if (!win) return ensureWindow();
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  });
+  app.whenReady().then(() => {
+    // A minimal menu: editing, zoom and window roles. Reload and DevTools only with AGENTIC_CODE_DEVTOOLS=1.
+    Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform, devTools: process.env.AGENTIC_CODE_DEVTOOLS === "1" })));
+    ensureWindow();
+  });
+}
 app.on("activate", ensureWindow);
 // The local server belongs to the window: closing the last window quits and stops it on every platform.
 app.on("window-all-closed", () => app.quit());
 // Ctrl+C in the launching terminal or a service manager stop goes through the same graceful path.
 for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) process.once(signal, () => app.quit());
-// Last resort if the quit was forced past before-quit: never leave an orphaned server behind.
-app.on("will-quit", () => {
-  const child = serverProcess;
-  if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
-});
-app.on("before-quit", (event) => {
+// `before-quit` only starts closing the windows; each may still be kept by the unsaved-edits confirm, which aborts
+// the quit. The server is stopped in `will-quit`, which runs only after every window has actually closed.
+app.on("will-quit", (event) => {
   shuttingDown = true;
   const child = serverProcess;
   if (serverStopped || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -311,4 +326,9 @@ app.on("before-quit", (event) => {
     app.quit();
   });
   child.stdin.end();
+});
+// Last resort: never leave an orphaned server behind, even when Electron exits without `will-quit`.
+process.once("exit", () => {
+  const child = serverProcess;
+  if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
 });

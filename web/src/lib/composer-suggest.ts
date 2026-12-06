@@ -141,3 +141,15 @@ export function unsupportedAttachment(name: string) {
 export function pasteAsText(types: readonly string[], text: string) {
   return types.includes("text/plain") && text.trim().length > 0;
 }
+
+/**
+ * The `/` menu: matching slash commands first, then — with «Vis ferdigheter i /-menyen» on — matching skills, so
+ * `/review` also finds a «review» skill. Choosing a skill inserts `$name`, exactly as the `$` menu does.
+ */
+export function slashMenuItems<C, S>(commands: readonly C[], skills: readonly S[], query: string, options: {
+  commandText: (command: C) => string; skillText: (skill: S) => string; showSkills: boolean;
+}): ({ kind: "command"; item: C } | { kind: "skill"; item: S })[] {
+  const ranked = rankByQuery(commands, query, options.commandText, 14).map((item) => ({ kind: "command" as const, item }));
+  if (!options.showSkills) return ranked;
+  return [...ranked, ...rankByQuery(skills, query, options.skillText, 6).map((item) => ({ kind: "skill" as const, item }))];
+}

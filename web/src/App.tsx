@@ -6,10 +6,11 @@ import { BottomTerminalDrawer, readDrawerOpen, writeDrawerOpen } from "./compone
 import { CommandPalette, type PaletteActionId } from "./components/CommandPalette.tsx";
 import { Composer } from "./components/Composer.tsx";
 import { DraftHero } from "./components/DraftHero.tsx";
+import { ProjectPickerModal } from "./components/ProjectPickerModal.tsx";
 import { LinkReviewModal } from "./components/LinkReviewModal.tsx";
 import { ProjectSettingsModal } from "./components/ProjectSettingsModal.tsx";
 import { dangerButtonClass, ModalFrame, outlineButtonClass, SettingsModal, type RenderAgentIcon, type RenderGitHostIcon } from "./components/SettingsModal.tsx";
-import { AddProviderWizardV2, providerKindForAgentId } from "./components/settings/AddProviderWizardV2.tsx";
+import { AddProviderWizardV2, CATALOG_REGISTRY_AGENTS, providerKindForAgentId } from "./components/settings/AddProviderWizardV2.tsx";
 import { legacyOverridesV2 } from "./components/settings/keybindings-v2-model.ts";
 import { Sidebar, useNarrowSidebar } from "./components/Sidebar.tsx";
 import { Timeline } from "./components/Timeline.tsx";
@@ -31,7 +32,7 @@ import type { SlashCommandIdV2 } from "./lib/follow-up.ts";
 import { useCompletionNotifier } from "./lib/notify.ts";
 import { COMPOSER_SUBMIT_EVENT } from "./lib/composer-commands.ts";
 import { installUnloadGuard } from "./lib/dirty-files.ts";
-import { openExternal } from "./lib/external-link.ts";
+import { EXTERNAL_LINK_ERROR_EVENT, openExternal } from "./lib/external-link.ts";
 import { autoOpenPanelsAfterTurn } from "./lib/pr-detail.ts";
 import { adoptTerminalScope, terminalScopeKey } from "./lib/terminal-sessions.ts";
 import { useRightPanel, type SurfaceKind } from "./state/right-panel.ts";
@@ -40,6 +41,7 @@ import { useAppStore } from "./state/store.tsx";
 import type { AuthView } from "./components/ProviderSettings.tsx";
 
 type Overlay = { kind: "palette" | "add" }
+  | { kind: "projects"; from?: "palette" }
   | { kind: "settings"; section?: SettingsSectionId; agentId?: string; session?: AuthView }
   | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" | "folder" }
   | { kind: "setup"; agentId?: string };
@@ -130,6 +132,12 @@ export function App() {
   }, [thread?.id, thread?.running, settings.prAutoOpenPanels]);
   // Unsaved file edits live in memory; the browser asks before a reload or close would drop them.
   useEffect(() => installUnloadGuard(), []);
+  // Links the system refused to open (e.g. «Åpne i Antigravity» without the editor installed) show as an error toast.
+  useEffect(() => {
+    const failed = (event: Event) => reportError(new Error(String((event as CustomEvent<string>).detail)));
+    window.addEventListener(EXTERNAL_LINK_ERROR_EVENT, failed);
+    return () => window.removeEventListener(EXTERNAL_LINK_ERROR_EVENT, failed);
+  }, [reportError]);
 
   // Settings V2 appearance and diff colours apply live to <html>: contrast, glass, font sizes, narrow chat, HTML
   // preview width, effort display, the active custom theme and the diff colour scheme.
@@ -259,7 +267,8 @@ export function App() {
       case "nav-back": go(-1); return true;
       case "nav-forward": go(1); return true;
       case "new-local-thread": newDraft(project?.id); store.patchDraft({ workspaceMode: "local" }); return true;
-      case "right-panel-close": if (!panelOpen) return false; closePanel(); return true;
+      // Always consumed while bound, even with the panel closed: Mod+W must never fall through to closing the window.
+      case "right-panel-close": if (panelOpen) closePanel(); return true;
       case "right-panel-new": if (!project) return false; panel.open({ kind: "terminal" }); return true;
       case "file-picker": case "project-search": if (!project) return false; panel.open({ kind: "files" }); return true;
       case "archive-thread": runCommand("settle-thread"); return !!thread;
@@ -344,7 +353,7 @@ export function App() {
       const scope = target?.closest("[data-shortcut-scope]");
       const typing = !!target?.closest("input, textarea, select, [contenteditable=true]");
       const context: ShortcutContext = {
-        typing, enterToSend: settings.enterToSend, modalOpen: !!(overlay || modal || document.querySelector('[aria-modal="true"]')),
+        typing, enterToSend: resolvePreferences(settings).enterToSend, modalOpen: !!(overlay || modal || document.querySelector('[aria-modal="true"]')),
         menuOpen: !!document.querySelector("[data-overflow]"), shortcutScope: !!scope,
         scope: scope?.matches(".t3-right-panel") ? "rightPanelOpen"
           : scope?.matches('[aria-label="Velg modell og tenkeinnsats"]') ? "modelPickerOpen" : scope ? "shortcutScope" : undefined,
@@ -390,6 +399,7 @@ export function App() {
   function paletteAction(action: PaletteActionId) {
     switch (action) {
       case "setup": return show({ kind: "setup" });
+      case "projects": return show({ kind: "projects", from: "palette" });
       case "usage": return openUsage();
       case "details": if (thread) setDetailsOpen(true); return;
       case "workspace": if (project) openWorkspace(null); return;
@@ -520,7 +530,7 @@ export function App() {
                 onRewound={(text) => { store.setDraftText(text); notify("Tråden er spolt tilbake"); focusAfterNavigation(); }}
                 onForked={(created) => { notify("Tråden er forgrenet"); openThread(created.id); }} /></FileLinks>
                 : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
-                  onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
+                  onOpenProjectPicker={() => show({ kind: "projects" })} />}
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
                 onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand}
@@ -555,6 +565,10 @@ export function App() {
         setUsage(false);
         void store.chooseModel(id, null).catch(reportError);
       }} />
+    {overlay?.kind === "projects" && <ProjectPickerModal open projects={projects} currentProjectId={project?.id}
+      sortOrder={settings.sidebarProjectSortOrder} onClose={closeOverlay}
+      onBack={overlay.from === "palette" ? () => show({ kind: "palette" }) : undefined}
+      onSelect={id => { setUsage(false); newDraft(id); }} onAddProject={() => show({ kind: "add" })} />}
     {overlay?.kind === "add" && <AddProjectModal onClose={closeOverlay} onCreate={async path => {
       const created = await store.createProject({ path, defaultWorkspaceMode: settings.defaultProjectWorkspaceMode ?? "local" });
       setUsage(false);
@@ -586,6 +600,7 @@ export function App() {
       }}
       onDataChanged={store.refresh} />}
     {overlay?.kind === "setup" && <AddProviderWizardV2 agents={agents} renderAgentIcon={renderAgentIcon} onClose={closeOverlay}
+      registryAgents={CATALOG_REGISTRY_AGENTS}
       initialKind={overlay.agentId ? providerKindForAgentId(overlay.agentId) ?? undefined : undefined}
       existingInstances={[...(settings.customAgents ?? []).map(agent => ({ instanceId: agent.id, kind: "acp-local" as const })),
         ...(settings.providerInstances ?? []).map(instance =>

@@ -9,6 +9,7 @@ declare module "electron" {
     loadURL(url: string): Promise<void>;
     setWindowOpenHandler(handler: (details: { url: string }) => { action: "deny" }): void;
     on(event: "will-navigate" | "will-redirect", listener: (event: NavigationEvent, url?: string) => void): void;
+    on(event: "will-prevent-unload", listener: (event: Event) => void): void;
     getURL(): string;
     session: Session;
   }
@@ -34,8 +35,9 @@ declare module "electron" {
   export const app: {
     whenReady(): Promise<void>;
     getVersion(): string;
-    on(event: "activate" | "window-all-closed" | "will-quit", listener: () => void): void;
-    on(event: "before-quit", listener: (event: Event) => void): void;
+    on(event: "activate" | "window-all-closed" | "second-instance", listener: () => void): void;
+    on(event: "before-quit" | "will-quit", listener: (event: Event) => void): void;
+    requestSingleInstanceLock(): boolean;
     quit(): void;
   };
   export class BrowserWindow {
@@ -51,6 +53,9 @@ declare module "electron" {
     getContentSize(): [number, number];
     getNormalBounds(): Bounds;
     isMaximized(): boolean;
+    isMinimized(): boolean;
+    restore(): void;
+    focus(): void;
     maximize(): void;
     isDestroyed(): boolean;
     loadURL(url: string): Promise<void>;
@@ -66,6 +71,8 @@ declare module "electron" {
   export class BrowserView extends WebContentsView {}
   export const dialog: {
     showErrorBox(title: string, message: string): void;
+    showMessageBoxSync(win: BrowserWindow, options: { type: string; title: string; message: string; detail: string; buttons: string[];
+      defaultId: number; cancelId: number; noLink: boolean }): number;
     showOpenDialog(win: BrowserWindow, options: { properties: ["openDirectory"] }): Promise<{ canceled: boolean; filePaths: string[] }>;
   };
   export const ipcMain: {

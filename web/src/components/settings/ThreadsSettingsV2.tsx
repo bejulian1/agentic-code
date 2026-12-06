@@ -18,6 +18,7 @@ import { ConfigInput } from "../ProviderSettings.tsx";
 import {
   actionError, buttonClass, Disclosure, Highlight, inputClass, outlineButtonClass, PanelSwitch, selectClass,
   SettingsSearchContext,
+  PreviewBadge,
 } from "../SettingsPrimitives.tsx";
 import type { RenderAgentIcon } from "../SettingsPrimitives.tsx";
 import {
@@ -106,12 +107,12 @@ export function ThreadsSettingsV2({
       {localError && <p role="alert" className="text-danger">{localError}</p>}
 
       <Section title="Nye prosjekter">
-        <Row label="Legg til prosjekt starter i" htmlFor={`${id}-base`}
+        <Row label="Legg til prosjekt starter i" htmlFor={`${id}-base`} preview
           detail="La stå tomt for å bruke «~/» når prosjektvelgeren åpnes.">
           <TextField id={`${id}-base`} value={threads.addProjectBaseDirectory} placeholder="~/" disabled={busy} mono
             onSave={(addProjectBaseDirectory) => save({ addProjectBaseDirectory })} />
         </Row>
-        <SwitchLine label="Klon inn i vertsmapper" checked={threads.cloneIntoHostFolders} disabled={busy}
+        <SwitchLine label="Klon inn i vertsmapper" checked={threads.cloneIntoHostFolders} disabled={busy} preview
           detail="Kloner legges i github.com/eier/repo under mappen over, som ghq."
           onChange={(cloneIntoHostFolders) => void save({ cloneIntoHostFolders })} />
       </Section>
@@ -163,11 +164,11 @@ export function ThreadsSettingsV2({
       </Section>
 
       <Section title="Bruksgrenser">
-        <SwitchLine label="Fortsett etter bruksgrenser" checked={threads.resumeAfterUsageLimits} disabled={busy}
-          detail="Forhåndsvisning · Gjenoppta tråder automatisk når bruksgrensene tilbakestilles. Du kan avbryte automatisk gjenopptak i hver tråd."
+        <SwitchLine label="Fortsett etter bruksgrenser" checked={threads.resumeAfterUsageLimits} disabled={busy} preview
+          detail="Gjenoppta tråder automatisk når bruksgrensene tilbakestilles. Du kan avbryte automatisk gjenopptak i hver tråd."
           onChange={(resumeAfterUsageLimits) => void save({ resumeAfterUsageLimits })} />
-        <SwitchLine label="Slumre til grenser tilbakestilles" checked={threads.snoozeUntilUsageReset} disabled={busy}
-          detail="Forhåndsvisning · Slumre tråder til bruksgrensene tilbakestilles. Slå på automatisk gjenopptak for å fortsette agenten etterpå."
+        <SwitchLine label="Slumre til grenser tilbakestilles" checked={threads.snoozeUntilUsageReset} disabled={busy} preview
+          detail="Slumre tråder til bruksgrensene tilbakestilles. Slå på automatisk gjenopptak for å fortsette agenten etterpå."
           onChange={(snoozeUntilUsageReset) => void save({ snoozeUntilUsageReset })} />
       </Section>
 
@@ -237,8 +238,10 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 /** SettingRow with T3's reset arrow beside the label when the value differs from the default. */
-function Row({ label, detail, children, htmlFor, reset, busy, stacked }: {
+function Row({ label, detail, children, htmlFor, reset, busy, stacked, preview }: {
   label: string; detail?: ReactNode; children?: ReactNode; htmlFor?: string; reset?: () => void; busy?: boolean; stacked?: boolean;
+  /** Saved for future backend support («Forhåndsvisning»). */
+  preview?: boolean;
 }) {
   const query = useContext(SettingsSearchContext);
   const detailId = useId();
@@ -248,6 +251,7 @@ function Row({ label, detail, children, htmlFor, reset, busy, stacked }: {
       <div className="t3-setting-text">
         <span className="flex min-w-0 items-center gap-1">
           <Label {...(htmlFor ? { htmlFor } : {})} className="t3-setting-label"><Highlight text={label} /></Label>
+          {preview && <PreviewBadge />}
           {reset && (
             <button type="button" className="t3-icon-button !size-6" disabled={busy} onClick={reset}
               aria-label={`Tilbakestill ${label.toLocaleLowerCase("nb-NO")}`} title="Tilbakestill til standard">
@@ -262,12 +266,12 @@ function Row({ label, detail, children, htmlFor, reset, busy, stacked }: {
   );
 }
 
-function SwitchLine({ label, detail, checked, disabled, onChange, reset, children }: {
+function SwitchLine({ label, detail, checked, disabled, onChange, reset, children, preview }: {
   label: string; detail: string; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void;
-  reset?: () => void; children?: ReactNode;
+  reset?: () => void; children?: ReactNode; preview?: boolean;
 }) {
   return (
-    <Row label={label} detail={detail} reset={reset} busy={disabled}>
+    <Row label={label} detail={detail} reset={reset} busy={disabled} preview={preview}>
       {children}
       <PanelSwitch label={label} checked={checked} disabled={disabled} onChange={onChange} />
     </Row>

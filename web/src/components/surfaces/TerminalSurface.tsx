@@ -1,10 +1,10 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Eraser, FolderClosed, Play, Plus, RotateCw, Square, SquareTerminal, X } from "lucide-react";
-import type { ProjectAction, TerminalSession } from "../../../../shared/protocol.ts";
+import type { ProjectAction, TerminalSession, WsServerEvent } from "../../../../shared/protocol.ts";
 import { openEventStream } from "../../lib/api.ts";
 import { afterClearMarker, nextOutputTail, parseAnsi, type AnsiSegment, type AnsiStyle } from "../../lib/ansi.ts";
 import {
-  claimTerminalAutoStart, claimTerminalResize, loadTerminalScope, readTerminalScope, ownsTerminalResize, releaseTerminalResize, SOCKET_STATUS_LABEL,
+  claimTerminalAutoStart, claimTerminalResize, loadTerminalScope, openTerminalChannel, readTerminalScope, ownsTerminalResize, releaseTerminalResize, SOCKET_STATUS_LABEL,
   terminalInputQueue, terminalScopeKey, updateTerminalSessions, useTerminalScope, type SocketStatus,
 } from "../../lib/terminal-sessions.ts";
 import { useAppStore } from "../../state/store.tsx";
@@ -140,16 +140,12 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
     if (!selected) return;
     const id = selected;
     const owner = scope;
-    let status: SocketStatus = "connecting";
-    const events = openEventStream({
-      onStatus: (next) => {
-        status = next;
-        setSocket(next);
-        // The PTY may have missed a resize while the socket was down.
-        if (next === "connected" && size.current && ownsTerminalResize(owner, viewId)) events.resizeTerminal(id, size.current.cols, size.current.rows);
-        inputs.pump();
-      },
-      onEvent: (event) => {
+    const { stream: events, inputs } = openTerminalChannel({
+      sessionId: id,
+      open: openEventStream,
+      onStatus: setSocket,
+      resizeOnConnect: () => size.current && ownsTerminalResize(owner, viewId) ? size.current : null,
+      onEvent: (event: WsServerEvent) => {
         if (event.type === "terminal.output" && event.sessionId === id) {
           tails.current.set(id, nextOutputTail(tails.current.get(id) ?? "", event.data, event.replay));
           if (event.replay) {
@@ -161,15 +157,9 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
             ? { ...entry, exited: true, exitCode: event.exitCode, signal: event.signal } : entry));
         }
       },
-    });
-    // Keystrokes keep their order: buffered while the socket connects, then WS, else one REST chain.
-    const inputs = terminalInputQueue({
-      status: () => status,
-      send: (data) => events.sendTerminalInput(id, data),
       rest: (data) => client.terminalInput(id, data),
       onError: (failure) => { if (!sessionRef.current?.exited) setError(actionError(failure)); },
     });
-    events.setTerminal(id);
     stream.current = events;
     queue.current = inputs;
     return () => {
@@ -239,7 +229,8 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
   }
 
   async function close(entry: TerminalSession) {
-    if (!entry.exited) await client.removeTerminal(entry.id).catch(() => {});
+    // A failed close is reported (the tab stays) instead of silently leaving a live shell behind.
+    if (!entry.exited) await client.removeTerminal(entry.id);
     updateTerminalSessions(scope, (current) => current.filter((item) => item.id !== entry.id));
     tails.current.delete(entry.id);
     if (clearedMarkers.delete(entry.id)) saveClearedMarkers();

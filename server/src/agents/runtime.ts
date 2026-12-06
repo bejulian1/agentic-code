@@ -30,6 +30,8 @@ export function expandHome(path: string, home: string): string {
 const credentialOwners: Record<string, string> = {
   ".codex": "acp:codex", ".claude": "acp:claude-code", ".pi": "pi", ".opencode": "acp:opencode",
   ".cursor": "acp:cursor", ".copilot": "acp:copilot", ".antigravity": "acp:antigravity", ".t3": "server",
+  // Google logins no provider here may share: the Gemini CLI's ~/.gemini and the gcloud SDK's credentials.
+  ".gemini": "google", ".config/gcloud": "google",
 };
 const environmentOwners: Record<string, string> = {
   CODEX_HOME: "acp:codex", CLAUDE_CONFIG_DIR: "acp:claude-code", PI_CODING_AGENT_DIR: "pi",

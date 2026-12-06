@@ -218,7 +218,7 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
           throw new GitInputError("Ugyldige valg for fletting.");
         }
         if (typeof expectedHeadOid !== "string" || !/^[a-f0-9]{40}$/i.test(expectedHeadOid)) throw new GitInputError("Oppgi gjennomgått commit-ID.");
-        const merge = () => repo.merge(number, method, deleteBranch, expectedHeadOid);
+        const merge = () => repo.merge(number, method, deleteBranch, expectedHeadOid, { stripAgentCredits: settings.stripAgentCredits === true });
         const result = await (deleteBranch && ctx.withIdleProject ? ctx.withIdleProject(project.id, merge) : merge());
         if (result.merged && settings.autoSettleOnMerge) {
           for (const thread of store.listThreads(project.id)) {
@@ -301,7 +301,7 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
         sendJson(res, 200, await getGitStatus(cwd, store.getSettings().customGitHosts));
         return true;
       case "diff":
-        sendJson(res, 200, await getGitDiff(cwd));
+        sendJson(res, 200, await getGitDiff(cwd, { ignoreWhitespace: url.searchParams.get("ignoreWhitespace") === "1" }));
         return true;
       case "stage": {
         const { paths, action = "stage" } = await body(ctx);
@@ -408,7 +408,10 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
         } else {
           const { branch } = await body(ctx);
           if (!nonempty(branch)) throw new GitInputError("Oppgi et grennavn.");
-          sendJson(res, 201, await createGitWorktree(cwd, branch));
+          const settings = store.getSettings();
+          sendJson(res, 201, await createGitWorktree(cwd, branch, undefined, {
+            location: settings.worktreeLocation, startFromRemote: settings.worktreeStartFromRemote ?? true,
+          }));
         }
         break;
       }

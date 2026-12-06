@@ -341,6 +341,14 @@
 .t3-setting-row[data-match] { background: color-mix(in srgb, var(--accent) 8%, transparent); border-radius: .45rem; }
 .t3-setting-text { display: grid; gap: .2rem; min-width: 0; }
 .t3-setting-label { font-weight: 500; color: var(--text); overflow-wrap: anywhere; }
+.t3-setting-label-line { display: inline-flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: 0.25rem 0.5rem; }
+/* «Forhåndsvisning»: a saved setting that is not used yet. Calm and identical everywhere. */
+.t3-preview-badge {
+  display: inline-flex; align-items: center; border: 1px solid var(--t3-line, var(--border)); border-radius: 999px;
+  padding: 0 0.45rem; font-size: 0.65625rem; font-weight: 500; line-height: 1.125rem; letter-spacing: 0.01em;
+  color: var(--text-muted, var(--muted)); background: color-mix(in srgb, var(--text-muted, currentColor) 8%, transparent);
+  white-space: nowrap; cursor: help;
+}
 .t3-setting-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .45rem; min-width: 0; }
 .t3-setting-control > :is(input:not([type="checkbox"]), select) { width: min(20rem, 100%); }
 .t3-mark { background: color-mix(in srgb, var(--accent) 22%, transparent); color: inherit; border-radius: .2rem; padding-inline: .05rem; }

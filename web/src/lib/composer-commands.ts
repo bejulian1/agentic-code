@@ -5,11 +5,14 @@
  */
 import { parseSlashCommand, resolveFollowUpDelivery, type FollowUpDelivery, type SlashCommandIdV2 } from "./follow-up.ts";
 
-/** The turn `/compact` sends: the agent condenses the conversation so far into a short working summary. */
+/**
+ * The turn `/compact` sends: an ordinary message asking the agent to write a compact summary of the thread so
+ * far. The earlier messages stay in the thread and in the agent's context; nothing is deleted or replaced.
+ */
 export const COMPACT_PROMPT = [
-  "Komprimer samtalen så langt: skriv et kort, presist sammendrag av målet, beslutningene som er tatt, filene som er endret,",
-  "hva som gjenstår og eventuelle åpne spørsmål. Bruk punktlister. Dette sammendraget erstatter den lange historikken som kontekst",
-  "for resten av tråden, så ikke utelat noe du trenger for å fortsette.",
+  "Skriv et kompakt sammendrag av tråden så langt: målet, beslutningene som er tatt, filene som er endret,",
+  "hva som gjenstår og eventuelle åpne spørsmål. Bruk punktlister, og ta med alt du trenger for å fortsette arbeidet",
+  "ut fra dette sammendraget.",
 ].join(" ");
 
 export type ComposerCommandPlan =

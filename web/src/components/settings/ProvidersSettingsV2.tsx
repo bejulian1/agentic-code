@@ -17,7 +17,7 @@ import {
 } from "../SettingsPrimitives.tsx";
 import type { ActionResult, RenderAgentIcon } from "../SettingsPrimitives.tsx";
 import {
-  AccentDotPicker, AddProviderWizardV2, PROVIDER_KINDS, buildInstanceDraft, isolationViolations, providerKindForAgentId, providerKindMeta,
+  AccentDotPicker, AddProviderWizardV2, CATALOG_REGISTRY_AGENTS, PROVIDER_KINDS, buildInstanceDraft, isolationViolations, providerKindForAgentId, providerKindMeta,
 } from "./AddProviderWizardV2.tsx";
 import type {
   AcpRegistryAgent, ExistingProviderInstance, ProviderInstanceConfig, ProviderInstanceDraft, ProviderKind,
@@ -427,7 +427,7 @@ export function ProvidersSettingsV2({
       </div>
 
       {wizard && (
-        <AddProviderWizardV2 agents={agents} existingInstances={existing} registryAgents={registryAgents} hostName={hostName}
+        <AddProviderWizardV2 agents={agents} existingInstances={existing} registryAgents={registryAgents ?? CATALOG_REGISTRY_AGENTS} hostName={hostName}
           initialKind={wizard.kind} onClose={() => setWizard(null)} onCreate={async (draft, options) => { await createInstance(draft, options); setWizard(null); }} renderAgentIcon={renderAgentIcon} />
       )}
     </div>

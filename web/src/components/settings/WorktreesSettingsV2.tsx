@@ -160,13 +160,15 @@ export function SettingsGroup({ title, actions, children, footer }: {
 }
 
 /** A toggle row; children (an indented sub-setting) render under it only while it is on. */
-export function ToggleRow({ label, detail, checked, disabled, onChange, children }: {
+export function ToggleRow({ label, detail, checked, disabled, onChange, children, preview }: {
   label: string; detail: ReactNode; checked: boolean; disabled?: boolean; onChange: (value: boolean) => void; children?: ReactNode;
+  /** Saved for future backend support («Forhåndsvisning»). */
+  preview?: boolean;
 }) {
   const id = useId();
   return (
     <div className="min-w-0">
-      <SettingRow label={label} detail={detail} id={id}>
+      <SettingRow label={label} detail={detail} id={id} preview={preview}>
         <PanelSwitch label={label} checked={checked} disabled={disabled} describedBy={id} onChange={onChange} />
       </SettingRow>
       {checked && children}
@@ -199,8 +201,10 @@ export function daysLabel(days: number) {
  * "Av" + switch while off; a − n + stepper + switch while on. Turning it on restores the last value or the
  * default. The number field commits on blur or Enter so typing "14" does not save "1" first.
  */
-export function DaysToggleRow({ label, detail, days, defaultDays, min = 1, disabled, onChange, zeroLabel }: {
+export function DaysToggleRow({ label, detail, days, defaultDays, min = 1, disabled, onChange, zeroLabel, preview }: {
   label: string;
+  /** Saved for future backend support («Forhåndsvisning»). */
+  preview?: boolean;
   detail: ReactNode;
   days: number | null;
   defaultDays: number;
@@ -223,7 +227,7 @@ export function DaysToggleRow({ label, detail, days, defaultDays, min = 1, disab
   };
   const step = (delta: number) => commit((days ?? remembered) + delta);
   return (
-    <SettingRow label={label} detail={detail} id={`${id}-detail`}>
+    <SettingRow label={label} detail={detail} id={`${id}-detail`} preview={preview}>
       {on ? (
         <span className="inline-flex items-center gap-1" role="group" aria-label={`${label}: antall dager`}>
           <button type="button" className="t3-icon-button" aria-label="Færre dager" disabled={disabled || days <= min}

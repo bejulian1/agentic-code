@@ -5,7 +5,7 @@ import { highlight, languageLabel, normalizeLanguage } from "../../lib/highlight
 import {
   applyIndent, countLines, detectLineEnding, isFileConflict, lineStartOffset, tokenLines,
 } from "../../lib/file-editor.ts";
-import { getFileDraft, setFileDraft } from "../../lib/dirty-files.ts";
+import { getFileDraft, restoreFileBaseline, setFileDraft } from "../../lib/dirty-files.ts";
 import "./file-editor-pane.css";
 
 export {
@@ -67,10 +67,12 @@ export function FileEditorPane({
   // draft keeps the version it was based on, so saving reports the conflict instead of overwriting the new file.
   const [restored] = useState(() => !blocked && draftKey ? getFileDraft(draftKey) : undefined);
   const [mode, setMode] = useState<FileEditorMode>(blocked ? "preview" : restored ? "edit" : initialMode);
-  const [base, setBase] = useState(loadedText);
-  const [draft, setDraft] = useState(restored?.draft ?? loadedText);
-  const [version, setVersion] = useState(restored && restored.base !== loadedText
-    ? { mtimeMs: restored.mtimeMs, size: restored.size } : { mtimeMs: file.mtimeMs, size: file.size });
+  // The restored draft's original baseline stays, on every remount, so a save after an agent edited the file still
+  // reports the conflict (see `restoreFileBaseline`).
+  const [initial] = useState(() => restoreFileBaseline(restored, { text: loadedText, mtimeMs: file.mtimeMs, size: file.size }));
+  const [base, setBase] = useState(initial.base);
+  const [draft, setDraft] = useState(initial.draft);
+  const [version, setVersion] = useState({ mtimeMs: initial.mtimeMs, size: initial.size });
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [conflict, setConflict] = useState(false);
@@ -88,12 +90,18 @@ export function FileEditorPane({
   // A new file object (reload, or the parent re-read it) replaces the base. Unsaved edits survive a background
   // refresh of the same content, but an explicit reload always discards them.
   const discardOnLoad = useRef(false);
-  const previousBase = useRef(loadedText);
+  const previousBase = useRef(initial.base);
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
   const loadedFile = useRef({ file, readOnly });
   useEffect(() => {
     // The initial state above already reflects this file (and a restored draft); only later loads replace it.
     if (loadedFile.current.file === file && loadedFile.current.readOnly === readOnly) return;
     loadedFile.current = { file, readOnly };
+    // A background refresh that brings different content while edits are unsaved keeps the old baseline, so the
+    // next save reports the conflict instead of overwriting the newer file. An explicit reload replaces it.
+    if (!discardOnLoad.current && draftRef.current !== previousBase.current && loadedText !== previousBase.current
+      && !editability(file, readOnly)) return;
     setVersion({ mtimeMs: file.mtimeMs, size: file.size });
     setBase(loadedText);
     // Capture the refs now: the updater runs during the next render, after they are reset below.

@@ -46,6 +46,16 @@ export function getFileDraft(key: string): FileDraft | undefined {
   return drafts.get(key);
 }
 
+/**
+ * The editor state when a file opens. A restored draft keeps the baseline it was based on (`base`, `mtimeMs`,
+ * `size`) even when the file changed on disk meanwhile: overwriting it with the fresh file would make the next
+ * save (or the next remount) look clean and silently overwrite an agent's edit instead of reporting the conflict.
+ */
+export function restoreFileBaseline(restored: FileDraft | undefined, loaded: { text: string; mtimeMs: number; size: number }) {
+  if (!restored) return { draft: loaded.text, base: loaded.text, mtimeMs: loaded.mtimeMs, size: loaded.size, restored: false };
+  return { draft: restored.draft, base: restored.base, mtimeMs: restored.mtimeMs, size: restored.size, restored: true };
+}
+
 /** Stores a dirty draft, or forgets it (`null`, or a draft equal to its base). */
 export function setFileDraft(key: string, entry: FileDraft | null) {
   const had = drafts.has(key);

@@ -6,7 +6,7 @@
 
 ## AI-assisted development
 
-Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Commits that a model helped write carry a matching `Co-authored-by` trailer in the development history. The public repository is published as clean import commits without test suites.
+Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Most commits that a model helped write carry a matching `Co-authored-by` trailer in the development history, but not all of them: some coordinated multi-model waves were merged or committed without one, so the tables below are the complete record. The public repository is published as clean import commits without test suites.
 
 ### 0.1.0: first public release
 
@@ -56,11 +56,15 @@ Agentic Code was built with AI coding agents working under the author's directio
 
 ### Interactive terminal, steer and queue, in-app merge, file editing and Settings V2
 
+This milestone spans pull requests #1 to #6 and the three Gauntlet review rounds.
+
 | Model | Contribution |
 |---|---|
-| **Claude Opus 5.5** (Anthropic) | The xterm.js view and bottom drawer, the Steer/Queue bar, the PR detail pane with CI checks and in-app merge, the editable file explorer, the fisheye minimap, the T3 sidebar and the Electron polish. Gauntlet round 2: the composer owning every send, no silent loss of unsaved edits, unclipped title-menu submenus, one shared terminal coordinator with an ordered input queue, distinct merge errors, the hardened desktop policy (`//file/` editor links, `mailto`, deny-by-default permissions, a minimal production menu), the *Velg prosjektikon* picker, *Rull til bunnen* and compact step lines, the regression tests and this documentation. |
-
-The backend for this release (terminal sessions, workspace write APIs, Settings V2 persistence and provider instances) was written in coordinated waves by the other models in the multi-model build listed above, under the author's direction; those commits carry no model trailer.
+| **GPT 6.2 Astra** (OpenAI Codex) | Hardening of PR #1 and PR #2. The PR #4 backend engine (terminal sessions, workspace write APIs, Settings V2 persistence and provider instances) and its hardening, and the hardening of PR #5. |
+| **GPT 6.2 Sol** (OpenAI Codex) | PR #1: the Antigravity setup and the backend platform. PR #2: the cross-harness orchestrator and the settings foundation. |
+| **Claude Opus 5.5** (Anthropic) | PR #3: the T3-style workspace. All nine Settings V2 modules. The PR #5 integration. PR #6: the xterm.js view and bottom drawer, the Steer/Queue bar, the PR detail pane with CI checks and in-app merge, the editable file explorer, the fisheye minimap, the T3 sidebar and the Electron polish. Gauntlet rounds 2 and 3: the composer owning every send, no silent loss of unsaved edits (also across remounts), one shared terminal coordinator with an ordered, chunked input queue, the terminal crash fix, native unsaved-edits confirm and single-instance lock in Electron, `antigravity://` editor links, Google credential isolation, the calm draft hero, the searchable project popover and the keyboard project picker, the live diff, slash-menu, sidebar-sort, worktree and merge-credit settings, honest *Forhåndsvisning* badges, the regression tests and this documentation. |
+| **Claude Fable 5.2** (Anthropic) | Independent security and correctness audits of PR #1 to PR #6, and the Gauntlet round 3 gap audit that found the large-paste WebSocket close, the editor baseline lost on a second remount, the Electron unload and Ctrl+W lifecycle, the dead *Åpne i Antigravity* link and the isolation gaps. |
+| **Gemini 4 Neon** (Google) | Architecture, coordination of the models across the pull requests, Playwright visual QA (which caught the terminal crash live in Chromium) and verification between rounds. |
 
 ## Upstream
 

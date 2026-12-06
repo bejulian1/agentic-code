@@ -20,6 +20,7 @@ import { resolveLabs } from "./settings/MaintenanceLabsSettingsV2.tsx";
 import { currentHostname, ThreadHoverCard, useThreadHoverCard } from "./ThreadHoverCard.tsx";
 import { clampSidebarWidth, separatorKey, SIDEBAR_WIDTH } from "../lib/navigation.ts";
 import { useAppStore } from "../state/store.tsx";
+import { compareThreads, filterProjects, moveCursor, sortProjects, type ThreadSortOrder } from "../lib/project-picker.ts";
 import { AgentBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
 import { ModalFrame, outlineButtonClass, primaryButtonClass } from "./SettingsPrimitives.tsx";
@@ -72,6 +73,8 @@ export interface SidebarFilter {
   /** Only threads carrying this tag. */
   tag?: string | null;
   projects?: readonly Pick<Project, "id" | "name">[];
+  /** «Sortering av tråder» (`sidebarThreadSortOrder`); pinned threads stay first. */
+  threadSort?: ThreadSortOrder;
 }
 
 /**
@@ -92,8 +95,7 @@ export function getSidebarSections(threads: readonly Thread[], filter: SidebarFi
       thread.linkedReview && `#${thread.linkedReview.number}`].filter(Boolean).join(" "));
     return terms.every((term) => haystack.includes(term));
   };
-  const ordered = threads.filter(matches)
-    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt);
+  const ordered = threads.filter(matches).sort(compareThreads(filter.threadSort));
   const active = ordered.filter((thread) => !thread.archived && !(thread.snoozedUntil && thread.snoozedUntil > now));
   return {
     inbox: filter.separateWorking ? active.filter((thread) => !isWorking(thread)) : active,
@@ -601,6 +603,8 @@ export function Sidebar({
   const [query, setQuery] = useState("");
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [projectQuery, setProjectQuery] = useState("");
+  const [projectCursor, setProjectCursor] = useState(0);
   const [collapsed, setCollapsed] = useState<string[]>([]);
   const [workingOpen, setWorkingOpen] = useState(true);
   const [settledOpen, setSettledOpen] = useState(false);
@@ -621,12 +625,11 @@ export function Sidebar({
   const paletteKeys = shortcutHint("palette", legacyOverridesV2(settings.keybindings));
   const groupByProject = settings.sidebarGroupByProject;
   const separateWorking = settings.sidebarSeparateWorking;
-  const visibleProjects = projects.filter(({ archived }) => !archived)
-    .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name, "nb"));
+  const visibleProjects = sortProjects(projects.filter(({ archived }) => !archived), settings.sidebarProjectSortOrder);
   const filterProject = projects.find(({ id }) => id === projectFilter) ?? null;
   const tags = sidebarTags(threads);
   const { inbox, working, settled, snoozed } = getSidebarSections(threads, {
-    now, separateWorking, projectId: filterProject?.id ?? null, query, projects, tag: tagFilter,
+    now, separateWorking, projectId: filterProject?.id ?? null, query, projects, tag: tagFilter, threadSort: settings.sidebarThreadSortOrder,
   });
   const since = useWorkingSince(threads);
   const anyWorking = threads.some(isWorking);
@@ -903,42 +906,18 @@ export function Sidebar({
               setMenuOpen(false);
               filterMenu.current?.querySelector<HTMLButtonElement>("button")?.focus();
             }}>
-            <button type="button" aria-expanded={menuOpen} aria-controls={menuId} onClick={() => setMenuOpen(!menuOpen)}
+            <button type="button" aria-expanded={menuOpen} aria-controls={menuId} aria-haspopup="dialog"
+              onClick={() => { setProjectQuery(""); setProjectCursor(0); setMenuOpen(!menuOpen); }}
               className="flex h-7 w-full min-w-0 items-center gap-2 rounded-md px-2.5 text-left text-[0.75rem] text-faint hover:bg-hover/60 hover:text-foreground aria-expanded:bg-hover/60">
               {filterProject ? <ProjectIcon project={filterProject} size={13} /> : <Folder size={13} aria-hidden="true" className="shrink-0" />}
               <span className={`min-w-0 flex-1 truncate ${filterProject ? "text-foreground" : ""}`}>{filterProject?.name ?? "Alle prosjekter"}</span>
               <ChevronDown size={12} aria-hidden="true" className="shrink-0 text-faint" />
             </button>
-            {menuOpen && (
-              <div id={menuId} data-overflow="" role="group" aria-label="Velg prosjekt"
-                className="absolute inset-x-0 top-full z-30 mt-1 max-h-80 overflow-y-auto rounded-lg border border-border bg-surface p-1 shadow-popover">
-                <button type="button" aria-pressed={!filterProject} onClick={() => chooseProject(null)}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[0.8125rem] hover:bg-hover">
-                  <Folder size={14} aria-hidden="true" className="shrink-0 text-muted" />
-                  <span className="flex-1">Alle prosjekter</span>
-                  {!filterProject && <Check size={13} aria-hidden="true" className="text-accent-fg" />}
-                </button>
-                {visibleProjects.map((project) => (
-                  <div key={project.id} className="group/item flex items-center rounded-md hover:bg-hover">
-                    <button type="button" aria-pressed={filterProject?.id === project.id} onClick={() => chooseProject(project.id)}
-                      title={project.path} className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-[0.8125rem]">
-                      <ProjectIcon project={project} size={14} />
-                      <span className="min-w-0 flex-1 truncate">{project.name}</span>
-                      {filterProject?.id === project.id && <Check size={13} aria-hidden="true" className="text-accent-fg" />}
-                    </button>
-                    <button type="button" className={`${iconButton} mr-0.5`} title="Prosjektinnstillinger" aria-label={`Innstillinger for ${project.name}`}
-                      onClick={() => { setMenuOpen(false); act(() => onOpenProjectSettings(project), false); }}>
-                      <Settings size={13} aria-hidden="true" />
-                    </button>
-                  </div>
-                ))}
-                <div className="my-1 h-px bg-border" />
-                <button type="button" onClick={() => { setMenuOpen(false); act(onAddProject, false); }}
-                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[0.8125rem] text-muted hover:bg-hover hover:text-foreground">
-                  <Plus size={14} aria-hidden="true" /> Legg til prosjekt
-                </button>
-              </div>
-            )}
+            {menuOpen && <ProjectFilterPopover id={menuId} projects={visibleProjects} selectedId={filterProject?.id ?? null}
+              query={projectQuery} cursor={projectCursor} onQuery={(value) => { setProjectQuery(value); setProjectCursor(0); }}
+              onCursor={setProjectCursor} onChoose={chooseProject}
+              onAddProject={() => { setMenuOpen(false); act(onAddProject, false); }}
+              onOpenSettings={(project) => { setMenuOpen(false); act(() => onOpenProjectSettings(project), false); }} />}
           </div>
           <button type="button" className={quietButton} aria-pressed={groupByProject}
             title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
@@ -1097,5 +1076,84 @@ export function Sidebar({
       className={`${sidebarSurface} fixed inset-y-0 left-0 m-0 max-h-none border-y-0 border-l-0 p-0 shadow-2xl backdrop:bg-black/50`}>
       {contents}
     </dialog>
+  );
+}
+
+/**
+ * The sidebar's project filter: an auto-focused search, «Legg til prosjekt» at the top, «Alle prosjekter» and the
+ * matching projects. ↑/↓ move through the rows, Enter picks one; Escape (handled by the wrapper) closes it.
+ */
+export function ProjectFilterPopover({ id, projects, selectedId, query, cursor, onQuery, onCursor, onChoose, onAddProject, onOpenSettings }: {
+  id: string;
+  projects: readonly Project[];
+  selectedId: string | null;
+  query: string;
+  cursor: number;
+  onQuery: (value: string) => void;
+  onCursor: (index: number) => void;
+  onChoose: (projectId: string | null) => void;
+  onAddProject: () => void;
+  onOpenSettings: (project: Project) => void;
+}) {
+  const matches = filterProjects(projects, query);
+  // Row 0 is «Alle prosjekter» (hidden while searching); the projects follow.
+  const rows: (Project | null)[] = [...(query.trim() ? [] : [null]), ...matches];
+  const active = Math.min(cursor, Math.max(rows.length - 1, 0));
+  const optionId = (index: number) => `${id}-option-${index}`;
+  const row = "flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-[0.8125rem]";
+  return (
+    <div id={id} data-overflow="" role="dialog" aria-label="Velg prosjekt"
+      className="absolute inset-x-0 top-full z-30 mt-1 flex max-h-[min(26rem,70dvh)] flex-col rounded-xl border border-border bg-surface p-1.5 shadow-popover">
+      <label className="mb-1 flex items-center gap-2 border-b border-border px-2 pb-1.5 text-faint focus-within:text-foreground">
+        <Search size={13} aria-hidden="true" className="shrink-0" />
+        <span className="sr-only">Søk etter prosjekter</span>
+        <input autoFocus type="search" role="combobox" aria-expanded="true" aria-controls={`${id}-list`} aria-autocomplete="list"
+          aria-activedescendant={rows.length ? optionId(active) : undefined} value={query} placeholder="Søk etter prosjekter…"
+          spellCheck={false} autoComplete="off"
+          className="h-7 min-w-0 flex-1 bg-transparent text-[0.8125rem] text-foreground placeholder:text-muted focus:outline-none [&::-webkit-search-cancel-button]:hidden"
+          onChange={(event) => onQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+              event.preventDefault();
+              const next = moveCursor(active, rows.length, event.key === "ArrowDown" ? 1 : -1);
+              onCursor(next);
+              document.getElementById(optionId(next))?.scrollIntoView({ block: "nearest" });
+            } else if (event.key === "Enter" && rows.length) {
+              event.preventDefault();
+              onChoose(rows[active]?.id ?? null);
+            }
+          }} />
+      </label>
+      <button type="button" onClick={onAddProject} className={`${row} text-muted hover:bg-hover hover:text-foreground`}>
+        <FolderPlus size={14} aria-hidden="true" className="shrink-0" /> Legg til prosjekt
+      </button>
+      <div id={`${id}-list`} role="listbox" aria-label="Prosjekter" className="min-h-0 flex-1 overflow-y-auto">
+        {rows.map((project, index) => {
+          const selected = project ? selectedId === project.id : selectedId === null;
+          return (
+            <div key={project?.id ?? "all"} id={optionId(index)} role="option" aria-selected={index === active}
+              data-active={index === active || undefined} onPointerMove={() => onCursor(index)}
+              className="group/item flex items-center rounded-md data-[active]:bg-hover">
+              <button type="button" tabIndex={-1} aria-pressed={selected} title={project?.path}
+                onMouseDown={(event) => event.preventDefault()} onClick={() => onChoose(project?.id ?? null)} className={row}>
+                {project ? <ProjectIcon project={project} size={14} />
+                  : <span className="relative grid size-3.5 shrink-0 place-items-center">
+                    <Folder size={14} aria-hidden="true" className="text-muted" />
+                  </span>}
+                <span className="min-w-0 flex-1 truncate">{project?.name ?? "Alle prosjekter"}</span>
+                {selected && <Check size={13} aria-hidden="true" className="shrink-0 text-accent-fg" />}
+              </button>
+              {project && <button type="button" tabIndex={-1} title="Prosjektinnstillinger" aria-label={`Innstillinger for ${project.name}`}
+                onClick={() => onOpenSettings(project)}
+                className="mr-0.5 grid size-6 shrink-0 place-items-center rounded-md text-faint opacity-0 hover:bg-hover hover:text-foreground group-hover/item:opacity-100 group-data-[active]/item:opacity-100">
+                <Settings size={13} aria-hidden="true" />
+              </button>}
+            </div>
+          );
+        })}
+        {!rows.length && <p role="status" className="px-2 py-1.5 text-[0.75rem] text-muted">Ingen prosjekter passer søket.</p>}
+      </div>
+    </div>
   );
 }

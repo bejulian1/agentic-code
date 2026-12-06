@@ -6,7 +6,7 @@ import {
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
 import {
-  applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery,
+  applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery, slashMenuItems,
   unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
 import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
@@ -450,25 +450,30 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     return () => { clearTimeout(timer); controller.abort(); };
   }, [client, project?.id, thread?.id, triggerOpen?.char, triggerOpen?.query]);
 
+  // «Vis ferdigheter i /-menyen»: the `/` menu lists matching skills after the commands.
+  const showSkillsInSlash = settings.showSkillsInSlashMenu !== false;
+  const wantsSkills = triggerOpen?.char === "$" || (triggerOpen?.char === "/" && showSkillsInSlash);
   useEffect(() => {
-    if (triggerOpen?.char !== "$" || !project || skills?.projectId === project.id) return;
+    if (!wantsSkills || !project || skills?.projectId === project.id) return;
     const controller = new AbortController();
     void client.listSkills(project.id, controller.signal).then((list) => setSkills({ projectId: project.id, list: list.filter((skill) => skill.enabled) }))
       .catch(() => setSkills({ projectId: project.id, list: [] }));
     return () => controller.abort();
-  }, [client, project?.id, triggerOpen?.char, skills?.projectId]);
+  }, [client, project?.id, wantsSkills, skills?.projectId]);
 
   const suggestions = useMemo<Suggestion[]>(() => {
     if (!triggerOpen) return [];
-    if (triggerOpen.char === "/") return rankByQuery(SLASH_COMMANDS_V2.filter((command) => (!command.thread || thread) && (!command.running || running)),
-      triggerOpen.query, (command) => command.id, 14)
-      .map((command) => ({ kind: "command", key: command.id, command }));
+    if (triggerOpen.char === "/") return slashMenuItems(SLASH_COMMANDS_V2.filter((command) => (!command.thread || thread) && (!command.running || running)),
+      skills?.list ?? [], triggerOpen.query, { commandText: (command) => command.id, skillText: (skill) => skill.name, showSkills: showSkillsInSlash })
+      .map((entry): Suggestion => entry.kind === "command"
+        ? { kind: "command", key: entry.item.id, command: entry.item }
+        : { kind: "skill", key: `skill:${entry.item.id}`, skill: entry.item });
     if (triggerOpen.char === "$") return rankByQuery(skills?.list ?? [], triggerOpen.query, (skill) => skill.name)
       .map((skill) => ({ kind: "skill", key: skill.id, skill }));
     if (fileResults?.query !== triggerOpen.query) return [];
     return fileResults.entries.slice(0, triggerOpen.query.trim() ? 8 : EMPTY_MENTION_LIMIT)
       .map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
-  }, [triggerOpen?.char, triggerOpen?.query, thread, running, skills, fileResults]);
+  }, [triggerOpen?.char, triggerOpen?.query, thread, running, skills, fileResults, showSkillsInSlash]);
   const suggestOpen = !!triggerOpen && !pendingApproval && !!project;
 
   useEffect(() => { setActiveSuggestion(0); }, [triggerOpen?.char, triggerOpen?.query]);

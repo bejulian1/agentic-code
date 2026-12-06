@@ -172,7 +172,10 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
       request<{ branch: string; path: string }>(git(id, "worktree"), "POST", { branch }),
     getGitStatus: (id: string, threadId?: string, signal?: AbortSignal) =>
       request<GitStatusSummary>(git(id, "status", threadId), "GET", undefined, signal),
-    getGitDiff: (id: string, threadId?: string, signal?: AbortSignal) => request<GitDiff>(git(id, "diff", threadId), "GET", undefined, signal),
+    getGitDiff: (id: string, threadId?: string, signal?: AbortSignal, options: { ignoreWhitespace?: boolean } = {}) => {
+      const path = git(id, "diff", threadId);
+      return request<GitDiff>(options.ignoreWhitespace ? `${path}${path.includes("?") ? "&" : "?"}ignoreWhitespace=1` : path, "GET", undefined, signal);
+    },
     /** Change counts for every project root and thread workspace, keyed by project or thread ID. */
     getDiffStats: (signal?: AbortSignal) => request<SidebarDiffStats>("/projects/diff-stats", "GET", undefined, signal),
     commit: (id: string, input: CommitRequest, threadId?: string) =>

@@ -738,7 +738,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
 
 export type AppStore = ReturnType<typeof useStore>;
 
-const StoreContext = createContext<AppStore | null>(null);
+/** Exported so component tests can render with a fixed store snapshot. */
+export const StoreContext = createContext<AppStore | null>(null);
 
 interface AppProviderProps {
   children: ReactNode;

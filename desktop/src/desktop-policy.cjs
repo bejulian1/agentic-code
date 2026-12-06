@@ -4,8 +4,8 @@
  * Schemes the shell may open outside the app: the web, `mailto:` and editor deep links to a file. Never file:,
  * javascript: or data:.
  */
-const EXTERNAL_PROTOCOLS = Object.freeze(["https:", "http:", "vscode:", "cursor:", "zed:", "mailto:"]);
-const EDITOR_PROTOCOLS = Object.freeze(["vscode:", "cursor:", "zed:"]);
+const EDITOR_PROTOCOLS = Object.freeze(["vscode:", "cursor:", "zed:", "antigravity:"]);
+const EXTERNAL_PROTOCOLS = Object.freeze(["https:", "http:", ...EDITOR_PROTOCOLS, "mailto:"]);
 const MAX_EXTERNAL_URL_LENGTH = 8192;
 
 /**
@@ -74,8 +74,31 @@ function appMenuTemplate({ platform, devTools }) {
     ...(devTools ? [{ role: "reload" }, { role: "forceReload" }, { role: "toggleDevTools" }, { type: "separator" }] : []),
     { role: "resetZoom" }, { role: "zoomIn" }, { role: "zoomOut" }, { type: "separator" }, { role: "togglefullscreen" },
   ] });
-  template.push({ label: "Vindu", submenu: [{ role: "minimize" }, ...(mac ? [{ role: "zoom" }] : []), { role: "close" }] });
+  // No `close` role: its CmdOrCtrl+W accelerator closed the whole app when the web app had nothing to close. The
+  // window closes from its title bar or with Ctrl+Q (quit), both through the unsaved-edits confirm.
+  template.push({ label: "Vindu", submenu: [{ role: "minimize" }, ...(mac ? [{ role: "zoom" }] : [{ type: "separator" }, { role: "quit" }])] });
   return template;
+}
+
+/** The native confirm shown when the page's `beforeunload` guard wants to keep the window open. */
+const UNLOAD_PROMPT = Object.freeze({
+  type: "question",
+  title: "Agentic Code",
+  message: "Du har ulagrede filendringer. Vil du lukke uten å lagre?",
+  detail: "Endringer som ikke er lagret, går tapt.",
+  buttons: Object.freeze(["Lukk uten å lagre", "Avbryt"]),
+  defaultId: 1,
+  cancelId: 1,
+  noLink: true,
+});
+
+/**
+ * True when the user chose to close anyway (the `will-prevent-unload` handler then calls `preventDefault()`, which
+ * lets the unload proceed). Any other answer keeps the window and the edits.
+ * @param {number} response
+ */
+function closeAfterUnloadPrompt(response) {
+  return response === 0;
 }
 
 /**
@@ -155,6 +178,7 @@ function serializeWindowState({ bounds, isMaximized }) {
 }
 
 module.exports = {
-  APP_PERMISSIONS, DEFAULT_WINDOW_STATE, EXTERNAL_PROTOCOLS, MIN_WINDOW_SIZE, allowAppPermission, appMenuTemplate, safeExternalUrl,
+  APP_PERMISSIONS, DEFAULT_WINDOW_STATE, EDITOR_PROTOCOLS, EXTERNAL_PROTOCOLS, MIN_WINDOW_SIZE, UNLOAD_PROMPT, allowAppPermission, appMenuTemplate,
+  closeAfterUnloadPrompt, safeExternalUrl,
   sanitizeWindowState, serializeWindowState, webUrl,
 };
