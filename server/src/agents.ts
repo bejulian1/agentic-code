@@ -47,8 +47,17 @@ export function canonicalAgentId(id: string): string {
 
 export function checkProviderBinary(id: string, path?: string, nativeOnly = false) {
   const agent = catalog.get(canonicalAgentId(id));
-  if (path && agent && !providerExecutables(agent, nativeOnly).includes(basename(path).replace(/\.exe$/i, ""))) {
+  if (!path || !agent) return;
+  const name = basename(path).replace(/\.(?:exe|cmd)$/i, "");
+  const knownHarness = AGENT_CATALOG.some(entry => providerExecutables(entry).includes(name));
+  if ((nativeOnly || knownHarness) && !providerExecutables(agent, nativeOnly).includes(name)) {
     throw new AppError(400, "invalid_provider_binary", "Binærfilen må tilhøre den valgte leverandøren.");
+  }
+}
+
+export function checkInstanceArgs(baseId: string, args?: readonly string[]) {
+  if (baseId === "acp:antigravity" && args?.some(arg => /^-{1,2}(?:gemini-dir|app-data-dir)(?:=|$)/.test(arg))) {
+    throw new AppError(400, "invalid_input", "Profilstien styres av instansen.");
   }
 }
 
@@ -189,8 +198,8 @@ export class AgentRegistry {
 
   private antigravityContext(config: AgentRuntimeConfig, instance?: ProviderInstanceConfig) {
     const profile = antigravityProfile(this.antigravity.profileRoot, config);
-    const key = instance ? instance.env?.GEMINI_API_KEY || instance.env?.GOOGLE_API_KEY : this.antigravityKey();
-    const env = antigravityEnvironment(runtimeEnvironment("acp:antigravity", config), profile, config, key, Boolean(instance));
+    const key = instance ? instance.env?.ANTIGRAVITY_API_KEY || instance.env?.GEMINI_API_KEY || instance.env?.GOOGLE_API_KEY : this.antigravityKey();
+    const env = antigravityEnvironment(runtimeEnvironment("acp:antigravity", config, undefined, Boolean(instance)), profile, config, key, Boolean(instance));
     return { profile, key, env };
   }
 
@@ -219,7 +228,7 @@ export class AgentRegistry {
           await client?.close();
           await rm(cwd, { recursive: true, force: true });
         }
-        if (!await clearAntigravityLogin(profile) && !loggedOut) {
+        if (!await clearAntigravityLogin(profile) && !loggedOut && !instance) {
           throw new AppError(409, "logout_failed", "Kunne ikke bekrefte utloggingen. Fant ingen lagret pålogging i Antigravity-profilen.");
         }
       }
@@ -235,11 +244,17 @@ export class AgentRegistry {
       const name = native || login;
       const binary = config.binaryPath && basename(config.binaryPath).replace(/\.exe$/i, "") === name ? config.binaryPath : name;
       const [path] = await findCommands(native || (instance && login) ? [binary] : [], env);
-      if (!path) throw new AppError(409, "logout_unavailable", "Fant ingen utloggingskommando for agenten.");
       try {
+        if (!path) throw new AppError(409, "logout_unavailable", "Fant ingen utloggingskommando for agenten.");
         await runProbe(path, native === "codex" ? ["logout"] : agent.loginCommand.includes("auth") || native === "claude" ? ["auth", "logout"] : ["logout"], env, this.shutdown.signal);
-      } catch {
-        throw new AppError(409, "logout_failed", "Agenten kunne ikke fullføre utloggingen.");
+      } catch (error) {
+        if (instance && native) {
+          const token = native === "codex" ? join(env.CODEX_HOME!, "auth.json") : join(env.CLAUDE_CONFIG_DIR!, ".credentials.json");
+          await rm(token, { force: true });
+        } else {
+          if (error instanceof AppError) throw error;
+          throw new AppError(409, "logout_failed", "Agenten kunne ikke fullføre utloggingen.");
+        }
       }
     }
     this.invalidate(id);
@@ -396,12 +411,17 @@ export class AgentRegistry {
       const agent = catalog.get(canonicalAgentId(instance.baseAgentId));
       if (!agent || agent.id === "demo") continue;
       const home = instance.shadowHomePath || instance.homePath || instance.profileDir;
+      const dedicated = nativeProviders.has(agent.id) || agent.id === "pi";
       entries.set(instance.id, { agent, instance, config: {
         binaryPath: instance.binaryPath, launchArgs: instance.args, homePath: home, displayName: instance.name,
         authMethod: instance.antigravityAuthMethod, gcpProject: instance.gcpProject, gcpLocation: instance.gcpLocation,
-        envVars: { ...instance.env, HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
-          XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"),
-          XDG_CACHE_HOME: join(home, ".cache"), APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local") },
+        accentColor: instance.accentColor, usageAccess: instance.usageAccess,
+        envVars: { ...instance.env, XDG_RUNTIME_DIR: join(instance.profileDir, "runtime"),
+          ...(!dedicated && {
+            HOME: home, USERPROFILE: home, XDG_CONFIG_HOME: join(home, ".config"),
+            XDG_DATA_HOME: join(home, ".local", "share"), XDG_STATE_HOME: join(home, ".local", "state"),
+            XDG_CACHE_HOME: join(home, ".cache"), APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local"),
+          }) },
       } });
     }
     for (const id of this.states.keys()) if (!entries.has(id)) this.states.delete(id);
@@ -411,6 +431,7 @@ export class AgentRegistry {
   private requireEntry(id: string): Entry {
     const entry = this.entries().get(id);
     if (!entry) throw new AppError(404, "agent_not_found", "Fant ikke agenten.");
+    if (entry.instance) checkInstanceArgs(entry.agent.id, entry.config.launchArgs);
     checkProviderBinary(entry.agent.id, entry.config.binaryPath, Boolean(entry.instance));
     return entry;
   }
@@ -427,7 +448,7 @@ export class AgentRegistry {
       id: entry.instance?.id ?? agent.id, name: config.displayName || agent.name, tier: agent.tier,
       installCommand: agent.installCommand, canTerminalInstall: agent.canTerminalInstall,
       loginCommand: agent.id === "acp:antigravity" && config.authMethod &&
-        config.authMethod !== "google-account" ? [] : [...agent.loginCommand], accent: agent.accent, brand: agent.brand,
+        config.authMethod !== "google-account" ? [] : [...agent.loginCommand], accent: config.accentColor || agent.accent, brand: agent.brand,
       authMethod: agent.id === "acp:antigravity" && (config.authMethod === "gemini-api-key" || config.authMethod === "vertex-ai")
         ? "cli" : agent.authMethod ?? (agent.loginCommand.length ? "cli" : undefined), description: custom?.description,
       ...probe, models: configuredModels(probe.models, config),

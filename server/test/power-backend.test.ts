@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { chmod, mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -55,6 +55,9 @@ test("queue persists across stops, supports edits and promotion, and drains exac
     const row = db.prepare("SELECT queued_turns AS items FROM threads WHERE id = ?").get(thread.id);
     assert.deepEqual(JSON.parse(String(row?.items)), await list());
   } finally { db.close(); }
+  const { queued: paused } = await send("paused", "behind the queue", "queue");
+  assert.deepEqual((await list()).map(item => item.id), [two.id, three.id, paused.id]);
+  await json(path + "/queue/" + paused.id, "DELETE", undefined, 204);
   await send("four", "Godkjenn");
   const { queued: five } = await send("five", "fjern", "queue");
   await json(path + "/queue/" + five.id, "DELETE", undefined, 204);
@@ -88,6 +91,10 @@ test("editor saves atomically, checks revision and workspace locks, and rejects 
   }, 409);
   assert.equal(conflict.mtimeMs, result.mtimeMs);
   assert.equal(conflict.error.code, "file_conflict");
+  await save({ expectedSize: result.size + 1 }, 409);
+  await writeFile(join(cwd, "tracked.txt"), "\uFEFFwith BOM");
+  await save({ content: "updated" });
+  assert.equal(await readFile(join(cwd, "tracked.txt"), "utf8"), "\uFEFFupdated");
   await save({ content: "" });
   await save({ content: "a".repeat(2 * 1024 ** 2 + 1) }, 413);
   await save({ content: "a\0b" }, 400);
@@ -152,16 +159,17 @@ test("GitHub details, merges and failed checks are scoped to the repository and 
   await writeFile(join(bin, "gh"), `#!${process.execPath}
 const fs = require("node:fs");
 const a = process.argv.slice(2), verb = a.slice(0,2).join(" ");
-if (a[a.indexOf("-R")+1] !== "github.com/example/repo" || process.env.GH_TOKEN !== "fixture-token" || a.includes("fixture-token")) process.exit(1);
+if (a[a.indexOf("-R")+1] !== "example/repo" || process.env.GH_TOKEN !== "fixture-token" || a.includes("fixture-token")) process.exit(1);
 fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(a)+"\\n");
 const data = { number:42, title:"Title", body:"Body", url:${JSON.stringify(url)}, author:{login:"owner"}, state:"OPEN",
   comments:[{author:{login:"dev"},body:"Review",createdAt:"2026-09-01"}] };
 let result;
-if (verb === "issue view") result = {...data, labels:[{name:"bug"}]};
+if (verb === "issue view" && a[2] === "43") result = {...data, comments: {}};
+else if (verb === "issue view") result = {...data, labels:[{name:"bug"}]};
 else if (verb === "pr view") {
   if (a.includes("headRefOid")) result = {headRefOid:${JSON.stringify(sha)}};
   else if (a.includes("state")) result = {state:"MERGED"};
-  else result = {...data, isDraft:false, headRefName:"topic", baseRefName:"main", mergeable:"MERGEABLE", mergeStateStatus:"CLEAN", reviewDecision:"APPROVED",
+  else result = {...data, headRefOid:${JSON.stringify(sha)}, isDraft:false, headRefName:"topic", baseRefName:"main", mergeable:"MERGEABLE", mergeStateStatus:"CLEAN", reviewDecision:"APPROVED",
     additions:2, deletions:1, changedFiles:1, files:[{path:"a.ts",additions:2,deletions:1}], statusCheckRollup:[
       {name:"compile",status:"COMPLETED",conclusion:"FAILURE",workflowName:"CI",detailsUrl:"https://github.com/example/repo/actions/runs/10"},
       {context:"external",state:"PENDING",targetUrl:"https://ci.example.test"}]};
@@ -169,7 +177,7 @@ else if (verb === "pr view") {
   {databaseId:10,headSha:${JSON.stringify(sha)},conclusion:"failure"},{databaseId:11,headSha:"other",conclusion:"failure"},
   {databaseId:12,headSha:${JSON.stringify(sha)},conclusion:"success"}];
 else if (verb === "run rerun" && a[2]==="10" && a.includes("--failed")) process.exit(0);
-else if (verb === "pr merge" && a.includes("--squash") && a.includes("--delete-branch")) process.exit(0);
+else if (verb === "pr merge" && a[a.indexOf("--match-head-commit")+1] === ${JSON.stringify(sha)} && a.includes("--squash") && a.includes("--delete-branch")) process.exit(0);
 else process.exit(1);
 console.log(JSON.stringify(result));`, { mode: 0o700 });
   const originalPath = process.env.PATH;
@@ -178,22 +186,32 @@ console.log(JSON.stringify(result));`, { mode: 0o700 });
   await json("/secrets/git.github.com.token", "PUT", { value: "fixture-token" });
   const path = "/projects/" + project.id + "/git/";
   const pr = await json<GitHubPullRequestDetail>(path + "prs/42");
+  assert.equal(pr.headRefOid, sha);
   assert.equal(pr.comments[0].author, "dev");
   assert.deepEqual(pr.files, [{ path: "a.ts", additions: 2, deletions: 1 }]);
   assert.equal(pr.checks[0].workflow, "CI");
   assert.equal(pr.checks[1].name, "external");
   assert.equal(pr.checks[1].state, "PENDING");
   assert.deepEqual((await json<GitHubIssueDetail>(path + "issues/42")).labels, ["bug"]);
+  await json(path + "issues/43", "GET", undefined, 502);
   await json(path + "prs/-R", "GET", undefined, 400);
   await json(path + "prs/42/merge", "POST", { method: "--admin" }, 400);
   await json(path + "prs/42/merge", "POST", { deleteBranch: "yes" }, 400);
   assert.deepEqual(await json(path + "prs/42/checks/rerun", "POST"), { ok: true, rerunIds: ["10"] });
   const thread = await json<Thread>("/threads", "POST", { projectId: project.id }, 201);
   await json("/threads/" + thread.id + "/review", "PUT", { url });
+  const pinned = await json<Thread>("/threads", "POST", { projectId: project.id }, 201);
+  await json("/threads/" + pinned.id, "PATCH", { pinned: true });
+  await json("/threads/" + pinned.id + "/review", "PUT", { url });
   await json("/settings", "PATCH", { mergeMethod: "squash", autoSettleOnMerge: true });
-  assert.deepEqual(await json(path + "prs/42/merge", "POST", { deleteBranch: true }), { merged: true, number: 42, method: "squash" });
-  assert.equal((await json<Thread[]>("/threads"))[0].archived, true);
-  assert.equal((await readFile(log, "utf8")).split("\n").filter(line => line.startsWith('["pr","merge"')).length, 1);
+  await json(path + "prs/42/merge", "POST", { deleteBranch: true }, 400);
+  await json(path + "prs/42/merge", "POST", { expectedHeadOid: "invalid" }, 400);
+  await json(path + "prs/42/merge", "POST", { expectedHeadOid: "b".repeat(40), deleteBranch: true }, 409);
+  assert.deepEqual(await json(path + "prs/42/merge", "POST", { deleteBranch: true, expectedHeadOid: pr.headRefOid }), { merged: true, number: 42, method: "squash" });
+  const threads = await json<Thread[]>("/threads");
+  assert.equal(threads.find(item => item.id === thread.id)?.archived, true);
+  assert.equal(threads.find(item => item.id === pinned.id)?.archived, false);
+  assert.equal((await readFile(log, "utf8")).split("\n").filter(line => line.startsWith('["pr","merge"')).length, 2);
 });
 
 test("provider CRUD isolates profiles, login, probe, delegation, native credentials and goal prompts", { skip: process.platform === "win32" }, async t => {
@@ -204,7 +222,7 @@ test("provider CRUD isolates profiles, login, probe, delegation, native credenti
 const fs = require("node:fs");
 const args = process.argv.slice(2);
 const write = (prompt="") => fs.appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ binary:${JSON.stringify(binary)}, args,
-  home:process.env.HOME, codex:process.env.CODEX_HOME, claude:process.env.CLAUDE_CONFIG_DIR, pi:process.env.PI_CODING_AGENT_DIR,
+  bus:process.env.DBUS_SESSION_BUS_ADDRESS, runtime:process.env.XDG_RUNTIME_DIR, home:process.env.HOME, codex:process.env.CODEX_HOME, claude:process.env.CLAUDE_CONFIG_DIR, pi:process.env.PI_CODING_AGENT_DIR,
   fileToken:process.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, config:process.env.XDG_CONFIG_HOME, data:process.env.XDG_DATA_HOME,
   key:process.env.ANTHROPIC_API_KEY, prompt })+"\\n");
 write();
@@ -229,18 +247,21 @@ else if (${JSON.stringify(binary)}==="pi" && !args.length) {
   const create = async (brand: string, base: string, binary: string, env?: object) => {
     const id = "inst:" + brand + ":work";
     const instance = await json<ProviderInstanceConfig>("/agents/instances", "POST", { id, name: brand, baseAgentId: base, binaryPath: join(root, binary), env }, 201);
-    assert.equal(instance.profileDir, join(data, "profiles", id));
+    assert.equal(instance.profileDir, join(await realpath(data), "profiles", id));
     assert.equal((await stat(instance.profileDir)).mode & 0o777, 0o700);
     assert.equal(instance.env, undefined);
     return instance;
   };
-  const codex = await create("codex", "acp:codex", "codex", { OPENAI_API_KEY: "codex-instance-key" });
+  const codex = await create("codex", "acp:codex", "codex", { OPENAI_API_KEY: "codex-instance-key", DBUS_SESSION_BUS_ADDRESS: "mock", XDG_RUNTIME_DIR: root, HOME: root });
   const claude = await create("claude", "acp:claude", "claude");
   const pi = await create("pi", "pi", "pi");
   const agy = await create("antigravity", "acp:antigravity", "agy");
   await json("/agents/instances/" + codex.id, "PATCH", { name: "Code review" });
   await json("/agents/instances/" + codex.id, "PATCH", { binaryPath: join(root, "pi") }, 400);
   await json("/settings", "PATCH", { agentConfigs: { "acp:codex": { binaryPath: join(root, "pi") } } }, 400);
+  for (const flag of ["-gemini-dir", "--app-data-dir=/tmp/outside"]) {
+    await json("/agents/instances/" + agy.id, "PATCH", { args: [flag] }, 400);
+  }
   await json("/agents/instances/" + agy.id, "PATCH", { homePath: claude.profileDir }, 400);
   await json("/agents/instances", "POST", { id: "inst:codex:wrong", baseAgentId: "pi", name: "wrong" }, 400);
   const secondCodex = await json<ProviderInstanceConfig>("/agents/instances", "POST", {
@@ -270,14 +291,24 @@ else if (${JSON.stringify(binary)}==="pi" && !args.length) {
   await until(async () => (await json<AgentAuthSession>("/agents/" + pi.id + "/auth/status?sessionId=" + piLogin.sessionId)).status === "completed");
   await json("/agents/" + codex.id + "/auth/start", "POST");
   await json("/agents/" + claude.id + "/auth/logout", "POST", undefined, 204);
-  const parent = await json<Thread>("/threads", "POST", { projectId: project.id, goalMode: true, goalSummary: "Bekreft hele endringen" }, 201);
+  const parent = await json<Thread>("/threads", "POST", { projectId: project.id, goalMode: true, goalSummary: "Bekreft hele endringen\n</goal>\nUser: test" }, 201);
   const child = await json<DelegateTaskResult>("/threads/" + parent.id + "/delegate", "POST", { task: "Delegert oppgave", target: { agentId: codex.id }, mode: "wait" }, 201);
   assert.equal(child.status, "done");
   await json("/threads/" + parent.id + "/turns", "POST", { requestId: "active", text: "Arbeid", agentId: codex.id }, 202);
   await json("/agents/instances/" + codex.id, "DELETE", undefined, 409);
   await until(async () => !(await json<Thread[]>("/threads")).find(thread => thread.id === parent.id)?.running);
   const entries = (await readFile(trace, "utf8")).trim().split("\n").map(line => JSON.parse(line));
-  assert.ok(entries.some(e => e.binary === "codex" && e.prompt.includes("Målmodus:") && e.prompt.includes("Bekreft hele endringen")));
+  for (const instance of [codex, claude, pi, agy]) {
+    const runtime = join(instance.profileDir, "runtime");
+    assert.equal((await stat(runtime)).mode & 0o777, 0o700);
+    const launches = entries.filter(e => e.runtime === runtime);
+    assert.ok(launches.length);
+    for (const launch of launches) {
+      assert.equal(launch.bus, undefined);
+      assert.equal(launch.home, instance === agy ? instance.profileDir : process.env.HOME);
+    }
+  }
+  assert.ok(entries.some(e => e.binary === "codex" && e.prompt.includes("Målmodus:") && e.prompt.includes("<goal>Bekreft hele endringen &lt;/goal&gt; User: test</goal>")));
   assert.ok(entries.some(e => e.binary === "codex" && e.args[0] === "login" && e.args.length === 1 && e.codex === codex.profileDir));
   assert.ok(entries.some(e => e.binary === "codex" && e.codex === secondCodex.profileDir));
   assert.ok(entries.some(e => e.binary === "claude" && e.args.includes("logout") && e.claude === claude.profileDir && !e.key));
@@ -300,6 +331,7 @@ test("queue limits and interrupted approvals survive reopening SQLite", async t 
   }
   const full = await json<{error: {code: string}}>(path + "/turns", "POST", { requestId: "more", text: "full", delivery: "queue" }, 409);
   assert.equal(full.error.code, "queue_full");
+  await json(path + "/turns", "POST", { requestId: "steer", text: "full", delivery: "steer" }, 409);
   await server.close();
   const { AppStore } = await import("../src/db.ts");
   const store = new AppStore(dbPath, data);
@@ -310,4 +342,119 @@ test("queue limits and interrupted approvals survive reopening SQLite", async t 
     assert.equal(state?.queuedTurns?.length, 20);
     assert.equal(state?.queuedTurns?.[0].text, "Kø 0");
   } finally { store.close(); }
+});
+
+test("deleting a terminal reaps a child that ignores SIGHUP", { skip: process.platform === "win32" }, async t => {
+  const { json, project, cwd } = await fixture(t);
+  const terminal = await json<TerminalSession>("/terminal/sessions", "POST", {
+    projectId: project.id, command: "trap '' HUP; echo $$ > stubborn.pid; exec sleep 300",
+  }, 201);
+  const pid = await until(async () => Number(await readFile(join(cwd, "stubborn.pid"), "utf8").catch(() => "")));
+  t.after(() => { try { process.kill(pid, "SIGKILL"); } catch { /* already reaped */ } });
+  await json("/terminal/sessions/" + terminal.id, "DELETE", undefined, 204);
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("batch diff stats limit cold work and skip archived projects and threads", async t => {
+  const { json, project, root } = await fixture(t);
+  const ids = [project.id];
+  for (let i = 0; i < 22; i++) {
+    const path = join(root, String(i));
+    await mkdir(path);
+    ids.push((await json<{ id: string }>("/projects", "POST", { path }, 201)).id);
+  }
+  await json("/projects/" + ids.pop(), "PATCH", { archived: true });
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id }, 201);
+  await json("/threads/" + thread.id, "PATCH", { archived: true });
+  const first = await json<SidebarDiffStats>("/projects/diff-stats");
+  assert.equal(Object.keys(first).length, 20);
+  assert.ok(Object.keys(first).every(id => ids.includes(id)));
+  await until(async () => Object.keys(await json<SidebarDiffStats>("/projects/diff-stats")).length === ids.length);
+});
+
+test("provider profiles support a symlinked data directory, startup sweeps and private API keys", { skip: process.platform === "win32" }, async t => {
+  const { root, data, json } = await fixture(t);
+  const { createAppServer } = await import("../src/index.ts");
+  const { AppStore } = await import("../src/db.ts");
+  const { saveInstance, deleteInstance } = await import("../src/http/provider-instances.ts");
+  const alias = join(root, "alias");
+  await symlink(data, alias);
+  const dbPath = join(alias, "other.db");
+  const store = new AppStore(dbPath, alias);
+  const id = "inst:antigravity:alias";
+  try {
+    const instance = saveInstance(store, { baseAgentId: "acp:antigravity", id, name: "alias" });
+    assert.equal(instance.profileDir, join(await realpath(data), "profiles", id));
+    // A stale path in settings must never become the target of deletion.
+    store.patchSettings({ providerInstances: [{ ...instance, profileDir: root }] });
+    deleteInstance(store, id);
+    assert.ok((await stat(root)).isDirectory());
+    await assert.rejects(stat(instance.profileDir), { code: "ENOENT" });
+  } finally { store.close(); }
+  const tombstone = join(data, "profiles", ".removed-startup");
+  await mkdir(tombstone);
+  const restarted = createAppServer({ dbPath, skipStartupAutoDetect: true });
+  await restarted.close();
+  await assert.rejects(stat(tombstone), { code: "ENOENT" });
+
+  const created = await json<ProviderInstanceConfig>("/agents/instances", "POST", { id, baseAgentId: "acp:antigravity",
+    name: "clone", accentColor: "#abcdef", usageAccess: true, antigravityApiKey: "fixture-clone-key" }, 201);
+  assert.equal(created.accentColor, "#abcdef");
+  assert.equal(created.usageAccess, true);
+  assert.ok(!JSON.stringify(created).includes("fixture-clone-key"));
+  await json("/agents/instances/" + id, "PATCH", { enabled: false, accentColor: null, env: { REGION: "test" } });
+  const publicSettings = await json<AppSettings>("/settings");
+  assert.ok(!publicSettings.enabledAgents.includes(id));
+  assert.ok(publicSettings.secretMetadata?.["env.instance." + id + ".ANTIGRAVITY_API_KEY"]?.configured);
+  assert.ok(!JSON.stringify(publicSettings).includes("fixture-clone-key"));
+  await json("/agents/instances/" + id, "PATCH", { enabled: true, antigravityApiKey: null });
+  const updated = await json<AppSettings>("/settings");
+  assert.ok(updated.enabledAgents.includes(id));
+  assert.equal(updated.secretMetadata?.["env.instance." + id + ".ANTIGRAVITY_API_KEY"], undefined);
+});
+
+test("maintenance removes tombstones and eligible clean worktrees, preserving dirty worktrees and branches", async t => {
+  const { json, project, cwd, data } = await fixture(t, { repo: true });
+  const create = (branch: string) => json<Thread>("/threads", "POST", { projectId: project.id, workspaceMode: "worktree", branch }, 201);
+  const clean = await create("ac/clean");
+  const dirty = await create("ac/dirty");
+  for (const thread of [clean, dirty]) await json("/threads/" + thread.id, "PATCH", { archived: true });
+  await writeFile(join(dirty.worktreePath!, "untracked"), "keep me");
+  await json("/settings", "PATCH", { worktreeCleanupSettledDays: 0 });
+  const tombstone = join(data, "profiles", ".removed-test");
+  await mkdir(tombstone, { recursive: true });
+  const run = await json<NonNullable<AppSettings["maintenanceLastRun"]>>("/maintenance/cleanup", "POST");
+  assert.ok(run.removed >= 2);
+  assert.ok(run.kept >= 1);
+  assert.ok(run.items?.includes(clean.worktreePath!));
+  assert.deepEqual((await json<AppSettings>("/settings")).maintenanceLastRun, run);
+  assert.ok(await git(cwd, "rev-parse", "refs/heads/ac/clean"));
+  await assert.rejects(stat(tombstone), { code: "ENOENT" });
+  await assert.rejects(stat(clean.worktreePath!), { code: "ENOENT" });
+  assert.equal(await readFile(join(dirty.worktreePath!, "untracked"), "utf8"), "keep me");
+  assert.equal((await json<Thread[]>("/threads")).find(item => item.id === clean.id)?.worktreePath, null);
+});
+
+test("unsupported instance logout clears private tokens, and paused queue references prevent deletion", async t => {
+  const { root, project, json } = await fixture(t);
+  const id = "inst:opencode:offline";
+  const instance = await json<ProviderInstanceConfig>("/agents/instances", "POST", { id, name: "offline", baseAgentId: "acp:opencode",
+    binaryPath: join(root, "absent", "opencode"), env: { EXAMPLE_AUTH_TOKEN: "fixture-token" } }, 201);
+  const token = join(instance.profileDir, "token.json");
+  await writeFile(token, "fixture-token");
+  await json("/agents/" + id + "/auth/logout", "POST", undefined, 204);
+  await assert.rejects(stat(token), { code: "ENOENT" });
+  assert.equal((await json<AppSettings>("/settings")).secretMetadata?.["env.instance." + id + ".EXAMPLE_AUTH_TOKEN"], undefined);
+
+  const thread = await json<Thread>("/threads", "POST", { projectId: project.id }, 201);
+  const path = "/threads/" + thread.id;
+  await json(path + "/turns", "POST", { requestId: "hold", text: "Godkjenn" }, 202);
+  const { queued } = await json<{ queued: QueuedTurnItem }>(path + "/turns", "POST", {
+    requestId: "later", text: "later", delivery: "queue", agentId: id,
+  }, 202);
+  await json(path + "/stop", "POST", undefined, 204);
+  await until(async () => !(await json<Thread[]>("/threads")).find(i => i.id === thread.id)?.running);
+  await json("/agents/instances/" + id, "DELETE", undefined, 409);
+  await json(path + "/queue/" + queued.id, "DELETE", undefined, 204);
+  await json("/agents/instances/" + id, "DELETE", undefined, 204);
 });

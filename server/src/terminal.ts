@@ -226,7 +226,7 @@ export class Terminals {
       if (pty && child.exitCode === null && child.signalCode === null) {
         // A PTY supervisor can close its slave and signal the foreground job before it exits.
         child.kill("SIGHUP");
-        await Promise.race([closed, delay(300, undefined, { ref: false })]);
+        await Promise.race([closed, delay(session.control ? 1500 : 300, undefined, { ref: false })]);
       }
       await terminateProcess(child, closed);
     })();

@@ -237,8 +237,8 @@ export class TurnRunner {
       if (input.delivery === "steer" || (!this.isRunning(threadId) && input.delivery !== "queue")) return this.promoteQueued(threadId, existing.id);
       return { queued: existing };
     }
-    if (!this.isRunning(threadId) || !input.delivery || input.delivery === "send") return this.startTurn(threadId, input);
-    if (input.delivery === "queue" && items.length >= 20) throw new AppError(409, "queue_full", "Køen er full.");
+    if (!input.delivery || input.delivery === "send" || (!this.isRunning(threadId) && !(input.delivery === "queue" && items.length))) return this.startTurn(threadId, input);
+    if (items.length >= 20) throw new AppError(409, "queue_full", "Køen er full.");
     if (input.delivery === "steer" && this.active.get(threadId)?.steerId) throw new AppError(409, "steer_pending", "Tråden bytter melding.");
     this.turnAttachments(threadId, input.attachmentIds);
     const { delivery: mode, ...message } = input;
@@ -415,7 +415,13 @@ export class TurnRunner {
       if (!this.closing && (run.steerId || (status === "done" && !controller.signal.aborted))) {
         const queue = this.queue(thread.id);
         const next = run.steerId ? queue.find(item => item.id === run.steerId) : queue[0];
-        if (next) this.startTurn(thread.id, next);
+        if (next) {
+          try { this.startTurn(thread.id, next); }
+          catch (error) {
+            this.notice(run, "warning", "Kunne ikke starte den neste meldingen. Køen er satt på pause.");
+            this.options.onError?.(error);
+          }
+        }
       }
     }
   }
@@ -527,7 +533,9 @@ export class TurnRunner {
       return `${item.type === "user" ? "Bruker" : "Assistent"}: ${text}`;
     }).join("\n").slice(-24_000);
     const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
-    const goal = thread.goalMode ? `Målmodus: Arbeid grundig mot målet, kontroller resultatet og oppgi eventuelle hindringer.${thread.goalSummary ? " Mål: " + thread.goalSummary : ""}\n\n` : "";
+    const summary = thread.goalSummary?.replace(/[\p{Cc}\p{Cf}\s]+/gu, " ").trim()
+      .replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+    const goal = thread.goalMode ? `Målmodus: Arbeid grundig mot målet, kontroller resultatet og oppgi eventuelle hindringer.${summary ? "\n<goal>" + summary + "</goal>" : ""}\n\n` : "";
     return `${instruction}${goal}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
   }
 

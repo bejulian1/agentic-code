@@ -51,6 +51,80 @@ export const DEFAULT_SETTINGS: AppSettings = {
   snoozePresets: [60, 240, 1440], threadTagsCatalog: [], mergeMethod: "merge",
   branchNamingTemplate: "", worktreeAutoPrune: false, worktreeSetupScript: "", keybindings: {},
   disabledSkills: [], labs: {},
+  contrast: 100,
+  glassOpacity: 80,
+  htmlPreviewWidth: "match-chat",
+  narrowChat: false,
+  threadDetails: ["workspace", "editor", "scripts", "branch", "linked-pr", "commit-push", "changes", "lineage", "previous-agents", "tags"],
+  sidebarThreadRow: { project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "off", tags: "off" },
+  effortDisplay: "word",
+  uiFontSizePx: 15,
+  monoFontSizePx: 13,
+  customThemes: [],
+  customThemeId: "",
+
+  richTextComposer: true,
+  showSkillsInSlashMenu: true,
+  followUpBehavior: "steer",
+  subagentOpenTarget: "side-panel",
+  toolCallVisibility: "all",
+  screenReaderAnnouncements: "status",
+  screenReaderWindowTitle: false,
+
+  diffIgnoreWhitespace: true,
+  diffDefaultFileState: "collapsed",
+  diffColorScheme: "red-green",
+  prAutoOpenPanels: false,
+  prOpenInApp: true,
+
+  addProjectBaseDirectory: "",
+  cloneIntoHostFolders: false,
+  defaultModelId: null,
+  fallbackModelId: null,
+  fallbackReasoningEffort: "medium",
+  defaultWorkspaceMode: "local",
+  snoozeOptions: [
+    { id: "default-1h", kind: "relative", amount: 1, unit: "hours" },
+    { id: "default-3h", kind: "relative", amount: 3, unit: "hours" },
+    { id: "default-evening", kind: "today", time: "18:00" },
+    { id: "default-tomorrow", kind: "tomorrow", time: "09:00" },
+  ],
+  resumeAfterUsageLimits: false,
+  snoozeUntilUsageReset: false,
+  textGenerationAgentId: null,
+  textGenerationModelId: null,
+  textGenerationReasoningEffort: "medium",
+
+  autoPull: false,
+  stripAgentCredits: false,
+  mergeMethodPreference: "last-selected",
+  gitEnabled: true,
+  sourceControlProviders: { github: true, gitlab: false, bitbucket: false, forgejo: false, "azure-devops": false },
+  issueTrackers: { "github-issues": true, linear: false },
+  commitWritingStyle: "repository",
+  reviewGuides: false,
+  followPrTemplates: true,
+  sourceControlWriterModelEnabled: false,
+  sourceControlWriterModel: null,
+
+  worktreeLocation: "",
+  worktreeStartFromRemote: true,
+  worktreeBranchNaming: "static-prefix",
+  worktreeCleanupDeletedThreads: false,
+  worktreeCleanupMerged: false,
+  worktreeCleanupUnchanged: false,
+  worktreeCleanupInactiveDays: null,
+  worktreeCleanupSettledDays: null,
+  worktreeKeepLocalChanges: "uncommitted",
+
+  providerUpdateChecks: true,
+  resumeThreadsAfterRestart: true,
+  keepAwakeWhileWorking: true,
+  backgroundActivity: "balanced",
+  browserArtifactRetentionDays: null,
+  rotatedLogRetentionDays: null,
+  maintenanceLastRun: null,
+  scheduledTasks: [],
 };
 
 const FIVE_HOURS = 5 * 60 * 60 * 1000;
@@ -538,9 +612,10 @@ export class AppStore {
 
   workspacePaths(): Map<string, string> {
     const rows = this.db.prepare(`
-      SELECT id, path FROM projects
+      SELECT id, path FROM projects WHERE archived = 0
       UNION ALL
       SELECT t.id, COALESCE(t.worktree_path, p.path) FROM threads t JOIN projects p ON p.id = t.project_id
+      WHERE t.archived = 0 AND p.archived = 0
     `).all() as { id: string; path: string }[];
     return new Map(rows.map(row => [row.id, row.path]));
   }

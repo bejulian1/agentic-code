@@ -14,6 +14,8 @@ import { AuthSessions } from "./agents/auth-sessions.ts";
 import { AgentRegistry } from "./agents.ts";
 import { AppStore } from "./db.ts";
 import { createGitWorktree, GitConflictError, GitInputError, removeGitWorktree, rollbackGitWorktree } from "./git.ts";
+import { cleanWorktree } from "./maintenance.ts";
+import { sweepTombstones } from "./http/provider-instances.ts";
 import { handlePlatformRoute } from "./http/platform-routes.ts";
 import { handleThreadPowerRoute } from "./http/thread-power-routes.ts";
 import { handleProjectsAndGitRoute, runProjectAction } from "./http/projects-git-routes.ts";
@@ -111,6 +113,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
   const dataDir = memoryDir ?? dirname(dbPath);
   sweepMcpDirectories();
   const store = new AppStore(dbPath, dataDir);
+  sweepTombstones(store);
   const antigravity = new AntigravityRuntime({
     managedRoot: join(dataDir, "tools", "antigravity-acp"), profileRoot: join(dataDir, "profiles", "antigravity"),
     fetcher: options.antigravityFetcher,
@@ -195,12 +198,14 @@ export function createAppServer(options: ServerOptions | string = {}) {
 
   async function pruneWorktree(thread: Thread) {
     const path = thread.worktreePath;
-    if (!path || !store.getSettings().worktreeAutoPrune || creatingWorktrees.has(thread.projectId)) return;
+    const settings = store.getSettings();
+    if (!path || !(settings.worktreeAutoPrune || settings.worktreeCleanupDeletedThreads) || creatingWorktrees.has(thread.projectId)) return;
     const project = store.getProject(thread.projectId);
     if (!project) return;
     await runner.withIdleProject(project.id, async () => {
       if (store.listThreads(project.id).some(other => other.worktreePath === path)) return;
       if (terminals.list().some(session => session.cwd === path && !session.exited)) return;
+      if (settings.worktreeCleanupDeletedThreads && !await cleanWorktree(path, settings.worktreeKeepLocalChanges)) return;
       await removeGitWorktree(project.path, path);
       await terminals.removeWhere(session => session.cwd === path);
       broadcast({ type: "git.changed", projectId: project.id });
@@ -280,7 +285,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
           withIdleProject: (id, action) => runner.withIdleProject(id, action),
           onWorktreeRemoved: path => terminals.removeWhere(session => session.cwd === path),
         })) return;
-        if (await handlePlatformRoute({ ...ctx, agents, auth, terminals, runner, version, wsClients: hub.clientCount })) return;
+        if (await handlePlatformRoute({ ...ctx, agents, auth, terminals, runner, version, creatingWorktrees, wsClients: hub.clientCount })) return;
         if (await handleThreadPowerRoute({ ...ctx, runner, subagents, createThread, broadcastThread: hub.broadcastThread })) return;
         if (handleStorageRoute({ ...ctx, version, isRunning: id => {
           const thread = store.getThread(id);

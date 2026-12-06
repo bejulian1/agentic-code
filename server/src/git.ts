@@ -1,4 +1,4 @@
-import { AppError } from "./store-types.ts";
+import { AppError, asRecord } from "./store-types.ts";
 import type { GitHubPullRequestDetail, GitHubIssueDetail, SidebarDiffStats, WorkspaceDiffStats } from "../../shared/protocol.ts";
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
@@ -91,7 +91,7 @@ function parseWorktrees(output: string): GitWorktree[] {
   });
 }
 
-async function defaultBranch(cwd: string): Promise<string | null> {
+export async function defaultBranch(cwd: string): Promise<string | null> {
   const upstream = await gitIfExit(cwd, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"], 1);
   const prefix = "refs/remotes/origin/";
   if (upstream?.startsWith(prefix)) return upstream.trimEnd().slice(prefix.length);
@@ -374,7 +374,8 @@ function githubItems(stdout: string): GitHubItem[] {
   const parsed: unknown = JSON.parse(stdout);
   if (!Array.isArray(parsed)) return [];
   return parsed.flatMap((entry): GitHubItem[] => {
-    const value = entry as Record<string, unknown>;
+    const value = asRecord(entry);
+    if (!value) return [];
     const url = typeof value.url === "string" ? URL.parse(value.url) : null;
     if (typeof value.number !== "number" || typeof value.title !== "string" || !url || url.protocol !== "https:" || url.username || url.password) return [];
     const author = (value.author as { login?: unknown } | null)?.login;
@@ -438,17 +439,36 @@ export async function canonicalGitRoot(cwd: string) {
   return realpath(await repoRoot(cwd));
 }
 
+function invalidGitHubResponse(): never {
+  throw new AppError(502, "invalid_gh_response", "Ugyldig svar fra GitHub CLI.");
+}
+
+function githubObject(value: unknown) { return asRecord(value) ?? invalidGitHubResponse(); }
+function githubRows(value: unknown) {
+  if (!Array.isArray(value)) invalidGitHubResponse();
+  return value.map(githubObject);
+}
+function ghString(value: unknown) { return typeof value === "string" ? value : invalidGitHubResponse(); }
+function ghCount(value: unknown) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : invalidGitHubResponse();
+}
+function githubAuthor(value: unknown) { return value == null ? null : ghString(githubObject(value).login); }
+function ghOid(value: unknown) {
+  return typeof value === "string" && /^[a-f0-9]{40}$/i.test(value) ? value : invalidGitHubResponse();
+}
+
 export class GitHubRepository {
   private readonly cwd: string;
   private readonly repo: string;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(cwd: string, host: NonNullable<GitStatusSummary["gitHost"]>, token?: string) {
-    if (!["github", "github-enterprise"].includes(host.hostId) || !githubRepoArgument(host.remoteWebUrl, host.repo)) {
+    const repo = githubRepoArgument(host.remoteWebUrl, host.repo);
+    if (!["github", "github-enterprise"].includes(host.hostId) || !repo) {
       throw new GitInputError("Arbeidsområdet krever et GitHub-repo.");
     }
     this.cwd = cwd;
-    this.repo = new URL(host.remoteWebUrl).host + "/" + host.repo;
+    this.repo = repo;
     this.env = { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0",
       ...(token && { [host.hostId === "github" ? "GH_TOKEN" : "GH_ENTERPRISE_TOKEN"]: token }) };
   }
@@ -465,7 +485,7 @@ export class GitHubRepository {
     }
   }
 
-  private async data(args: string[], fields: string) {
+  private async data(args: string[], fields: string): Promise<unknown> {
     const stdout = await this.command([...args, "--json", fields]);
     try { return JSON.parse(stdout); }
     catch { throw new AppError(502, "invalid_gh_response", "Ugyldig svar fra GitHub CLI."); }
@@ -473,37 +493,44 @@ export class GitHubRepository {
 
   async detail(kind: "pr" | "issue", number: string): Promise<GitHubPullRequestDetail | GitHubIssueDetail> {
     const common = "number,title,body,state,url,author,comments";
-    const extra = kind === "issue" ? "labels" : "isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,statusCheckRollup,files";
-    const result = await this.data([kind, "view", number], common + "," + extra);
-    const base = { number: result.number, title: result.title, body: result.body, state: result.state, url: result.url,
-      author: result.author?.login ?? null, comments: (result.comments ?? []).map((entry: { author?: { login: string }; body: string; createdAt: string }) =>
-        ({ author: entry.author?.login ?? null, body: entry.body, createdAt: entry.createdAt })) };
-    if (kind === "issue") return { ...base, labels: (result.labels ?? []).map((label: { name: string }) => label.name) };
-    return { ...base, isDraft: result.isDraft, headRefName: result.headRefName, baseRefName: result.baseRefName,
-      mergeable: result.mergeable, mergeStateStatus: result.mergeStateStatus, reviewDecision: result.reviewDecision,
-      additions: result.additions, deletions: result.deletions, changedFiles: result.changedFiles,
-      files: (result.files ?? []).map(({ path, additions, deletions }: GitHubPullRequestDetail["files"][number]) => ({ path, additions, deletions })),
-      checks: (result.statusCheckRollup ?? []).map((check: Record<string, string>) => ({
-        name: check.name || check.context, state: check.state || check.conclusion || check.status,
-        status: check.status || check.state || "", conclusion: check.conclusion || "", link: check.detailsUrl || check.targetUrl || "",
-        workflow: check.workflowName || "",
+    const extra = kind === "issue" ? "labels" : "isDraft,headRefOid,headRefName,baseRefName,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,statusCheckRollup,files";
+    const result = githubObject(await this.data([kind, "view", number], common + "," + extra));
+    const base = { number: ghCount(result.number), title: ghString(result.title), body: ghString(result.body),
+      state: ghString(result.state), url: ghString(result.url), author: githubAuthor(result.author),
+      comments: githubRows(result.comments ?? []).map(entry => ({
+        author: githubAuthor(entry.author), body: ghString(entry.body), createdAt: ghString(entry.createdAt),
+      })) };
+    if (kind === "issue") return { ...base, labels: githubRows(result.labels ?? []).map(label => ghString(label.name)) };
+    if (typeof result.isDraft !== "boolean") invalidGitHubResponse();
+    return { ...base, isDraft: result.isDraft, headRefOid: ghOid(result.headRefOid), headRefName: ghString(result.headRefName),
+      baseRefName: ghString(result.baseRefName), mergeable: ghString(result.mergeable), mergeStateStatus: ghString(result.mergeStateStatus),
+      reviewDecision: ghString(result.reviewDecision ?? ""), additions: ghCount(result.additions), deletions: ghCount(result.deletions),
+      changedFiles: ghCount(result.changedFiles), files: githubRows(result.files ?? []).map(file => ({
+        path: ghString(file.path), additions: ghCount(file.additions), deletions: ghCount(file.deletions),
+      })), checks: githubRows(result.statusCheckRollup ?? []).map(check => ({
+        name: ghString(check.name || check.context || ""), state: ghString(check.state || check.conclusion || check.status || ""),
+        status: ghString(check.status || check.state || ""), conclusion: ghString(check.conclusion || ""),
+        link: ghString(check.detailsUrl || check.targetUrl || ""), workflow: ghString(check.workflowName || ""),
       })) };
   }
 
-  async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean) {
-    await this.command(["pr", "merge", number, "--" + method, ...(deleteBranch ? ["--delete-branch"] : [])]);
+  async isMerged(number: string) {
+    const state = ghString(githubObject(await this.data(["pr", "view", number], "state")).state);
+    return state === "MERGED";
+  }
+
+  async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean, expectedHeadOid: string) {
+    await this.command(["pr", "merge", number, "--" + method, "--match-head-commit", expectedHeadOid, ...(deleteBranch ? ["--delete-branch"] : [])]);
     // A repository merge queue may accept the request before the PR actually merges.
-    const { state } = await this.data(["pr", "view", number], "state");
-    return { merged: state === "MERGED", number: Number(number), method };
+    return { merged: await this.isMerged(number), number: Number(number), method };
   }
 
   async rerun(number: string) {
-    const { headRefOid } = await this.data(["pr", "view", number], "headRefOid");
-    if (typeof headRefOid !== "string" || !/^[a-f\d]{40,64}$/i.test(headRefOid)) throw new GitInputError("Ugyldig commit-ID fra GitHub.");
-    const runs = await this.data(["run", "list", "--commit", headRefOid, "--status", "failure", "--limit", "100"], "databaseId,headSha,conclusion");
+    const headRefOid = ghOid(githubObject(await this.data(["pr", "view", number], "headRefOid")).headRefOid);
+    const runs = githubRows(await this.data(["run", "list", "--commit", headRefOid, "--status", "failure", "--limit", "100"], "databaseId,headSha,conclusion"));
     const rerunIds: string[] = [];
     for (const run of runs) {
-      const id = String(run.databaseId);
+      const id = typeof run.databaseId === "number" ? String(run.databaseId) : "";
       if (!/^[1-9]\d*$/.test(id) || run.headSha !== headRefOid || run.conclusion !== "failure" || rerunIds.includes(id)) continue;
       await this.command(["run", "rerun", id, "--failed"]);
       rerunIds.push(id);
@@ -513,7 +540,7 @@ export class GitHubRepository {
 }
 
 export class SidebarStats {
-  private readonly cache = new Map<string, { expires: number; result: Promise<WorkspaceDiffStats> }>();
+  private readonly cache = new Map<string, { expires: number; value?: WorkspaceDiffStats; result: Promise<WorkspaceDiffStats> }>();
   private active = 0;
   private readonly waiting: Array<() => void> = [];
 
@@ -534,16 +561,29 @@ export class SidebarStats {
 
   async batch(workspaces: Map<string, string>): Promise<SidebarDiffStats> {
     const now = Date.now();
-    for (const [key, entry] of this.cache) if (entry.expires <= now) this.cache.delete(key);
-    return Object.fromEntries(await Promise.all([...workspaces].map(async ([key, cwd]) => {
-      let entry = this.cache.get(cwd);
-      if (!entry) {
-        const value = { expires: Infinity, result: this.measure(cwd) };
-        void value.result.then(() => { value.expires = Date.now() + 5000; });
-        this.cache.set(cwd, value);
-        entry = value;
-      }
-      return [key, await entry.result];
-    })));
+    const paths = new Set(workspaces.values());
+    for (const cwd of this.cache.keys()) if (!paths.has(cwd)) this.cache.delete(cwd);
+    // Populate missing paths before refreshing stale values. Even a slow poller
+    // eventually sees every workspace, and warm responses never wait for Git.
+    const cold = [...paths].filter(cwd => !this.cache.has(cwd));
+    const stale = [...paths].filter(cwd => (this.cache.get(cwd)?.expires ?? Infinity) <= now)
+      .sort((a, b) => this.cache.get(a)!.expires - this.cache.get(b)!.expires);
+    const budget = Math.max(0, 20 - this.active - this.waiting.length);
+    for (const cwd of [...cold, ...stale].slice(0, budget)) {
+      const entry = { expires: Infinity, value: this.cache.get(cwd)?.value, result: this.measure(cwd) };
+      this.cache.set(cwd, entry);
+      void entry.result.then(value => { entry.value = value; entry.expires = Date.now() + 5000; });
+    }
+    const cached: SidebarDiffStats = {};
+    for (const [id, cwd] of workspaces) {
+      const value = this.cache.get(cwd)?.value;
+      if (value) cached[id] = value;
+    }
+    if (Object.keys(cached).length) return cached;
+    const pending = [...workspaces].flatMap(([id, cwd]) => {
+      const entry = this.cache.get(cwd);
+      return entry ? [entry.result.then(value => [id, value])] : [];
+    });
+    return Object.fromEntries(await Promise.all(pending));
   }
 }

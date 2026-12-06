@@ -150,7 +150,7 @@ function compactConfig(config: AgentConfig): AgentConfig {
     if (value === undefined) continue;
     if (typeof value === "string" && !value.trim()) continue;
     if (Array.isArray(value) && value.length === 0) continue;
-    if (!Array.isArray(value) && typeof value === "object" && Object.keys(value).length === 0) continue;
+    if (!Array.isArray(value) && value !== null && typeof value === "object" && Object.keys(value).length === 0) continue;
     Object.assign(result, { [key]: typeof value === "string" ? value.trim() : value });
   }
   return result;

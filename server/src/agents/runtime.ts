@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { constants } from "node:fs";
+import { constants, chmodSync, mkdirSync, realpathSync } from "node:fs";
 import { access, open, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
@@ -30,6 +30,17 @@ export function expandHome(path: string, home: string): string {
 export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custom?: CustomAgentDefinition, isolated = false): NodeJS.ProcessEnv {
   const env = { ...scrubbedAgentEnvironment(), ...custom?.envVars, ...config.envVars };
   const home = env.HOME || env.USERPROFILE || homedir();
+  if (isolated) {
+    if (nativeProviders.has(id) || id === "pi") {
+      env.HOME = process.env.HOME || homedir();
+      env.USERPROFILE = process.env.USERPROFILE;
+    }
+    delete env.DBUS_SESSION_BUS_ADDRESS;
+    const runtime = env.XDG_RUNTIME_DIR!;
+    mkdirSync(runtime, { recursive: true, mode: 0o700 });
+    if (realpathSync(runtime) !== runtime) throw new Error("Ugyldig isolert kjøremappe.");
+    chmodSync(runtime, 0o700);
+  }
   const configuredHome = config.shadowHomePath || config.homePath;
   if (id === "acp:codex") {
     env.CODEX_HOME = expandHome(configuredHome || env.CODEX_HOME || join(home, ".codex"), home);

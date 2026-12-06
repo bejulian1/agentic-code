@@ -1,6 +1,7 @@
 import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
+import { lstat, open, readdir, realpath, unlink } from "node:fs/promises";
 import { basename, dirname, extname, isAbsolute, join, sep, win32 } from "node:path";
 import type { FileWriteResult, WorkspaceEntry, WorkspaceFile } from "../../shared/protocol.ts";
 import { git } from "./git.ts";
@@ -179,7 +180,7 @@ export async function readWorkspaceFile(cwd: string, relativePath: string, limit
     const content = bytes.subarray(0, offset);
     if (content.includes(0)) return { ...base, kind: "binary" };
     try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(content, { stream: truncated });
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content, { stream: truncated });
       const language = basename(relativePath).toLowerCase() === "dockerfile" ? "dockerfile" : languages[extension] ?? "plaintext";
       const lineCount = text ? text.split(/\r\n|\r|\n/).length : 0;
       return { ...base, kind: "text", text, language, lineCount };
@@ -201,7 +202,7 @@ export class FileConflict extends AppError {
   }
 }
 
-export async function writeWorkspaceFile(cwd: string, path: string, content: string, expectedMtimeMs?: number) {
+export async function writeWorkspaceFile(cwd: string, path: string, content: string, expectedMtimeMs?: number, expectedSize?: number) {
   const size = Buffer.byteLength(content);
   if (size > editorLimit) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
   const root = await realpath(cwd);
@@ -211,12 +212,18 @@ export async function writeWorkspaceFile(cwd: string, path: string, content: str
   if (original.truncated) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
   if (original.kind !== "text" || content.includes("\0")) throw new AppError(400, "binary_file", "Editoren støtter bare tekstfiler.");
   const parent = dirname(target);
-  if (expectedMtimeMs !== undefined && expectedMtimeMs !== original.mtimeMs) throw new FileConflict(original.mtimeMs);
+  if ((expectedMtimeMs !== undefined && expectedMtimeMs !== original.mtimeMs) ||
+      (expectedSize !== undefined && expectedSize !== original.size)) throw new FileConflict(original.mtimeMs);
+  if (original.text?.startsWith("\uFEFF") && !content.startsWith("\uFEFF")) {
+    if (size + 3 > editorLimit) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
+    content = "\uFEFF" + content;
+  }
   if (parent.split(sep).some(part => part.toLowerCase() === ".git")) throw invalid();
+  const temp = ".agentic-edit-" + randomUUID();
   return new Promise<FileWriteResult>((resolve, reject) => {
     const failed = () => reject(new AppError(500, "file_write_failed", "Kunne ikke lagre filen."));
     const child = fork(new URL("./file-replace.ts", import.meta.url), [], {
-      cwd: parent, stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: ["--experimental-strip-types"], serialization: "advanced",
+      cwd: parent, timeout: 10_000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: ["--experimental-strip-types"], serialization: "advanced",
     });
     child.once("message", (reply: { missing?: boolean; conflict?: number; size?: number; mtimeMs?: number }) => {
       if (reply.missing) reject(missing());
@@ -225,8 +232,14 @@ export async function writeWorkspaceFile(cwd: string, path: string, content: str
       else failed();
     });
     child.once("error", failed);
-    child.once("exit", failed);
-    child.send({ parent, name: basename(target), content, mode: info.mode, dev: info.dev, ino: info.ino, mtimeMs: original.mtimeMs }, error => {
+    child.once("exit", async (_code, signal) => {
+      // A killed helper cannot run its finally block.
+      if (signal && await realpath(parent).catch(() => null) === parent) {
+        await unlink(join(parent, temp)).catch(() => {});
+      }
+      failed();
+    });
+    child.send({ parent, temp, size: original.size, name: basename(target), content, mode: info.mode, dev: info.dev, ino: info.ino, mtimeMs: original.mtimeMs }, error => {
       if (error) failed();
     });
   });

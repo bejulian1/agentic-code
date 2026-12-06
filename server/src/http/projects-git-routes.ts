@@ -211,14 +211,16 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
       else if (action === "checks/rerun") sendJson(res, 200, await repo.rerun(number));
       else {
         const hasBody = req.headers["transfer-encoding"] || Number(req.headers["content-length"]) > 0;
-        const { method = settings.mergeMethod ?? "merge", deleteBranch = false } = hasBody ? await body(ctx) : {};
+        const { method = settings.mergeMethod ?? "merge", deleteBranch = false, headRefOid, expectedHeadOid = headRefOid } = hasBody ? await body(ctx) : {};
         if ((method !== "merge" && method !== "squash" && method !== "rebase") || typeof deleteBranch !== "boolean") {
           throw new GitInputError("Ugyldige valg for fletting.");
         }
-        const merge = () => repo.merge(number, method, deleteBranch);
+        if (typeof expectedHeadOid !== "string" || !/^[a-f0-9]{40}$/i.test(expectedHeadOid)) throw new GitInputError("Oppgi gjennomgått commit-ID.");
+        const merge = () => repo.merge(number, method, deleteBranch, expectedHeadOid);
         const result = await (deleteBranch && ctx.withIdleProject ? ctx.withIdleProject(project.id, merge) : merge());
         if (result.merged && settings.autoSettleOnMerge) {
           for (const thread of store.listThreads(project.id)) {
+            if (thread.running || thread.awaitingApproval || thread.pinned) continue;
             const review = thread.linkedReview;
             if (review?.number === result.number && review.instance === gitHost.instance && review.repo.toLowerCase() === gitHost.repo.toLowerCase()) {
               const updated = store.updateThread(thread.id, { archived: true });

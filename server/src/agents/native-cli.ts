@@ -57,6 +57,7 @@ function configName(name: string) {
 }
 
 export function sweepMcpDirectories(directory = tmpdir()) {
+  const removed: string[] = [];
   try {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
       const match = /^agentic-code-mcp-(?:(\d+)-)?[a-zA-Z0-9]{6}$/.exec(entry.name);
@@ -72,9 +73,11 @@ export function sweepMcpDirectories(directory = tmpdir()) {
         }
         rmSync(join(path, "servers.json"), { force: true });
         rmdirSync(path);
+        removed.push(entry.name);
       } catch { /* Another process may have removed the directory. */ }
     }
   } catch { /* Temporary storage can be unavailable during startup. */ }
+  return removed;
 }
 
 function mcpConfiguration(runtime: AgentCommand, servers: readonly AcpMcpServer[]) {

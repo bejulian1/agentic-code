@@ -7,14 +7,147 @@ import { AppError, asRecord } from "../store-types.ts";
 
 const booleanFields = ["autoDetectProjectIcons", "sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "renderMath", "enterToSend",
   "notifyOnComplete", "autoSettleOnMerge", "panelAnimations", "diffWordWrap", "diffHideTestFiles", "showTokenCounts", "worktreeAutoPrune"] as const;
+function boolean(value: unknown) {
+  if (typeof value !== "boolean") invalid("Velg true eller false.");
+  return value;
+}
+const oneOf = <T extends string>(...allowed: T[]) => (value: unknown): T => {
+  if (!allowed.includes(value as T)) invalid("Ugyldig valg.");
+  return value as T;
+};
+const integer = (min: number, max: number) => (value: unknown) => wholeNumber(value, "tall", min, max);
+const id = (value: unknown) => string(value, "ID", 768);
+const nullable = <T>(parse: (value: unknown) => T) => (value: unknown) => value === null ? null : parse(value);
+const list = <T>(max: number, parse: (value: unknown) => T) => (value: unknown) => {
+  if (!Array.isArray(value) || value.length > max) invalid("Ugyldig liste.");
+  return value.map(parse);
+};
+const uniqueList = <T extends { id: string }>(max: number, parse: (value: unknown) => T) => (value: unknown) => {
+  const items = list(max, parse)(value);
+  if (new Set(items.map(item => item.id)).size !== items.length) invalid("ID-ene må være unike.");
+  return items;
+};
+function color(value: unknown) {
+  return accentColor(value) || invalid("Oppgi en fargekode.");
+}
+function palette(value: unknown) {
+  const p = fields(value);
+  return { background: color(p.background), surface: color(p.surface) };
+}
+function themeConfig(value: unknown) {
+  const t = fields(value);
+  const palettes = t.dark !== undefined || t.light !== undefined ? { dark: palette(t.dark), light: palette(t.light) } : undefined;
+  const scheme = oneOf("light", "dark")(t.scheme ?? (palettes && "dark"));
+  return { id: id(t.id), name: string(t.name, "tema"), scheme, accent: color(t.accent),
+    ...palette(t.background === undefined && palettes ? palettes[scheme] : t), ...palettes };
+}
+function snoozeOption(value: unknown) {
+  const s = fields(value);
+  const time = s.time === undefined ? undefined : string(s.time, "tid", 5);
+  if (time && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) invalid("Ugyldig klokkeslett.");
+  return { id: id(s.id), kind: oneOf("relative", "today", "tomorrow", "weekday")(s.kind),
+    ...(s.amount !== undefined && { amount: integer(1, 525600)(s.amount) }),
+    ...(s.unit !== undefined && { unit: oneOf("minutes", "hours", "days")(s.unit) }),
+    ...(s.weekday !== undefined && { weekday: integer(0, 7)(s.weekday) }), ...(time && { time }) };
+}
+function timestamp(value: unknown) {
+  // The first settings UI emitted ISO timestamps.
+  return integer(0, 8.64e15)(typeof value === "string" && /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : value);
+}
+function scheduledTask(value: unknown, saved?: ReadonlyMap<string, number>) {
+  const t = fields(value);
+  const taskId = id(t.id);
+  return { id: taskId, name: string(t.name, "navn"), prompt: string(t.prompt, "melding", 32768),
+    schedule: string(t.schedule, "tidsplan"), enabled: boolean(t.enabled), projectId: nullable(id)(t.projectId),
+    createdAt: timestamp(t.createdAt === "" ? saved?.get(taskId) : t.createdAt), ...(t.updatedAt !== undefined && { updatedAt: timestamp(t.updatedAt) }),
+    ...(t.lastRunAt !== undefined && { lastRunAt: nullable(timestamp)(t.lastRunAt) }) };
+}
+function maintenanceRun(value: unknown) {
+  const run = fields(value);
+  return { at: timestamp(run.at), removed: integer(0, Number.MAX_SAFE_INTEGER)(run.removed),
+    kept: integer(0, Number.MAX_SAFE_INTEGER)(run.kept),
+    ...(run.items !== undefined && { items: list(512, v => string(typeof v === "string" ? v : fields(v).label, "element", 4096))(run.items) }) };
+}
+
+const settingsV2 = {
+  contrast: integer(80, 120),
+  glassOpacity: integer(50, 100),
+  htmlPreviewWidth: oneOf("match-chat", "wide", "full"),
+  narrowChat: boolean,
+  threadDetails: list(30, id),
+  sidebarThreadRow: value => settingsMap(value, "sidepanel", oneOf("top", "bottom", "off")),
+  effortDisplay: oneOf("word", "bars"),
+  uiFontSizePx: integer(12, 20),
+  monoFontSizePx: integer(10, 18),
+  customThemes: uniqueList(20, themeConfig),
+  customThemeId: value => literal(value, 4096),
+
+  richTextComposer: boolean,
+  showSkillsInSlashMenu: boolean,
+  followUpBehavior: oneOf("steer", "queue"),
+  subagentOpenTarget: oneOf("side-panel", "main-view"),
+  toolCallVisibility: oneOf("all", "hide-successful", "zen"),
+  screenReaderAnnouncements: oneOf("status", "status-and-messages", "everything"),
+  screenReaderWindowTitle: boolean,
+
+  diffIgnoreWhitespace: boolean,
+  diffDefaultFileState: oneOf("collapsed", "expanded"),
+  diffColorScheme: oneOf("red-green", "blue-orange", "high-contrast"),
+  prAutoOpenPanels: boolean,
+  prOpenInApp: boolean,
+
+  addProjectBaseDirectory: value => literal(value, 4096),
+  cloneIntoHostFolders: boolean,
+  defaultModelId: nullable(id),
+  fallbackModelId: nullable(id),
+  fallbackReasoningEffort: reasoningEffort,
+  defaultWorkspaceMode: oneOf("local", "worktree"),
+  snoozeOptions: uniqueList(20, snoozeOption),
+  resumeAfterUsageLimits: boolean,
+  snoozeUntilUsageReset: boolean,
+  textGenerationAgentId: nullable(id),
+  textGenerationModelId: nullable(id),
+  textGenerationReasoningEffort: reasoningEffort,
+
+  autoPull: boolean,
+  stripAgentCredits: boolean,
+  mergeMethodPreference: oneOf("last-selected", "merge", "squash", "rebase"),
+  gitEnabled: boolean,
+  sourceControlProviders: value => settingsMap(value, "leverandører", boolean),
+  issueTrackers: value => settingsMap(value, "sakssystemer", boolean),
+  commitWritingStyle: oneOf("repository", "conventional", "concise", "detailed"),
+  reviewGuides: boolean,
+  followPrTemplates: boolean,
+  sourceControlWriterModelEnabled: boolean,
+  sourceControlWriterModel: nullable(id),
+
+  worktreeLocation: value => literal(value, 4096),
+  worktreeStartFromRemote: boolean,
+  worktreeBranchNaming: oneOf("static-prefix", "template", "agent"),
+  worktreeCleanupDeletedThreads: boolean,
+  worktreeCleanupMerged: boolean,
+  worktreeCleanupUnchanged: boolean,
+  worktreeCleanupInactiveDays: nullable(integer(0, 36500)),
+  worktreeCleanupSettledDays: nullable(integer(0, 36500)),
+  worktreeKeepLocalChanges: oneOf("uncommitted", "all", "none"),
+
+  providerUpdateChecks: boolean,
+  resumeThreadsAfterRestart: boolean,
+  keepAwakeWhileWorking: boolean,
+  backgroundActivity: oneOf("balanced", "low", "off"),
+  browserArtifactRetentionDays: nullable(integer(0, 36500)),
+  rotatedLogRetentionDays: nullable(integer(0, 36500)),
+  maintenanceLastRun: nullable(maintenanceRun),
+} satisfies { [K in keyof AppSettings]?: (value: unknown) => AppSettings[K] };
+
 const settingsFields = new Set(["defaultProjectWorkspaceMode", "theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
   "density", "fontSize", "defaultReasoningEffort", "defaultPermissionMode", "defaultEditor", "worktreePrefix", "agentConfigs", "customAgents",
   "themePreset", "accentColor", "fontFamily", "monoFontFamily", "composerFontFamily", "chatWidth", "timestampFormat", "diffLayout",
   "threadTitleInstructions", "idleCompactionMinutes", "sidebarAutoSettleDays", "sidebarProjectSortOrder",
   "sidebarThreadSortOrder", "snoozePresets", "threadTagsCatalog", "mergeMethod", "branchNamingTemplate",
-  "worktreeSetupScript", "keybindings", "disabledSkills", "labs", ...booleanFields]);
+  "worktreeSetupScript", "keybindings", "disabledSkills", "labs", "scheduledTasks", ...booleanFields, ...Object.keys(settingsV2)]);
 const hostFields = new Set(["id", "hostId", "name", "webBaseUrl", "sshHost", "iconVariant"]);
-const configFields = new Set(["envSecretKeys", "displayName", "binaryPath", "homePath", "shadowHomePath", "launchArgs", "envVars", "hiddenModels", "modelOrder", "authMethod", "gcpProject", "gcpLocation"]);
+const configFields = new Set(["accentColor", "usageAccess", "envSecretKeys", "displayName", "binaryPath", "homePath", "shadowHomePath", "launchArgs", "envVars", "hiddenModels", "modelOrder", "authMethod", "gcpProject", "gcpLocation"]);
 const customAgentFields = new Set(["id", "name", "command", "args", "envVars", "description"]);
 
 export function invalid(message: string): never {
@@ -99,9 +232,11 @@ function args(value: unknown): string[] {
 }
 
 export function runtimeConfig(value: unknown): AgentRuntimeConfig {
-  const { displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, envSecretKeys, hiddenModels, modelOrder, authMethod, gcpProject, gcpLocation } = fields(value, configFields);
+  const { accentColor: accent, usageAccess, displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, envSecretKeys, hiddenModels, modelOrder, authMethod, gcpProject, gcpLocation } = fields(value, configFields);
   const models = (items: unknown) => [...new Set(array(items, "modell-ID-er", item => string(item, "modell-ID", 768)))];
   return {
+    ...(accent !== undefined && { accentColor: nullable(color)(accent) }),
+    ...(usageAccess !== undefined && { usageAccess: boolean(usageAccess) }),
     ...(authMethod !== undefined && { authMethod: choice(authMethod, "innloggingsmetode", ANTIGRAVITY_AUTH_METHODS) }),
     ...(gcpProject !== undefined && { gcpProject: literal(gcpProject, 128).trim() }),
     ...(gcpLocation !== undefined && { gcpLocation: literal(gcpLocation, 128).trim() }),
@@ -170,6 +305,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
   const custom = record.customAgents === undefined ? undefined : array(record.customAgents, "egendefinerte agenter", customAgent);
   if (custom && new Set(custom.map(({ id }) => id)).size !== custom.length) invalid("Hver egendefinerte agent må ha en unik ID.");
   const knownAgent = (value: unknown) => agentId(value, [...custom ?? current.customAgents ?? [], ...current.providerInstances ?? []]);
+  const taskDates = new Map(current.scheduledTasks?.map(task => [task.id, task.createdAt]));
   const rawConfigs = record.agentConfigs === undefined ? undefined : fields(record.agentConfigs);
   const configs = rawConfigs && Object.fromEntries(Object.entries(rawConfigs)
     .filter(([id]) => id !== "acp:gemini").map(([id, value]) => {
@@ -211,6 +347,10 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorittmodeller", favorite).filter((key): key is string => key !== undefined))] }),
     ...(hosts !== undefined && { customGitHosts: hosts }),
     ...booleans,
+    // The original task editor round-trips numeric creation dates as empty strings.
+    ...(record.scheduledTasks !== undefined && { scheduledTasks: uniqueList(50, value => scheduledTask(value, taskDates))(record.scheduledTasks) }),
+    ...Object.fromEntries(Object.entries(settingsV2).filter(([key]) => Object.hasOwn(record, key))
+      .map(([key, parse]) => [key, parse(record[key])])),
     ...(record.defaultProjectWorkspaceMode !== undefined && { defaultProjectWorkspaceMode: choice(record.defaultProjectWorkspaceMode, "arbeidsområde", ["local", "worktree"] as const) }),
     density: choice(record.density, "tetthet", ["compact", "comfortable"]),
     fontSize: choice(record.fontSize, "skriftstørrelse", ["sm", "md", "lg"]),
@@ -221,7 +361,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     ...(configs !== undefined && { agentConfigs: configs }),
     ...(custom !== undefined && { customAgents: custom }),
     themePreset: choice(record.themePreset, "temavariant", THEME_PRESETS),
-    chatWidth: choice(record.chatWidth, "chatbredde", ["comfortable", "wide", "full"]),
+    chatWidth: choice(record.chatWidth, "chatbredde", ["narrow", "comfortable", "wide", "full"]),
     timestampFormat: choice(record.timestampFormat, "klokkeformat", ["locale", "12-hour", "24-hour"]),
     diffLayout: choice(record.diffLayout, "visning av endringer", ["stacked", "split"]),
     sidebarProjectSortOrder: choice(record.sidebarProjectSortOrder, "sortering av prosjekter", ["updated_at", "created_at", "manual"]),
