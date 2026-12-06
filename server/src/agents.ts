@@ -6,7 +6,7 @@ import { AGENT_CATALOG, providerExecutables, type AgentAuthMethod, type AgentCat
 import { REASONING_EFFORTS } from "../../shared/protocol.ts";
 import type { AgentModelOption, AgentRuntimeConfig, AgentStatus, AppSettings, CustomAgentDefinition, ProviderInstanceConfig } from "../../shared/protocol.ts";
 import { AcpClient, AcpFailure, modelsFromPi, modelsFromSession, sessionReasoningOptions, type AcpFailureKind } from "./acp-client.ts";
-import { findCommands, nativeAccount, nativeProviders, runtimeEnvironment, runProbe, versionOf, type AgentCommand } from "./agents/runtime.ts";
+import { checkProviderIsolation, findCommands, nativeAccount, nativeProviders, runtimeEnvironment, runProbe, versionOf, type AgentCommand } from "./agents/runtime.ts";
 import { AntigravityRuntime, antigravityAuthIssue, antigravityEnvironment, antigravityProfile, clearAntigravityLogin,
   compareVersions, minVersion, prepareAntigravityProfile } from "./agents/antigravity.ts";
 import { AppError } from "./store-types.ts";
@@ -199,7 +199,7 @@ export class AgentRegistry {
   private antigravityContext(config: AgentRuntimeConfig, instance?: ProviderInstanceConfig) {
     const profile = antigravityProfile(this.antigravity.profileRoot, config);
     const key = instance ? instance.env?.ANTIGRAVITY_API_KEY || instance.env?.GEMINI_API_KEY || instance.env?.GOOGLE_API_KEY : this.antigravityKey();
-    const env = antigravityEnvironment(runtimeEnvironment("acp:antigravity", config, undefined, Boolean(instance)), profile, config, key, Boolean(instance));
+    const env = antigravityEnvironment(runtimeEnvironment("acp:antigravity", config, undefined, instance), profile, config, key, Boolean(instance));
     return { profile, key, env };
   }
 
@@ -234,7 +234,7 @@ export class AgentRegistry {
       }
     } else {
       const native = nativeProviders.get(agent.id);
-      const env = runtimeEnvironment(agent.id, config, custom, Boolean(instance));
+      const env = runtimeEnvironment(agent.id, config, custom, instance);
       if (instance && agent.id === "pi") {
         await rm(join(env.PI_CODING_AGENT_DIR!, "auth.json"), { force: true });
         this.invalidate(id);
@@ -292,7 +292,7 @@ export class AgentRegistry {
           }
           return;
         }
-        const env = runtimeEnvironment(agent.id, config, custom, Boolean(instance));
+        const env = runtimeEnvironment(agent.id, config, custom, instance);
         const native = nativeProviders.get(agent.id);
         const configuredName = config.binaryPath && basename(config.binaryPath).replace(/\.exe$/i, "");
         const tryAdapterFirst = !!configuredName && configuredName !== native;
@@ -336,7 +336,7 @@ export class AgentRegistry {
         const agent = await this.probeAgent(id, enabledIds, onAgent);
         onAgent?.(agent);
       } catch (error) {
-        if (!(error instanceof AppError) || !["agent_not_found", "invalid_provider_binary"].includes(error.code)) throw error;
+        if (!(error instanceof AppError) || !["agent_not_found", "invalid_provider_binary", "invalid_profile"].includes(error.code)) throw error;
       }
     }));
     const agents = this.listAgents(enabledIds);
@@ -353,7 +353,7 @@ export class AgentRegistry {
   }
 
   commandFor(agentId: string): AgentCommand | undefined {
-    const entry = this.entries().get(canonicalAgentId(agentId));
+    const entry = this.validatedEntry(canonicalAgentId(agentId));
     if (entry) return this.cached(entry)?.runtime;
   }
 
@@ -384,7 +384,7 @@ export class AgentRegistry {
     }
     const [name, ...args] = agent.loginCommand;
     if (!name) throw new AppError(400, "auth_unavailable", "Denne agenten har ingen innloggingskommando.");
-    const env = runtimeEnvironment(agent.id, config, custom, Boolean(instance));
+    const env = runtimeEnvironment(agent.id, config, custom, instance);
     const binary = config.binaryPath && basename(config.binaryPath).replace(/\.exe$/i, "") === name ? config.binaryPath : name;
     const [command] = await findCommands([binary], env);
     if (!command) throw new AppError(409, "login_helper_missing", "Fant ikke agentens innloggingskommando.");
@@ -428,11 +428,26 @@ export class AgentRegistry {
     return entries;
   }
 
-  private requireEntry(id: string): Entry {
-    const entry = this.entries().get(id);
-    if (!entry) throw new AppError(404, "agent_not_found", "Fant ikke agenten.");
+  private validatedEntry(id: string) {
+    const entries = this.entries();
+    const entry = entries.get(id);
+    if (!entry) return;
+    const { agent, config, instance, custom } = entry;
+    const others = [...entries].filter(([otherId]) => otherId !== id)
+      .flatMap(([, other]) => [other.instance?.profileDir, other.config.homePath, other.config.shadowHomePath])
+      .filter((path): path is string => !!path);
+    checkProviderIsolation(agent.id, {
+      ...config, binaryPath: config.binaryPath || custom?.command,
+      envVars: instance ? instance.env : { ...custom?.envVars, ...config.envVars },
+    }, instance?.profileDir, others);
     if (entry.instance) checkInstanceArgs(entry.agent.id, entry.config.launchArgs);
     checkProviderBinary(entry.agent.id, entry.config.binaryPath, Boolean(entry.instance));
+    return entry;
+  }
+
+  private requireEntry(id: string): Entry {
+    const entry = this.validatedEntry(id);
+    if (!entry) throw new AppError(404, "agent_not_found", "Fant ikke agenten.");
     return entry;
   }
 

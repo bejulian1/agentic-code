@@ -438,7 +438,7 @@ export interface ProviderInstanceConfig {
 
 export type CreateProviderInstance = Pick<ProviderInstanceConfig, "baseAgentId" | "name"> & Partial<ProviderInstanceConfig> & InstanceOptions;
 interface InstanceOptions { enabled?: boolean; antigravityApiKey?: string | null }
-export type UpdateProviderInstance = InstanceOptions & Partial<Omit<ProviderInstanceConfig, "baseAgentId" | "id" | "profileDir">>;
+export type UpdateProviderInstance = InstanceOptions & { envPatch?: Record<string, string | null> } & Partial<Omit<ProviderInstanceConfig, "baseAgentId" | "id" | "profileDir">>;
 
 export interface ThemePalette { background: string; surface: string }
 export interface CustomTheme extends ThemePalette {

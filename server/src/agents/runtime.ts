@@ -1,12 +1,12 @@
 import { execFile } from "node:child_process";
-import { constants, chmodSync, mkdirSync, realpathSync } from "node:fs";
+import { constants, chmodSync, mkdirSync, realpathSync, lstatSync } from "node:fs";
 import { access, open, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, isAbsolute, join } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { promisify } from "node:util";
-import type { AgentRuntimeConfig, CustomAgentDefinition, ReasoningEffort } from "../../../shared/protocol.ts";
+import type { AgentRuntimeConfig, CustomAgentDefinition, ProviderInstanceConfig, ReasoningEffort } from "../../../shared/protocol.ts";
 import { scrubbedAgentEnvironment } from "../acp-client.ts";
-import { asRecord } from "../store-types.ts";
+import { AppError, asRecord } from "../store-types.ts";
 
 const exec = promisify(execFile);
 export const nativeProviders = new Map<string, NonNullable<AgentCommand["native"]>>([["acp:codex", "codex"], ["acp:claude-code", "claude"]]);
@@ -27,7 +27,67 @@ export function expandHome(path: string, home: string): string {
   return path.startsWith("~/") ? join(home, path.slice(2)) : path;
 }
 
-export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custom?: CustomAgentDefinition, isolated = false): NodeJS.ProcessEnv {
+const credentialOwners: Record<string, string> = {
+  ".codex": "acp:codex", ".claude": "acp:claude-code", ".pi": "pi", ".opencode": "acp:opencode",
+  ".cursor": "acp:cursor", ".copilot": "acp:copilot", ".antigravity": "acp:antigravity", ".t3": "server",
+};
+const environmentOwners: Record<string, string> = {
+  CODEX_HOME: "acp:codex", CLAUDE_CONFIG_DIR: "acp:claude-code", PI_CODING_AGENT_DIR: "pi",
+  AGY_ACP_ENABLE_OAUTH: "acp:antigravity", AGY_ACP_CCPA_PROJECT: "acp:antigravity",
+  HOME: "server", USERPROFILE: "server", DBUS_SESSION_BUS_ADDRESS: "server",
+};
+
+function comparable(path: string) {
+  return process.platform === "darwin" || process.platform === "win32" ? path.toLowerCase() : path;
+}
+
+function resolvedPath(path: string): string {
+  const missing: string[] = [];
+  let parent = resolve(expandHome(path, homedir()));
+  while (!lstatSync(parent, { throwIfNoEntry: false })) {
+    if (dirname(parent) === parent) throw new AppError(400, "invalid_profile", "Fant ikke stasjonens rotmappe.");
+    missing.unshift(basename(parent));
+    parent = dirname(parent);
+  }
+  try { return comparable(join(realpathSync(parent), ...missing)); }
+  catch { throw new AppError(400, "invalid_profile", "Profilstien kan ikke følges."); }
+}
+
+export function checkProviderIsolation(id: string, config: AgentRuntimeConfig, managedProfile?: string, otherProfiles: readonly string[] = []) {
+  function reject() { throw new AppError(400, "invalid_profile", "Leverandøren må bruke sin egen profil og sitt eget miljø."); }
+  const paths = [config.binaryPath, config.homePath, config.shadowHomePath];
+  for (const [key, value] of Object.entries(config.envVars ?? {})) {
+    const name = key.toUpperCase();
+    const owner = environmentOwners[name];
+    if (name.startsWith("XDG_") || owner === "server" || (owner && (owner !== id || managedProfile))) reject();
+    if (name === "CODEX_HOME" || name === "CLAUDE_CONFIG_DIR" || name === "PI_CODING_AGENT_DIR") {
+      if ((!isAbsolute(value) && !value.startsWith("~/")) || value.split(/[\\/]/).includes("..")) reject();
+      paths.push(value);
+    }
+  }
+  for (const path of paths) {
+    if (!path || (!isAbsolute(path) && !path.startsWith("~"))) continue;
+    const resolved = resolvedPath(path);
+    if (otherProfiles.some(profile => {
+      const root = resolvedPath(profile);
+      return resolved === root || resolved.startsWith(root + sep);
+    })) reject();
+    // Managed profiles may be inside the server's private data directory.
+    const managedHome = managedProfile && path !== config.binaryPath && (path === config.homePath || path === config.shadowHomePath);
+    if (managedHome) {
+      const root = comparable(resolve(managedProfile));
+      if (resolved !== root && !resolved.startsWith(root + sep)) reject();
+    }
+    for (const [folder, owner] of Object.entries(credentialOwners)) {
+      if (owner === "server" ? managedHome : owner === id && !managedProfile) continue;
+      const root = resolvedPath(join(homedir(), folder));
+      if (resolved === root || resolved.startsWith(root + sep)) reject();
+    }
+  }
+}
+
+export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custom?: CustomAgentDefinition, instance?: ProviderInstanceConfig): NodeJS.ProcessEnv {
+  const isolated = !!instance;
   const env = { ...scrubbedAgentEnvironment(), ...custom?.envVars, ...config.envVars };
   const home = env.HOME || env.USERPROFILE || homedir();
   if (isolated) {

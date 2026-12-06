@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowLeft, CircleDot, ExternalLink, GitBranch, GitPullRequest, GitPullRequestDraft, MessageSquarePlus, RefreshCw } from "lucide-react";
-import type { GitHubList } from "../../../shared/protocol.ts";
+import { ArrowLeft, ChevronDown, CircleDot, ExternalLink, FolderPlus, GitBranch, GitPullRequest, GitPullRequestDraft, MessageSquarePlus, Plus, RefreshCw } from "lucide-react";
+import type { GitHubList, Project } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
 import { GitHostBrandIcon } from "./BrandIcons.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
@@ -15,13 +15,29 @@ export function issuePrompt(issue: { number: number; title: string; url: string 
 }
 
 /**
- * Pull requests or GitHub issues for the active project, fetched through GitHub CLI on the server. When gh
- * is missing or the repo is not on GitHub the view says so and still lists PRs linked to threads.
+ * The project the view shows: the one the user picked here, else the active project, else the first active one.
+ * Archived projects only count when nothing else exists.
  */
-export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, embedded = false }: {
-  mode: ReviewsMode; onModeChange?: (mode: ReviewsMode) => void; onBack?: () => void; onOpenThread: (id: string) => void; embedded?: boolean;
+export function reviewsProject(projects: readonly Project[], chosenId: string | null, activeId: string | null | undefined) {
+  return projects.find(({ id }) => id === chosenId) ?? projects.find(({ id }) => id === activeId)
+    ?? projects.find(({ archived }) => !archived) ?? projects[0] ?? null;
+}
+
+/**
+ * Pull requests or GitHub issues for a project, fetched through GitHub CLI on the server. When gh is missing or the
+ * repo is not on GitHub the view says so and still lists PRs linked to threads. Without projects it offers to add one;
+ * with several, a switcher in the header picks which repository to show.
+ */
+export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddProject, embedded = false }: {
+  mode: ReviewsMode; onModeChange?: (mode: ReviewsMode) => void; onBack?: () => void; onOpenThread: (id: string) => void;
+  /** «+ Legg til prosjekt» in the empty state. */
+  onAddProject?: () => void;
+  embedded?: boolean;
 }) {
-  const { client, project, projects, threads, startDraftWith, thread } = useAppStore();
+  const { client, project: activeProject, projects, threads, startDraftWith, thread } = useAppStore();
+  const [chosenId, setChosenId] = useState<string | null>(null);
+  const project = reviewsProject(projects, chosenId, activeProject?.id);
+  const choices = projects.filter((entry) => !entry.archived || entry.id === project?.id);
   const threadId = thread?.projectId === project?.id ? thread?.id : undefined;
   // The list and error belong to one project + mode; a response or row from another never renders, not even for
   // the first frame after a switch (PR rows must never offer the issue-only «Start tråd fra sak»).
@@ -63,12 +79,26 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, embedded
             <CircleDot size={13} aria-hidden="true" /><span className="t3-seg-label">Saker</span></button>
         </div>}
         <span className="flex-1" />
-        {project && <span className="t3-reviews-project" title={project.path}><ProjectIcon project={project} size={14} /> {list?.repo ?? project.name}</span>}
+        {project && choices.length > 1 ? <label className="t3-reviews-project t3-reviews-switcher" title={project.path}>
+          <ProjectIcon project={project} size={14} />
+          <span className="sr-only">Prosjekt</span>
+          <select value={project.id} aria-label="Velg prosjekt" onChange={(event) => setChosenId(event.target.value)}>
+            {choices.map((entry) => <option key={entry.id} value={entry.id}>{entry.name}</option>)}
+          </select>
+          <ChevronDown size={12} aria-hidden="true" />
+        </label> : project && <span className="t3-reviews-project" title={project.path}><ProjectIcon project={project} size={14} /> {list?.repo ?? project.name}</span>}
         <button type="button" className="t3-tool" aria-label="Oppdater" title="Oppdater" disabled={loading || !project} onClick={() => setRevision((value) => value + 1)}>
           <RefreshCw size={14} aria-hidden="true" className={loading ? "motion-safe:animate-spin" : ""} />
         </button>
       </header>
-      {!project && <p className="t3-surface-empty">Velg et prosjekt for å se {mode === "prs" ? "pull requests" : "saker"}.</p>}
+      {!project && <div className="t3-reviews-empty" role="status">
+        <FolderPlus size={22} aria-hidden="true" />
+        <p className="font-medium">Ingen prosjekter ennå</p>
+        <p className="text-muted">Legg til et Git-prosjekt for å se {mode === "prs" ? "pull requests" : "GitHub-saker"} her.</p>
+        {onAddProject && <button type="button" className="t3-reviews-cta" onClick={onAddProject}>
+          <Plus size={14} aria-hidden="true" /> Legg til prosjekt
+        </button>}
+      </div>}
       {error && <p role="alert" className="t3-surface-error">{error}</p>}
       {list && !list.available && <div className="t3-reviews-note" role="status">
         <GitHostBrandIcon icon="github" size={16} />

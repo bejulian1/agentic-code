@@ -1,4 +1,5 @@
 import { shortcutHint } from "../lib/keybindings.ts";
+import { legacyOverridesV2 } from "./settings/keybindings-v2-model.ts";
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelLeft, PanelRight, PanelTopOpen,
@@ -100,7 +101,7 @@ export function TopBar({
   const [moreOpen, setMoreOpen, moreRoot, moreTrigger] = useMenu();
   const [addOpen, setAddOpen, addRoot, addTrigger] = useMenu();
   const host = gitStatus?.gitHost;
-  const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
+  const newThreadKeys = shortcutHint("new-thread", legacyOverridesV2(settings.keybindings));
   const dirtyCount = gitStatus
     ? new Set([...gitStatus.staged, ...gitStatus.unstaged, ...gitStatus.untracked]).size : 0;
   const firstPrompt = timeline.find((item) => item.type === "user");

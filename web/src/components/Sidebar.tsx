@@ -1,4 +1,7 @@
 import { shortcutHint } from "../lib/keybindings.ts";
+import { legacyOverridesV2 } from "./settings/keybindings-v2-model.ts";
+import { buildSnoozeMenu, normalizeSnoozeRules } from "./settings/threads-settings-model.ts";
+import type { SettingsSectionId } from "../lib/settings-compat.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
@@ -419,7 +422,8 @@ export function DockSection({ id, label, count, open, onToggle, children }: {
 export interface SidebarProps {
   open: boolean;
   onClose: () => void;
-  onOpenSettings: () => void;
+  /** Opens Settings, optionally at a section such as «threads» for the snooze options. */
+  onOpenSettings: (section?: SettingsSectionId) => void;
   onAddProject: () => void;
   onNavigate: () => void;
   onOpenSetup: () => void;
@@ -468,14 +472,6 @@ function localInputValue(at: number) {
   return date.toISOString().slice(0, 16);
 }
 
-function snoozeDuration(minutes: number) {
-  if (minutes === 1440) return "ett døgn";
-  if (minutes === 60) return "én time";
-  if (minutes % 1440 === 0) return `${minutes / 1440} døgn`;
-  if (minutes % 60 === 0) return `${minutes / 60} timer`;
-  return `${minutes} minutter`;
-}
-
 export function Sidebar({
   open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
   onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false, onOpenReviews, reviewsOpen = null, history,
@@ -509,8 +505,8 @@ export function Sidebar({
   /** Ends a resize drag; also runs on pointercancel and lost capture so `data-resizing` never sticks. */
   const endDrag = () => { drag.current = null; delete document.documentElement.dataset.resizing; };
   useEffect(() => endDrag, []);
-  const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
-  const paletteKeys = shortcutHint("palette", settings.keybindings);
+  const newThreadKeys = shortcutHint("new-thread", legacyOverridesV2(settings.keybindings));
+  const paletteKeys = shortcutHint("palette", legacyOverridesV2(settings.keybindings));
   const groupByProject = settings.sidebarGroupByProject;
   const separateWorking = settings.sidebarSeparateWorking;
   const visibleProjects = projects.filter(({ archived }) => !archived)
@@ -623,18 +619,23 @@ export function Sidebar({
     } else act(() => { newThread(thread.projectId); onNavigate(); }, false);
   }
 
+  /** «Slumrevalg» from Settings › Tråder, resolved to real times right now (falls back to the older minute presets). */
+  function snoozeOptions() {
+    return buildSnoozeMenu(normalizeSnoozeRules(settings.snoozeOptions, settings.snoozePresets), Date.now()).flatMap((option) =>
+      option.at === null ? [] : [{ ...option, at: option.at, relative: option.label.startsWith("Om ") }]);
+  }
+
   function snoozeGroups(thread: Thread): ThreadMenuItem[][] {
-    const presets = (settings.snoozePresets ?? [60, 240, 1440]).slice().sort((a, b) => a - b);
-    const morning = tomorrowMorning();
     return [
-      presets.map((minutes) => ({ label: `Slumre i ${snoozeDuration(minutes)}`, icon: <Clock3 size={14} />,
-        onSelect: () => snooze(thread, Date.now() + minutes * 60_000) })),
+      snoozeOptions().map((option) => ({
+        label: `${option.label} · ${option.time}`, icon: option.relative ? <Clock3 size={14} /> : <AlarmClock size={14} />,
+        onSelect: () => snooze(thread, option.at),
+      })),
       [
-        { label: `Til ${formatWake(morning)}`, icon: <AlarmClock size={14} />, onSelect: () => snooze(thread, morning) },
         { label: "Velg tidspunkt …", icon: <CalendarClock size={14} />,
           onSelect: () => setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) }) },
       ],
-      [{ label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />, onSelect: () => act(onOpenSettings, false) }],
+      [{ label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />, onSelect: () => act(() => onOpenSettings("threads"), false) }],
     ];
   }
 
@@ -652,9 +653,9 @@ export function Sidebar({
           ? { label: "Flytt tilbake til innboks", icon: <ArchiveRestore size={14} />, onSelect: () => patch(thread, { archived: false }) }
           : { label: "Merk som ferdig", icon: <Check size={14} />, onSelect: () => patch(thread, { archived: true, unread: false }) },
         ...(snoozed ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
-          : thread.archived || isWorking(thread) ? [] : (settings.snoozePresets ?? [60, 240, 1440]).slice().sort((a, b) => a - b)
-            .map(minutes => ({ label: `Slumre i ${snoozeDuration(minutes)}`, icon: <Clock3 size={14} />,
-              onSelect: () => snooze(thread, Date.now() + minutes * 60_000) }))),
+          : thread.archived || isWorking(thread) ? [] : snoozeOptions()
+            .map(option => ({ label: `Slumre · ${option.label} (${option.time})`, icon: <Clock3 size={14} />,
+              onSelect: () => snooze(thread, option.at) }))),
       ],
       [
         { label: "Gi nytt navn", icon: <Pencil size={14} />, onSelect: () => setRenamingId(thread.id) },
@@ -859,16 +860,19 @@ export function Sidebar({
         </div>
       )}
       <footer className="t3-sidebar-footer shrink-0">
-        <button type="button" className={iconButton} onClick={() => act(onOpenSettings, false)} title="Innstillinger" aria-label="Innstillinger">
+        <button type="button" className={iconButton} onClick={() => act(() => onOpenSettings(), false)} title="Innstillinger" aria-label="Innstillinger">
           <Settings size={15} aria-hidden="true" />
         </button>
         {onOpenReviews ? <>
-          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "prs"} disabled={!projectId}
-            onClick={() => act(() => onOpenReviews("prs"), false)} title="Pull requests" aria-label="Pull requests">
+          {/* Never disabled: with no project the view explains how to add one. Clicking the open view goes back. */}
+          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "prs"}
+            onClick={() => act(() => reviewsOpen === "prs" ? onNavigate() : onOpenReviews("prs"), false)}
+            title={reviewsOpen === "prs" ? "Lukk pull requests" : "Pull requests"} aria-label="Pull requests">
             <GitPullRequest size={15} aria-hidden="true" />
           </button>
-          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "issues"} disabled={!projectId}
-            onClick={() => act(() => onOpenReviews("issues"), false)} title="GitHub-saker" aria-label="GitHub-saker">
+          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "issues"}
+            onClick={() => act(() => reviewsOpen === "issues" ? onNavigate() : onOpenReviews("issues"), false)}
+            title={reviewsOpen === "issues" ? "Lukk GitHub-saker" : "GitHub-saker"} aria-label="GitHub-saker">
             <CircleDot size={15} aria-hidden="true" />
           </button>
         </> : onToggleGitPanel && <button type="button" className={iconButton} aria-pressed={gitPanelOpen} disabled={!projectId}

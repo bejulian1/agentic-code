@@ -4,11 +4,14 @@ import {
 } from "react";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
 import type {
-  AgentStatus, ApprovalResponse, BootstrapPayload, CreateProject, CreateThread,
-  GitStatusSummary, Project, ReasoningEffort, Thread, TimelineItem, UpdateProject, UpdateThread, UsageSummary,
-  WorkspaceMode, WsServerEvent,
+  AgentStatus, ApprovalResponse, BootstrapPayload, CreateProject, CreateProviderInstance, CreateThread, FileWriteRequest,
+  GitStatusSummary, MaintenanceRun, QueuedTurnItem, ReasoningEffort, SidebarDiffStats, Thread, TimelineItem,
+  UpdateProject, UpdateProviderInstance, UpdateThread, UsageSummary, WorkspaceMode, WsServerEvent,
 } from "../../../shared/protocol.ts";
-import { api, ApiRequestError, openEventStream, type ConnectionStatus, type createApi } from "../lib/api.ts";
+import {
+  api, ApiRequestError, isQueuedDelivery, openEventStream, type ConnectionStatus, type createApi, type MergePullRequestRequest,
+  type TurnDelivery,
+} from "../lib/api.ts";
 import { applyAppearance } from "../lib/themes.ts";
 import { useDefaultPlanMode } from "../lib/device-prefs.ts";
 import { resolvePreferences, worktreeBranchName, type ExtendedSettings, type SettingsPatch } from "../lib/settings-compat.ts";
@@ -98,6 +101,10 @@ function useStore(client: Api, connect: typeof openEventStream) {
   const restoredThread = useRef(false);
   const [timelineByThread, setTimelineByThread] = useState<Record<string, TimelineItem[]>>({});
   const [usage, setUsage] = useState<UsageSummary | null>(null);
+  /** Pending follow-ups per thread, from `thread.queue.updated` or the thread's own `queuedTurns`. */
+  const [queueByThread, setQueueByThread] = useState<Record<string, QueuedTurnItem[]>>({});
+  const [diffStats, setDiffStats] = useState<SidebarDiffStats>({});
+  const [diffStatsRevision, setDiffStatsRevision] = useState(0);
   const [git, setGit] = useState<{ key: string; status: GitStatusSummary } | null>(null);
   const [gitRevision, setGitRevision] = useState(0);
   const [draftOptions, setDraftOptions] = useState<DraftOptions>(initialDraft);
@@ -163,6 +170,20 @@ function useStore(client: Api, connect: typeof openEventStream) {
         return;
       case "git.changed":
         setGitRevision((revision) => revision + 1);
+        setDiffStatsRevision((revision) => revision + 1);
+        return;
+      case "thread.queue.updated":
+        setQueueByThread((current) => ({ ...current, [event.threadId]: event.queue }));
+        return;
+      case "thread.deleted":
+        setQueueByThread((current) => {
+          if (!(event.threadId in current)) return current;
+          const next = { ...current };
+          delete next[event.threadId];
+          return next;
+        });
+        bootstrapFetch.current?.events.push(event);
+        setData((current) => current && applyEntityEvent(current, event));
         return;
       case "usage.updated":
         setUsage(event.usage);
@@ -284,6 +305,25 @@ function useStore(client: Api, connect: typeof openEventStream) {
     });
     return () => controller.abort();
   }, [activeGitKey, client, gitRevision, project?.id, threadId]);
+
+  // Sidebar change counts: one batched request, refreshed after Git changes (debounced) and every minute while visible.
+  useEffect(() => {
+    if (!data) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void client.getDiffStats(controller.signal).then((stats) => {
+        if (!controller.signal.aborted) setDiffStats(stats);
+      }).catch(() => undefined);
+    }, diffStatsRevision ? 1200 : 0);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [!!data, client, diffStatsRevision]);
+
+  useEffect(() => {
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") setDiffStatsRevision((revision) => revision + 1);
+    }, 60_000);
+    return () => window.clearInterval(interval);
+  }, []);
 
   function selectThread(id: string | null) {
     writeActiveThread(id);
@@ -438,10 +478,15 @@ function useStore(client: Api, connect: typeof openEventStream) {
     return updateThread(thread.id, patch);
   }
 
-  /** `prepare` uploads queued attachments once the thread exists and returns their IDs. */
-  async function send(prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false) {
+  /**
+   * `prepare` uploads queued attachments once the thread exists and returns their IDs. While a turn runs, the message
+   * is queued behind it or steers it (`delivery`, defaulting to the «Oppfølging» setting) instead of being refused.
+   */
+  async function send(prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false, delivery?: TurnDelivery) {
     const text = draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
-    if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || running || submittingRef.current) return;
+    const followUp: TurnDelivery | undefined = running && thread
+      ? delivery && delivery !== "send" ? delivery : settings.followUpBehavior ?? "steer" : delivery;
+    if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || (running && !followUp) || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);
     setError(null);
@@ -473,8 +518,18 @@ function useStore(client: Api, connect: typeof openEventStream) {
       const requestId = previous?.text === text ? previous.requestId : crypto.randomUUID();
       retries.current.set(id, { text, requestId });
       const attachmentIds = prepare ? await prepare(id) : [];
-      const receipt = await client.startTurn(id, { text, requestId, ...(attachmentIds.length && { attachmentIds }) });
-      receipts.current.set(id, { turnId: receipt.turnId, previousTurn: id === threadId ? latestTurn : null });
+      const result = await client.startTurn(id, {
+        text, requestId, ...(attachmentIds.length && { attachmentIds }), ...(followUp && followUp !== "send" && { delivery: followUp }),
+      });
+      if (isQueuedDelivery(result)) {
+        const queued = result.queued;
+        setQueueByThread((current) => {
+          const existing = current[id] ?? [];
+          return existing.some(({ id: itemId }) => itemId === queued.id) ? current : { ...current, [id]: [...existing, queued] };
+        });
+      } else {
+        receipts.current.set(id, { turnId: result.turnId, previousTurn: id === threadId ? latestTurn : null });
+      }
       retries.current.delete(id);
       setDrafts((current) => current[targetKey] === draftText ? { ...current, [targetKey]: "" } : current);
       if (connectionRef.current !== "connected") {
@@ -556,6 +611,99 @@ function useStore(client: Api, connect: typeof openEventStream) {
     if (connectionRef.current !== "connected") await refresh();
   }
 
+  function applyQueue(id: string, queue: QueuedTurnItem[]) {
+    setQueueByThread((current) => ({ ...current, [id]: queue }));
+  }
+
+  async function editQueuedTurn(id: string, itemId: string, text: string) {
+    applyQueue(id, await client.updateQueuedTurn(id, itemId, text));
+  }
+
+  async function removeQueuedTurn(id: string, itemId: string) {
+    await client.deleteQueuedTurn(id, itemId);
+    setQueueByThread((current) => ({ ...current, [id]: (current[id] ?? []).filter((item) => item.id !== itemId) }));
+  }
+
+  async function steerQueuedTurn(id: string, itemId: string) {
+    const receipt = await client.steerQueuedTurn(id, itemId);
+    setQueueByThread((current) => ({ ...current, [id]: (current[id] ?? []).filter((item) => item.id !== itemId) }));
+    return receipt;
+  }
+
+  /** Thread Goal mode: the agent keeps working towards `goalSummary` across turns. */
+  function setGoalMode(id: string, goalMode: boolean, goalSummary?: string | null) {
+    return updateThread(id, { goalMode, ...(goalSummary !== undefined && { goalSummary }) });
+  }
+
+  async function refreshDiffStats() {
+    const stats = await client.getDiffStats();
+    setDiffStats(stats);
+    return stats;
+  }
+
+  async function reloadSettings() {
+    const settings = await client.getSettings();
+    applyEvent({ type: "settings.updated", settings });
+    return settings;
+  }
+
+  /** New provider instances get their own agent row, so the agent list is reloaded after create and delete. */
+  async function createProviderInstance(input: CreateProviderInstance) {
+    const instance = await client.createProviderInstance(input);
+    await reloadSettings().catch(() => undefined);
+    await refresh();
+    return instance;
+  }
+
+  async function updateProviderInstance(id: string, patch: UpdateProviderInstance) {
+    const instance = await client.updateProviderInstance(id, patch);
+    await reloadSettings().catch(() => undefined);
+    return instance;
+  }
+
+  async function deleteProviderInstance(id: string) {
+    await client.deleteProviderInstance(id);
+    await reloadSettings().catch(() => undefined);
+    await refresh();
+  }
+
+  async function logoutAgent(id: string) {
+    await client.logoutAgent(id);
+    return probeAgent(id).catch(() => undefined);
+  }
+
+  async function runMaintenanceCleanup(): Promise<MaintenanceRun> {
+    const run = await client.runMaintenanceCleanup();
+    if (connectionRef.current !== "connected") await reloadSettings().catch(() => undefined);
+    setDiffStatsRevision((revision) => revision + 1);
+    return run;
+  }
+
+  async function setSecret(key: string, value: string) {
+    const metadata = await client.setSecret(key, value);
+    await reloadSettings().catch(() => undefined);
+    return metadata;
+  }
+
+  async function deleteSecret(key: string) {
+    await client.deleteSecret(key);
+    await reloadSettings().catch(() => undefined);
+  }
+
+  async function mergePullRequest(id: string, number: number, input: MergePullRequestRequest, threadId?: string) {
+    const result = await client.mergePullRequest(id, number, input, threadId);
+    refreshGit();
+    setDiffStatsRevision((revision) => revision + 1);
+    return result;
+  }
+
+  async function writeProjectFile(id: string, input: FileWriteRequest) {
+    const result = await client.writeProjectFile(id, input);
+    refreshGit();
+    setDiffStatsRevision((revision) => revision + 1);
+    return result;
+  }
+
   async function autoDetectAgents() {
     const result = await client.autoDetectAgents();
     result.agents.forEach(agent => applyEvent({ type: "agent.updated", agent }));
@@ -572,6 +720,13 @@ function useStore(client: Api, connect: typeof openEventStream) {
     createProject, updateProject, createThread, openWorktreeThread, updateThread, linkReview, updateSettings, toggleFavorite,
     chooseModel, changeTurnOptions, send, stop, respondToApproval, refreshUsage, probeAgent,
     refreshGit,
+    queue: threadId ? queueByThread[threadId] ?? thread?.queuedTurns ?? [] : [],
+    queueByThread, editQueuedTurn, removeQueuedTurn, steerQueuedTurn, setGoalMode,
+    diffStats, refreshDiffStats, reloadSettings,
+    createProviderInstance, updateProviderInstance, deleteProviderInstance, logoutAgent, runMaintenanceCleanup,
+    listSecrets: () => client.listSecrets(), setSecret, deleteSecret,
+    getPullRequestDetail: client.getPullRequestDetail, getIssueDetail: client.getIssueDetail,
+    rerunPullRequestChecks: client.rerunPullRequestChecks, mergePullRequest, writeProjectFile,
     catalog: AGENT_CATALOG,
   };
 }

@@ -1,38 +1,57 @@
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent, ReactNode } from "react";
 import {
-  Archive, Bell, Bot, Database, FlaskConical, FileDiff, HeartPulse, Plug, FolderGit2, FolderKanban, GitBranch, Info, Keyboard, ListTree, MessageSquareText, Palette,
-  Plus, Search, Settings2, Trash2, X,
+  Archive, Bot, CalendarClock, FlaskConical, FileDiff, Plug, FolderGit2, FolderKanban, GitBranch, Info, Keyboard, ListTree, MessageSquareText, Palette,
+  Plus, Search, Settings2, Trash2, Wrench, X,
 } from "lucide-react";
 import type { LucideIcon } from "lucide-react";
 import { GIT_HOST_CATALOG } from "../../../shared/git-hosts.ts";
 import type { CustomGitHostConfig, GitHostCatalogEntry } from "../../../shared/git-hosts.ts";
-import type { AgentStatus, AppSettings, PermissionMode, Project, ReasoningEffort, Thread } from "../../../shared/protocol.ts";
-import { useDefaultPlanMode, writeDefaultPlanMode } from "../lib/device-prefs.ts";
-import { playChime, requestNotificationPermission } from "../lib/notify.ts";
+import type {
+  AgentStatus, AppSettings, CreateProject, Diagnostics, MaintenanceRun, Project, ProviderInstanceConfig as WireInstance,
+  ReasoningEffort, SecretMetadata, Thread, UpdateProject,
+} from "../../../shared/protocol.ts";
+import { api } from "../lib/api.ts";
+import { writeDefaultPlanMode } from "../lib/device-prefs.ts";
+import { appearanceExtraSettingsPatch } from "../lib/live-appearance.ts";
 import {
-  DROPPED_SETTINGS_MESSAGE, EDITOR_OPTIONS, SETTINGS_GROUPS, SETTINGS_SECTIONS, PREFERENCE_DEFAULTS, rankSettings, agentDisplayName, droppedSettingKeys,
-  normalizeSectionId, resolvePreferences, textMatches,
+  builtinProviderMeta, createProviderFromDraft, patchToUpdateInstance, wireInstanceToDraft,
+} from "../lib/provider-instances.ts";
+import {
+  DROPPED_SETTINGS_MESSAGE, SETTINGS_GROUPS, PREFERENCE_DEFAULTS, droppedSettingKeys, normalizeSectionId, patchAgentConfig,
+  resolvePreferences, textMatches,
 } from "../lib/settings-compat.ts";
 import type {
-  EditorId, ExtendedSettings, SettingsPatch, SettingsSectionId,
+  ExtendedSettings, LegacySettingsSectionId, SettingsPatch, SettingsSectionId,
 } from "../lib/settings-compat.ts";
-import { AppearanceSettings } from "./AppearanceSettings.tsx";
-import { EditorBrandIcon } from "./BrandIcons.tsx";
-import { DiagnosticsSettings } from "./DiagnosticsSettings.tsx";
-import { KeybindingsSettings } from "./KeybindingsSettings.tsx";
-import { ThreadPreferences, ArchiveSettings } from "./ThreadPreferences.tsx";
+import { SETTINGS_V2_DEFAULTS } from "../../../shared/settings-defaults.ts";
+import type { AuthView } from "./ProviderSettings.tsx";
+import { ArchiveSettings } from "./ThreadPreferences.tsx";
 import { ToolsSettings } from "./ToolsSettings.tsx";
 import { APPEARANCE_DEFAULTS } from "../lib/themes.ts";
-import { ConfigInput, ProvidersSection } from "./ProviderSettings.tsx";
+import { providerKindForAgentId } from "./settings/AddProviderWizardV2.tsx";
+import type { ProviderInstanceDraft } from "./settings/AddProviderWizardV2.tsx";
+import { AppearanceSettingsV2 } from "./settings/AppearanceSettingsV2.tsx";
+import { ChatSettingsV2 } from "./settings/ChatSettingsV2.tsx";
+import { DiffsSettingsV2 } from "./settings/DiffsSettingsV2.tsx";
+import { KeybindingsSettingsV2 } from "./settings/KeybindingsSettingsV2.tsx";
+import { LabsSettingsV2, MaintenanceSettingsV2, ScheduledTasksSettingsV2 } from "./settings/MaintenanceLabsSettingsV2.tsx";
+import type { ScheduledTask } from "./settings/MaintenanceLabsSettingsV2.tsx";
+import { ProjectsSettingsV2 } from "./settings/ProjectsSettingsV2.tsx";
+import { ProvidersSettingsV2 } from "./settings/ProvidersSettingsV2.tsx";
+import type { ProviderInstancePatch } from "./settings/ProvidersSettingsV2.tsx";
+import { rankSettingsV2, SETTINGS_SECTIONS_V2 } from "./settings/settings-search-index.ts";
+import { SourceControlSettingsV2 } from "./settings/SourceControlSettingsV2.tsx";
+import type { SourceControlSettings } from "./settings/SourceControlSettingsV2.tsx";
+import { ThreadsSettingsV2 } from "./settings/ThreadsSettingsV2.tsx";
+import { WorktreesSettingsV2 } from "./settings/WorktreesSettingsV2.tsx";
 import {
   BrandBadge, Disclosure, Highlight, PanelSegments, SettingRow, SettingsCard, SettingsSearchContext, SwitchRow,
   actionError, buttonClass, cardClass, detailClass, errorClass, inputClass, outlineButtonClass, primaryButtonClass,
   selectClass, validateCustomGitHostDraft, ModalFrame,
 } from "./SettingsPrimitives.tsx";
 import type { ActionResult, CustomGitHostDraft, RenderAgentIcon, RenderGitHostIcon } from "./SettingsPrimitives.tsx";
-import { SetupWizard } from "./SetupWizard.tsx";
-import { AboutSection, PERMISSION_OPTIONS, ProjectsSection, StorageSection, WorktreesSection } from "./SystemSettings.tsx";
+import { AboutSection } from "./SystemSettings.tsx";
 
 if (import.meta.env) void import("../styles/t3-panels.css");
 
@@ -40,16 +59,24 @@ export * from "./SettingsPrimitives.tsx";
 
 const SECTION_ICONS: Record<SettingsSectionId, LucideIcon> = {
   general: Settings2, appearance: Palette, chat: MessageSquareText, diffs: FileDiff, shortcuts: Keyboard,
-  providers: Bot, tools: Plug, threads: ListTree, archive: Archive,
+  providers: Bot, tools: Plug, threads: ListTree, scheduled: CalendarClock, archive: Archive,
   projects: FolderKanban, "source-control": GitBranch, worktrees: FolderGit2,
-  storage: Database, diagnostics: HeartPulse, labs: FlaskConical, about: Info,
+  maintenance: Wrench, labs: FlaskConical, about: Info,
 };
 
 const EFFORT_OPTIONS: readonly (readonly [ReasoningEffort, string])[] = [
   ["low", "Lav"], ["medium", "Middels"], ["high", "Høy"], ["xhigh", "Ekstra høy"], ["max", "Maks"],
 ];
 
-type LegacyTab = "agents" | "git";
+type LegacyTab = LegacySettingsSectionId;
+
+/** Provider instance operations from the store (PR #4 `/api/agents/instances`). */
+export interface ProviderInstanceActions {
+  create: (input: Parameters<typeof api.createProviderInstance>[0]) => Promise<WireInstance>;
+  update: (id: string, patch: Parameters<typeof api.updateProviderInstance>[1]) => Promise<WireInstance>;
+  remove: (id: string) => Promise<unknown>;
+  logout: (agentId: string) => Promise<unknown>;
+}
 
 export interface SettingsModalProps {
   open?: boolean;
@@ -62,6 +89,7 @@ export interface SettingsModalProps {
   initialTab?: SettingsSectionId | LegacyTab;
   /** Opens Leverandører with this agent selected. */
   initialAgentId?: string;
+  initialAuthSession?: AuthView;
   /** Starts with this search, for example from the command palette. */
   initialQuery?: string;
   initialSetting?: string;
@@ -72,7 +100,16 @@ export interface SettingsModalProps {
   /** Kept for callers that open the wizard on their own; the modal opens it in place. */
   onOpenSetupWizard?: (agentId?: string) => void;
   onOpenProjectSettings?: (projectId: string) => void;
-  onUpdateProject?: (id: string, patch: { permissionMode: PermissionMode }) => Promise<unknown>;
+  onCreateProject?: (input: CreateProject) => Promise<Project>;
+  onUpdateProject?: (id: string, patch: UpdateProject) => Promise<unknown>;
+  onDeleteProject?: (id: string) => Promise<unknown>;
+  providerInstances?: ProviderInstanceActions;
+  /** POST /api/maintenance/cleanup */
+  onRunCleanup?: () => Promise<MaintenanceRun>;
+  onSaveSecret?: (key: string, value: string) => Promise<SecretMetadata | unknown>;
+  onDeleteSecret?: (key: string) => Promise<unknown>;
+  /** Starts a scheduled task now in a new thread of its project. */
+  onRunScheduledTask?: (task: ScheduledTask) => ActionResult;
   /** Called after data was removed, so the app can refresh its lists. */
   onDataChanged?: () => ActionResult;
   renderAgentIcon?: RenderAgentIcon;
@@ -96,21 +133,21 @@ function isTextEntry(target: EventTarget | null) {
 }
 
 function SettingsContent({
-  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialQuery = "", initialSetting,
-  onClose, onUpdateSettings, onProbeAgent, onAutoDetect, onOpenProjectSettings, onUpdateProject, onDataChanged,
+  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialAuthSession, initialQuery = "", initialSetting,
+  onClose, onUpdateSettings, onProbeAgent, onAutoDetect, onOpenProjectSettings, onCreateProject, onUpdateProject, onDeleteProject,
+  providerInstances, onRunCleanup, onSaveSecret, onDeleteSecret, onRunScheduledTask, onDataChanged,
   renderAgentIcon, renderGitHostIcon,
 }: Omit<SettingsModalProps, "open">) {
   const settings = rawSettings as ExtendedSettings;
   const preferences = resolvePreferences(settings);
-  const defaultPlanMode = useDefaultPlanMode();
+  const [diagnostics, setDiagnostics] = useState<Diagnostics | null>(null);
   const [section, setSection] = useState<SettingsSectionId>(() =>
     initialAgentId && !initialTab ? "providers" : normalizeSectionId(initialTab));
   const [query, setQuery] = useState(initialQuery);
   const [jump, setJump] = useState(initialSetting);
   const [confirmReset, setConfirmReset] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
-  const [wizard, setWizard] = useState<{ agentId?: string } | null>(null);
-  const [focusAgentId, setFocusAgentId] = useState(initialAgentId);
+  const [focusAgentId] = useState(initialAgentId);
   const [showHosts, setShowHosts] = useState(false);
   const [activeHost, setActiveHost] = useState<CustomGitHostConfig["hostId"] | null>(null);
   const [pending, setPending] = useState<string | null>(null);
@@ -120,9 +157,19 @@ function SettingsContent({
   const navRef = useRef<HTMLElement>(null);
   const id = useId();
   const busy = pending !== null;
-  const results = rankSettings(query);
+  const results = rankSettingsV2(query);
   const active = section;
-  const activeMeta = SETTINGS_SECTIONS.find(meta => meta.id === active)!;
+  const activeMeta = SETTINGS_SECTIONS_V2.find(meta => meta.id === active)!;
+  const wireInstances = settings.providerInstances ?? [];
+  const instanceDrafts = wireInstances.map((instance) => wireInstanceToDraft(instance, settings.enabledAgents, providerKindForAgentId));
+
+  // Source control reads Git and GitHub CLI versions from the server's diagnostics.
+  useEffect(() => {
+    if (active !== "source-control" || diagnostics) return;
+    const controller = new AbortController();
+    void api.getDiagnostics(controller.signal).then(setDiagnostics).catch(() => undefined);
+    return () => controller.abort();
+  }, [active, diagnostics]);
 
   useLayoutEffect(() => {
     if (!jump) { if (contentRef.current) contentRef.current.scrollTop = 0; return; }
@@ -165,10 +212,25 @@ function SettingsContent({
     } finally { setPending(null); }
   }
 
-  function setAgentEnabled(agentId: string, enabled: boolean) {
-    const ids = new Set(settings.enabledAgents);
-    if (enabled) ids.add(agentId); else ids.delete(agentId);
-    return onUpdateSettings({ enabledAgents: [...ids] });
+  /** Built-ins keep accent colour and usage access in agentConfigs; cloned instances go through /api/agents/instances. */
+  function createInstance(draft: ProviderInstanceDraft) {
+    return createProviderFromDraft(draft, { settings, saveSettings: save, createInstance: providerInstances?.create });
+  }
+
+  async function updateInstance(id: string, patch: ProviderInstancePatch) {
+    const wire = wireInstances.find((instance) => instance.id === id);
+    if (wire && providerInstances) return providerInstances.update(id, patchToUpdateInstance(patch, wire));
+    // A built-in provider: accent colour and usage access live in its runtime config.
+    const configPatch = {
+      ...(patch.accentColor !== undefined && { accentColor: patch.accentColor }),
+      ...(patch.usageAccess !== undefined && { usageAccess: patch.usageAccess }),
+    };
+    if (patch.enabled !== undefined) {
+      const ids = new Set(settings.enabledAgents);
+      if (patch.enabled) ids.add(id); else ids.delete(id);
+      await save({ enabledAgents: [...ids] });
+    }
+    if (Object.keys(configPatch).length) await save(patchAgentConfig(settings, id, configPatch));
   }
 
   function selectSection(next: SettingsSectionId) {
@@ -187,16 +249,6 @@ function SettingsContent({
     const target = buttons[Math.min(next, buttons.length - 1)];
     target?.focus();
     target?.click();
-  }
-
-  function agentOptions(excludeId?: string, value?: string | null) {
-    return (
-      <>
-        {value && !agents.some(({ id }) => id === value) && <option value={value}>{value}</option>}
-        {agents.filter(({ id }) => id !== excludeId || id === value)
-          .map((agent) => <option key={agent.id} value={agent.id}>{agentDisplayName(settings, agent)}</option>)}
-      </>
-    );
   }
 
   function hostRow(host: GitHostCatalogEntry) {
@@ -262,137 +314,61 @@ function SettingsContent({
               detail="Samler kjørende tråder nederst i sidepanelet over «Ferdig». Skru av for å beholde dem på plass i listen."
               disabled={busy} onChange={(sidebarSeparateWorking) => void save({ sidebarSeparateWorking })} />
           </SettingsCard>
-          <SettingsCard title="Nye tråder">
-            <SettingRow label="Standard tillatelsesnivå"
-              detail="Gjelder nye prosjekter. Hvert prosjekt kan overstyre nivået under Kode › Prosjekter.">
-              <PanelSegments label="Standard tillatelsesnivå" options={PERMISSION_OPTIONS} value={preferences.defaultPermissionMode}
-                disabled={busy} onChange={(defaultPermissionMode) => void save({ defaultPermissionMode })} />
-            </SettingRow>
-            <SwitchRow label="Start nye tråder i planmodus" checked={defaultPlanMode}
-              detail="Agenten legger fram en plan før den endrer filer. Gjelder denne enheten, og kan endres per tråd."
-              onChange={(value) => {
-                try { writeDefaultPlanMode(value); } catch (failure) { setError(actionError(failure)); }
-              }} />
-          </SettingsCard>
-          <SettingsCard title="Varsler og automatikk">
-            <SwitchRow label="Varsel når et svar er ferdig" checked={preferences.notifyOnComplete} disabled={busy}
-              detail="Spiller en rolig lyd, og viser et systemvarsel hvis nettleseren tillater det, når en tråd blir ferdig i bakgrunnen."
-              onChange={(notifyOnComplete) => void (async () => {
-                if (notifyOnComplete) {
-                  await requestNotificationPermission();
-                  playChime();
-                }
-                await save({ notifyOnComplete });
-              })()} />
-            {preferences.notifyOnComplete && (
-              <SettingRow label="Prøv varselet" detail="Spiller av lyden slik den høres når et svar blir ferdig.">
-                <button type="button" className={outlineButtonClass} onClick={() => {
-                  if (!playChime()) setNotice("Nettleseren kan ikke spille av lyd her.");
-                }}><Bell size={14} aria-hidden="true" /> Spill av</button>
-              </SettingRow>
-            )}
-            <NumberPreference label="Automatisk ferdigstilling etter antall dager" detail="Verdien 0 slår av automatisk ferdigstilling."
-              value={settings.sidebarAutoSettleDays ?? 0} max={3650} disabled={busy}
-              onSave={sidebarAutoSettleDays => save({ sidebarAutoSettleDays })} />
-            <SwitchRow label="Ferdigstill tråder automatisk" checked={preferences.autoSettleOnMerge} disabled={busy}
-              detail="Arkiverer tråden når den tilknyttede pull- eller merge-forespørselen er slått sammen."
-              onChange={(autoSettleOnMerge) => void save({ autoSettleOnMerge })} />
-          </SettingsCard>
-        </div>
-      );
-      case "appearance": return <AppearanceSettings settings={settings} busy={busy} save={save} />;
-      case "chat": return (
-        <div className="t3-settings-stack">
-          <SettingsCard>
+          <SettingsCard title="Standardvalg">
             <SettingRow label="Standard tenkeinnsats" detail="Utgangspunktet for nye tråder. Agenter som ikke kan variere innsatsen, ignorerer valget.">
               <PanelSegments label="Standard tenkeinnsats" options={EFFORT_OPTIONS} value={preferences.defaultReasoningEffort}
                 disabled={busy} onChange={(defaultReasoningEffort) => void save({ defaultReasoningEffort })} />
             </SettingRow>
-            <SwitchRow label="Fold arbeidssteg automatisk" checked={preferences.autoFoldWork} disabled={busy}
-              detail="Ferdige svar samler verktøykall og tenkning under «Jobbet i 42 s». Skru av for å vise alt utfoldet."
-              onChange={(autoFoldWork) => void save({ autoFoldWork })} />
-            <SwitchRow label="Enter sender melding" checked={preferences.enterToSend} disabled={busy}
-              detail={preferences.enterToSend ? "Enter sender, og Shift+Enter gir ny linje."
-                : "Ctrl/⌘+Enter sender, og Enter gir ny linje."}
-              onChange={(enterToSend) => void save({ enterToSend })} />
-            <SwitchRow label="Vis tokenantall" detail="Vis samlet tokenbruk i tråden." checked={settings.showTokenCounts ?? false}
-              disabled={busy} onChange={showTokenCounts => void save({ showTokenCounts })} />
-            <ConfigInput label="Tittelinstruksjoner" value={settings.threadTitleInstructions ?? ""} disabled={busy}
-              detail="Bruk {title} for den foreslåtte tittelen og {project} for prosjektnavnet." placeholder="{project} · {title}"
-              onSave={threadTitleInstructions => save({ threadTitleInstructions })} />
-            <NumberPreference label="Automatisk komprimering" detail="Minutter uten aktivitet før eldre samtalekontekst forkortes. Verdien 0 slår av funksjonen."
-              value={settings.idleCompactionMinutes ?? 0} max={10_080} disabled={busy}
-              onSave={idleCompactionMinutes => save({ idleCompactionMinutes })} />
+            <p className="t3-muted text-xs">Varsler og sending ligger under Chat. Tillatelser, modeller og automatisk avslutning ligger under Tråder.</p>
           </SettingsCard>
         </div>
       );
-      case "shortcuts": return <KeybindingsSettings overrides={settings.keybindings} busy={busy} save={save} />;
-      case "diffs": return <SettingsCard title="Diff og gjennomgang">
-        <SettingRow label="Diffvisning">
-          <PanelSegments label="Diffvisning" value={settings.diffLayout ?? "stacked"} disabled={busy}
-            options={[["stacked", "Samlet"], ["split", "Side om side"]]} onChange={diffLayout => void save({ diffLayout })} />
-        </SettingRow>
-        <SwitchRow label="Linjebryting" detail="Vis hele linjen uten vannrett rulling." checked={settings.diffWordWrap ?? false}
-          disabled={busy} onChange={diffWordWrap => void save({ diffWordWrap })} />
-        <SwitchRow label="Skjul testfiler" detail="Skjul vanlige testfiler fra listen over endringer." checked={settings.diffHideTestFiles ?? false}
-          disabled={busy} onChange={diffHideTestFiles => void save({ diffHideTestFiles })} />
-      </SettingsCard>;
+      case "appearance": return (
+        <AppearanceSettingsV2 settings={settings} busy={busy} save={save} extra={settings as unknown as Record<string, unknown>}
+          onUpdateExtra={(patch) => save(appearanceExtraSettingsPatch(patch as Record<string, unknown>))} />
+      );
+      case "chat": return <ChatSettingsV2 settings={settings} busy={busy} save={save} />;
+      case "shortcuts": return <KeybindingsSettingsV2 overrides={settings.keybindings} busy={busy} save={save} />;
+      case "diffs": return <DiffsSettingsV2 settings={settings} busy={busy} save={save} />;
       case "tools": return <ToolsSettings projects={projects ?? []} disabledSkills={settings.disabledSkills ?? []} />;
       case "archive": return <ArchiveSettings projects={projects ?? []} threads={threads ?? []}
         timestampFormat={settings.timestampFormat} onDataChanged={onDataChanged} />;
-      case "diagnostics": return <DiagnosticsSettings />;
-      case "labs": return <SettingsCard title="Eksperimenter">
-        <SwitchRow label="Tråddetaljer" detail="Vis sjekkpunkter, underagenter og tokenbruk for den aktive tråden."
-          checked={settings.labs?.threadDetails ?? false} disabled={busy}
-          onChange={threadDetails => void save({ labs: { ...settings.labs, threadDetails } })} />
-      </SettingsCard>;
+      case "labs": return <LabsSettingsV2 settings={settings} busy={busy} save={save} />;
+      case "scheduled": return (
+        <ScheduledTasksSettingsV2 settings={settings} busy={busy} save={save} projects={projects?.filter(({ archived }) => !archived)}
+          onRunTask={onRunScheduledTask} />
+      );
+      case "maintenance": return (
+        <MaintenanceSettingsV2 settings={settings} busy={busy} save={save} onRunCleanup={onRunCleanup}
+          projects={projects} threads={threads} onDataChanged={onDataChanged} />
+      );
       case "providers": return (
-        <ProvidersSection key={focusAgentId ?? ""} settings={settings} agents={agents} busy={busy} initialAgentId={focusAgentId}
-          save={save} run={run}
-          onProbeAgent={onProbeAgent} onAutoDetect={onAutoDetect} onAddProvider={() => setWizard({})}
-          onOpenSetupWizard={(agentId) => setWizard({ agentId })} renderAgentIcon={renderAgentIcon} />
+        <ProvidersSettingsV2 key={focusAgentId ?? ""} settings={settings} agents={agents} busy={busy} initialInstanceId={focusAgentId} initialAuthSession={initialAuthSession}
+          instances={instanceDrafts} builtinMeta={builtinProviderMeta(agents, settings.agentConfigs)}
+          save={save} run={run} onProbeAgent={onProbeAgent} onAutoDetect={onAutoDetect}
+          onCreateInstance={providerInstances ? (draft) => createInstance(draft) : undefined}
+          onUpdateInstance={(id, patch) => updateInstance(id, patch)}
+          onRemoveInstance={providerInstances ? (id) => providerInstances.remove(id) : undefined}
+          onLogout={providerInstances ? (id) => providerInstances.logout(id) : undefined}
+          renderAgentIcon={renderAgentIcon} />
       );
       case "threads": return (
         <div className="t3-settings-stack">
-          <SettingsCard>
-            <SettingRow label="Standardagent" htmlFor={`${id}-default-agent`}
-              detail="Brukes i nye tråder når prosjektet ikke har valgt en egen agent.">
-              <select id={`${id}-default-agent`} className={selectClass} value={settings.defaultAgentId} disabled={busy}
-                onChange={(event) => void save({ defaultAgentId: event.target.value })}>
-                {agentOptions(undefined, settings.defaultAgentId || null)}
-              </select>
-            </SettingRow>
-            <SettingRow label="Reserveagent" htmlFor={`${id}-fallback`}
-              detail="Tar over når standardagenten når kvotegrensen eller feiler. Gjelder alle prosjekter uten egen reserve.">
-              <select id={`${id}-fallback`} className={selectClass} value={settings.fallbackAgentId ?? ""} disabled={busy}
-                onChange={(event) => void save({ fallbackAgentId: event.target.value || null })}>
-                <option value="">Ingen</option>
-                {agentOptions(settings.defaultAgentId, settings.fallbackAgentId)}
-              </select>
-            </SettingRow>
-          </SettingsCard>
-          <ThreadPreferences settings={settings} busy={busy} save={save} />
+          <ThreadsSettingsV2 settings={settings} agents={agents} projects={projects} busy={busy} save={save}
+            renderAgentIcon={renderAgentIcon} onOpenProjectSettings={onOpenProjectSettings} />
         </div>
       );
       case "projects": return (
-        <ProjectsSection projects={projects} threads={threads} defaultPermissionMode={preferences.defaultPermissionMode}
-          onUpdateProject={onUpdateProject} onOpenProjectSettings={onOpenProjectSettings} reportError={setError} />
+        <ProjectsSettingsV2 projects={projects} threads={threads} agents={agents} settings={settings} save={save} busy={busy}
+          onAddProject={onCreateProject} onUpdateProject={onUpdateProject} onDeleteProject={onDeleteProject}
+          onOpenProjectSettings={onOpenProjectSettings} reportError={setError} renderAgentIcon={renderAgentIcon} />
       );
       case "source-control": return (
         <div className="t3-settings-stack">
-          <SettingsCard>
-            <SettingRow label="Standard editor" detail="Brukes av «Åpne i editor» i arbeidsområdet.">
-              <EditorBrandIcon editor={preferences.defaultEditor} />
-              <select aria-label="Standard editor" value={preferences.defaultEditor} disabled={busy} className={selectClass}
-                onChange={event => void save({ defaultEditor: event.target.value as EditorId })}>
-                {EDITOR_OPTIONS.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-              </select>
-            </SettingRow>
-            <SettingRow label="Standard flettemetode">
-              <PanelSegments label="Standard flettemetode" value={settings.mergeMethod ?? "merge"} disabled={busy}
-                options={[["merge", "Flett"], ["squash", "Slå sammen commits"], ["rebase", "Rebase"]]} onChange={mergeMethod => void save({ mergeMethod })} />
-            </SettingRow>
-          </SettingsCard>
+          <SourceControlSettingsV2 settings={settings as SourceControlSettings} onSave={save} busy={busy} agents={agents}
+            projects={(projects ?? []).filter(({ archived }) => !archived).map(({ id, name }) => ({ id, name }))}
+            diagnostics={diagnostics} onRescan={async () => setDiagnostics(await api.getDiagnostics())}
+            secrets={settings.secretMetadata} onSaveSecret={onSaveSecret} onDeleteSecret={onDeleteSecret} />
           <SettingsCard title="Git-leverandører">
             <p className="t3-muted">Agentic Code kjenner igjen disse vertene og lenker til gjennomganger. Legg til egne instanser for selvhostede tjenester.</p>
             <ul className={`${cardClass} divide-y divide-border`}>{gitHosts.filter(({ tier }) => tier === "primary").map(hostRow)}</ul>
@@ -411,22 +387,7 @@ function SettingsContent({
           </SettingsCard>
         </div>
       );
-      case "worktrees": return <div className="t3-settings-stack">
-        <WorktreesSection preferences={preferences} save={save} />
-        <SettingsCard title="Opprettelse og opprydding">
-          <ConfigInput label="Mal for grennavn" detail="Bruk {prefix}, {title} og {id} i malen." value={settings.branchNamingTemplate ?? ""}
-            placeholder="{prefix}{title}-{id}" disabled={busy}
-            onSave={branchNamingTemplate => save({ branchNamingTemplate })} />
-          <SwitchRow label="Automatisk opprydding" detail="Fjern ubrukte, rene arbeidstrær når siste tilknyttede tråd slettes."
-            checked={settings.worktreeAutoPrune ?? false} disabled={busy} onChange={worktreeAutoPrune => void save({ worktreeAutoPrune })} />
-          <SettingRow label="Oppsettsskript" detail="Kjøres i mappen når et nytt arbeidstre opprettes." stacked>
-            <textarea key={settings.worktreeSetupScript} className={`${inputClass} min-h-24 w-full font-mono`} aria-label="Oppsettsskript"
-              defaultValue={settings.worktreeSetupScript} disabled={busy}
-              onBlur={event => { if (event.target.value !== (settings.worktreeSetupScript ?? "")) void save({ worktreeSetupScript: event.target.value }); }} />
-          </SettingRow>
-        </SettingsCard>
-      </div>;
-      case "storage": return <StorageSection settings={settings} projects={projects} threads={threads} onDataChanged={onDataChanged} />;
+      case "worktrees": return <WorktreesSettingsV2 settings={settings} save={save} busy={busy} />;
       case "about": return (
         <AboutSection appVersion={appVersion} agents={agents} busy={busy} onAutoDetect={onAutoDetect} run={run}
           renderAgentIcon={renderAgentIcon} />
@@ -480,7 +441,7 @@ function SettingsContent({
             {!results.length && <li className="t3-muted t3-settings-empty" role="status">Ingen treff for «{query.trim()}».</li>}
           </ul> : SETTINGS_GROUPS.map(group => <div key={group} role="group" aria-labelledby={`${id}-group-${group}`} className="t3-settings-group">
             <p id={`${id}-group-${group}`} className="t3-settings-group-label">{group}</p>
-            <ul>{SETTINGS_SECTIONS.filter(meta => meta.group === group).map(meta => {
+            <ul>{SETTINGS_SECTIONS_V2.filter(meta => meta.group === group).map(meta => {
               const Icon = SECTION_ICONS[meta.id];
               return <li key={meta.id}>
                 <button type="button" className="t3-settings-tab" data-settings-nav="" aria-current={meta.id === active ? "page" : undefined}
@@ -509,11 +470,11 @@ function SettingsContent({
         </div>
         {confirmReset && <ModalFrame title="Tilbakestill innstillinger?" onClose={() => setConfirmReset(false)} widthClass="max-w-md">
           <div className="grid gap-3 p-5">
-            <p>Gjenopprett standardvalg for appen, utseende, chat, Git og tastatursnarveier.</p>
+            <p>Gjenopprett standardvalg for appen, utseende, chat, Git og tastatursnarveier. Egendefinerte temaer og planlagte oppgaver fjernes.</p>
             <div className="t3-panel-actions">
               <button className={buttonClass} onClick={() => setConfirmReset(false)}>Avbryt</button>
               <button className={primaryButtonClass} disabled={busy} onClick={() => void save({
-                ...PREFERENCE_DEFAULTS, ...APPEARANCE_DEFAULTS, composerStyle: "roomy", sidebarGroupByProject: false,
+                ...PREFERENCE_DEFAULTS, ...APPEARANCE_DEFAULTS, ...SETTINGS_V2_DEFAULTS, composerStyle: "roomy", sidebarGroupByProject: true,
                 sidebarSeparateWorking: true, sidebarAutoSettleDays: 0, showTokenCounts: false,
                 threadTitleInstructions: "", idleCompactionMinutes: 0, diffLayout: "stacked", diffWordWrap: false,
                 diffHideTestFiles: false, keybindings: {}, snoozePresets: [60, 240, 1440],
@@ -522,33 +483,9 @@ function SettingsContent({
             </div>
           </div>
         </ModalFrame>}
-        {wizard && <SetupWizard agents={agents} settings={settings} focusedAgentId={wizard.agentId}
-          enabledAgentIds={settings.enabledAgents} fallbackAgentId={settings.fallbackAgentId}
-          onClose={() => setWizard(null)} onAutoDetect={onAutoDetect} onProbeAgent={onProbeAgent}
-          onToggleAgent={setAgentEnabled} onUpdateSettings={onUpdateSettings}
-          onStart={(agentId) => {
-            setFocusAgentId(agentId);
-            setQuery("");
-            setSection("providers");
-            setWizard(null);
-          }} renderAgentIcon={renderAgentIcon} />}
       </div>
     </SettingsSearchContext.Provider>
   );
-}
-
-function NumberPreference({ label, detail, value, max, disabled, onSave }: {
-  label: string; detail: string; value: number; max: number; disabled: boolean; onSave: (value: number) => Promise<boolean>;
-}) {
-  const id = useId();
-  return <SettingRow label={label} detail={detail} htmlFor={id}>
-    <input id={id} key={value} className={`${inputClass} w-24`} type="number" min={0} max={max} step={1} defaultValue={value} disabled={disabled}
-      onBlur={event => {
-        const input = event.currentTarget;
-        const next = input.valueAsNumber;
-        if (input.validity.valid && Number.isInteger(next) && next !== value) void onSave(next);
-      }} onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
-  </SettingRow>;
 }
 
 function GitHostForm({ id, hostId, existing, busy, onAdd, onCancel }: {

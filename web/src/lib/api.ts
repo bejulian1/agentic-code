@@ -6,6 +6,8 @@ import type {
   CommitRequest, CommitResult, CreateProject, CreateThread, GitDiff, GitStatusSummary,
   HealthResponse, LinkReviewRequest, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt,
   UpdateProject, UpdateThread, UsageSummary, WsClientMessage, WsServerEvent,
+  CreateProviderInstance, FileWriteRequest, FileWriteResult, GitHubIssueDetail, GitHubPullRequestDetail, MaintenanceRun,
+  ProviderInstanceConfig, QueuedTurnItem, SidebarDiffStats, TurnDeliveryResult, UpdateProviderInstance,
 } from "../../../shared/protocol.ts";
 import type {
   AuthCodeResponse, AuthStartResponse, AuthStatusResponse, ExtendedSettings, SettingsPatch, StorageStats,
@@ -14,14 +16,44 @@ import type {
 export class ApiRequestError extends Error {
   readonly status: number;
   readonly code: string;
+  /** Extra fields the server sent next to `error`, such as the current `mtimeMs` on a file conflict. */
+  readonly details: Record<string, unknown>;
 
-  constructor(status: number, error?: ApiError["error"]) {
+  constructor(status: number, error?: ApiError["error"], details: Record<string, unknown> = {}) {
     super(error?.message ?? `Forespørselen mislyktes (${status}).`);
     this.name = "ApiRequestError";
     this.status = status;
     this.code = error?.code ?? "request_failed";
+    this.details = details;
   }
 }
+
+/** A file save the server refused because the file changed on disk since it was read. */
+export function isFileConflict(error: unknown): error is ApiRequestError & { details: { mtimeMs?: number } } {
+  return error instanceof ApiRequestError && error.status === 409;
+}
+
+/** How a message reaches a thread: a new turn, the queue behind the running turn, or steering the running turn. */
+export type TurnDelivery = NonNullable<StartTurnRequest["delivery"]>;
+
+export function isQueuedDelivery(result: TurnDeliveryResult): result is { queued: QueuedTurnItem } {
+  return !!result && typeof result === "object" && "queued" in result;
+}
+
+/** Merge methods the in-app merge accepts. */
+export type MergeMethod = "merge" | "squash" | "rebase";
+
+export interface MergePullRequestRequest {
+  /** The 40-character `headRefOid` the user reviewed; the server refuses the merge when the branch moved. */
+  expectedHeadOid: string;
+  method?: MergeMethod;
+  deleteBranch?: boolean;
+}
+
+export interface MergePullRequestResult { merged: boolean; number: number; method: MergeMethod }
+export interface RerunChecksResult { ok: boolean; rerunIds: number[] }
+
+const HEAD_OID = /^[a-f0-9]{40}$/i;
 
 /** True when the server is older than the endpoint, so the UI can explain instead of failing. */
 export function isUnsupportedEndpoint(error: unknown) {
@@ -56,8 +88,9 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     if (!response.ok) {
-      const failure = await response.json().catch(() => null) as ApiError | null;
-      throw new ApiRequestError(response.status, failure?.error);
+      const failure = await response.json().catch(() => null) as (ApiError & Record<string, unknown>) | null;
+      const { error, ...details } = failure ?? {};
+      throw new ApiRequestError(response.status, error as ApiError["error"] | undefined, details);
     }
     if (response.status === 204) return undefined as T;
     return response.json() as Promise<T>;
@@ -75,6 +108,13 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     updateSettings: (patch: SettingsPatch) => request<AppSettings & ExtendedSettings>("/settings", "PATCH", patch),
     getDiagnostics: (signal?: AbortSignal) => request<Diagnostics>("/diagnostics", "GET", undefined, signal),
     listSecrets: () => request<Record<string, SecretMetadata>>("/secrets"),
+    /** Stores a write-only secret such as `git.github.com.token` or `linear.apiKey`; only metadata comes back. */
+    setSecret: (key: string, value: string) => request<SecretMetadata>(`/secrets/${segment(key)}`, "PUT", { value }),
+    runMaintenanceCleanup: () => request<MaintenanceRun>("/maintenance/cleanup", "POST"),
+    createProviderInstance: (input: CreateProviderInstance) => request<ProviderInstanceConfig>("/agents/instances", "POST", input),
+    updateProviderInstance: (id: string, patch: UpdateProviderInstance) =>
+      request<ProviderInstanceConfig>(`/agents/instances/${segment(id)}`, "PATCH", patch),
+    deleteProviderInstance: (id: string) => request<void>(`/agents/instances/${segment(id)}`, "DELETE"),
     listMcpServers: (projectId?: string, signal?: AbortSignal) => request<McpServerConfig[]>(`/mcp-servers${query("projectId", projectId)}`, "GET", undefined, signal),
     addMcpServer: (input: McpServerInput) => request<McpServerConfig>("/mcp-servers", "POST", input),
     updateMcpServer: (id: string, input: McpServerPatch) => request<McpServerConfig>(`/mcp-servers/${segment(id)}`, "PATCH", input),
@@ -133,6 +173,8 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     getGitStatus: (id: string, threadId?: string, signal?: AbortSignal) =>
       request<GitStatusSummary>(git(id, "status", threadId), "GET", undefined, signal),
     getGitDiff: (id: string, threadId?: string, signal?: AbortSignal) => request<GitDiff>(git(id, "diff", threadId), "GET", undefined, signal),
+    /** Change counts for every project root and thread workspace, keyed by project or thread ID. */
+    getDiffStats: (signal?: AbortSignal) => request<SidebarDiffStats>("/projects/diff-stats", "GET", undefined, signal),
     commit: (id: string, input: CommitRequest, threadId?: string) =>
       request<CommitResult>(git(id, "commit", threadId), "POST", input),
     listThreads: (projectId?: string) => request<Thread[]>(`/threads${query("projectId", projectId)}`),
@@ -173,12 +215,43 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     listPullRequests: (id: string, threadId?: string, signal?: AbortSignal) => request<GitHubList>(git(id, "prs", threadId), "GET", undefined, signal),
     listIssues: (id: string, threadId?: string, signal?: AbortSignal) => request<GitHubList>(git(id, "issues", threadId), "GET", undefined, signal),
     removeWorktree: (id: string, input: GitWorktreeRemoveRequest) => request<void>(git(id, "worktree"), "DELETE", input),
+    getPullRequestDetail: (id: string, number: number, threadId?: string, signal?: AbortSignal) =>
+      request<GitHubPullRequestDetail>(git(id, `prs/${segment(String(number))}`, threadId), "GET", undefined, signal),
+    getIssueDetail: (id: string, number: number, threadId?: string, signal?: AbortSignal) =>
+      request<GitHubIssueDetail>(git(id, `issues/${segment(String(number))}`, threadId), "GET", undefined, signal),
+    /** Merges only when the PR head still equals `expectedHeadOid`; 202 with `merged: false` means GitHub queued it. */
+    mergePullRequest: (id: string, number: number, input: MergePullRequestRequest, threadId?: string) => {
+      if (!HEAD_OID.test(input.expectedHeadOid)) return Promise.reject(new ApiRequestError(400, {
+        code: "invalid_head", message: "Oppgi den gjennomgåtte commit-ID-en (40 tegn).",
+      }));
+      return request<MergePullRequestResult>(git(id, `prs/${segment(String(number))}/merge`, threadId), "POST", input);
+    },
+    rerunPullRequestChecks: (id: string, number: number, threadId?: string) =>
+      request<RerunChecksResult>(git(id, `prs/${segment(String(number))}/checks/rerun`, threadId), "POST"),
+    /** Reads a file for the editor (larger limit than the preview). */
+    readProjectFile: (id: string, path: string, threadId?: string, signal?: AbortSignal) =>
+      request<WorkspaceFile>(`${project(id)}/files/content?${new URLSearchParams({ path, ...(threadId && { threadId }) })}`, "GET", undefined, signal),
+    /**
+     * Saves a file from the editor. Pass the `mtimeMs` and `size` you read so the server can refuse (409) when the
+     * file changed on disk in the meantime; `isFileConflict` recognises that error and `details.mtimeMs` has the new time.
+     */
+    writeProjectFile: (id: string, input: FileWriteRequest) =>
+      request<FileWriteResult>(`${project(id)}/files/content`, "PUT", input),
     createPullRequest: (id: string, input: GitPullRequestInput, threadId?: string) =>
       request<{ url: string }>(git(id, "pr", threadId), "POST", input),
     getTimeline: (id: string, signal?: AbortSignal) =>
       request<TimelineItem[]>(`${thread(id)}/timeline`, "GET", undefined, signal),
+    /** `delivery: "queue"` or `"steer"` while a turn runs returns `{ queued }` instead of a receipt. */
     startTurn: (id: string, input: StartTurnRequest) =>
-      request<TurnReceipt>(`${thread(id)}/turns`, "POST", input),
+      request<TurnDeliveryResult>(`${thread(id)}/turns`, "POST", input),
+    listThreadQueue: (id: string, signal?: AbortSignal) => request<QueuedTurnItem[]>(`${thread(id)}/queue`, "GET", undefined, signal),
+    updateQueuedTurn: (id: string, itemId: string, text: string) =>
+      request<QueuedTurnItem[]>(`${thread(id)}/queue/${segment(itemId)}`, "PATCH", { text }),
+    deleteQueuedTurn: (id: string, itemId: string) => request<void>(`${thread(id)}/queue/${segment(itemId)}`, "DELETE"),
+    /** Sends a queued message into the running turn right away. */
+    steerQueuedTurn: (id: string, itemId: string) => request<TurnReceipt>(`${thread(id)}/queue/${segment(itemId)}/steer`, "POST"),
+    /** Pauses the queue and interrupts the active turn, including its subagents. */
+    stopThread: (id: string) => request<void>(`${thread(id)}/stop`, "POST"),
     cancelTurn: (id: string, input: CancelRequest) => request<void>(`${thread(id)}/cancel`, "POST", input),
     respondToApproval: (id: string, approvalId: string, input: ApprovalResponse) =>
       request<void>(`${thread(id)}/approvals/${segment(approvalId)}`, "POST", input),
