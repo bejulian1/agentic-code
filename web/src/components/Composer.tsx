@@ -1,17 +1,18 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import {
   ArrowUp, Bot, Check, ChevronUp, CornerDownRight, File as FileIcon, Folder, ListPlus, LoaderCircle, Lock,
-  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Target, Terminal, X,
+  Paperclip, Pencil, Plug, Quote, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Target, Terminal, X,
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
 import {
-  applySuggestion, attachmentProblem, classifyAttachmentBytes, filterFolderUploadFiles, findTrigger,
+  addCitation, applySuggestion, attachmentProblem, formatMessageWithCitations, classifyAttachmentBytes, filterFolderUploadFiles, findTrigger,
   insertPromptMention, MAX_ATTACHMENTS, mentionFor, pasteAsText, rankByQuery, slashMenuItems,
   unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
 import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
-import { COMPOSER_SUBMIT_EVENT, composerEnterAction, followUpSend, planComposerCommand, planSubmittedCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
+import { activeMcpServerNames, MCP_SERVERS_CHANGED_EVENT, mcpStatus } from "../lib/mcp-status.ts";
+import { COMPOSER_CITE_EVENT, COMPOSER_SUBMIT_EVENT, composerEnterAction, followUpSend, planComposerCommand, planSubmittedCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
 import { AttachmentMenu } from "./AttachmentMenu.tsx";
 import { QueueSteerBar } from "./QueueSteerBar.tsx";
 import { useWorkspaceProbe, WorkspaceMissingCard } from "./WorkspaceMissingCard.tsx";
@@ -343,6 +344,8 @@ interface ComposerProps {
   onSlashCommand?: (id: SlashCommandIdV2) => void;
   /** «Endre prosjektmappe» on the «Arbeidsmappen mangler» card. */
   onChangeProjectFolder?: () => void;
+  /** The «MCP · N» pill opens Settings › Verktøy og MCP. */
+  onOpenMcpSettings?: () => void;
 }
 
 /** How many project files the `@` menu shows before anything is typed. */
@@ -381,7 +384,9 @@ function EffortBars({ effort }: { effort: ReasoningEffort }) {
 
 const MAC = typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
 
-export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand, onChangeProjectFolder }: ComposerProps) {
+export function Composer({
+  className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand, onChangeProjectFolder, onOpenMcpSettings,
+}: ComposerProps) {
   const {
     client, agentId, modelId, agents, settings, preferences, project, thread, draftText, setDraftText,
     planMode, permissionMode, reasoningEffort, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
@@ -402,6 +407,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   // Queued attachments live per draft or thread (like the draft text), so switching threads or a failed send
   // that created a thread from a draft never drops them.
   const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, PendingAttachment[]>>({});
+  // «Siter» citations from the timeline, per draft or thread like the attachments.
+  const [citationsByKey, setCitationsByKey] = useState<Record<string, string[]>>({});
+  const [mcp, setMcp] = useState<{ projectId: string; names: string[] } | null>(null);
+  const [mcpRevision, setMcpRevision] = useState(0);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const suggestId = useId();
@@ -432,13 +441,21 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       const { [key]: _removed, ...rest } = all;
       return next.length ? { ...rest, [key]: next } : rest;
     });
+  const citations = citationsByKey[attachmentKey] ?? [];
+  const updateCitations = (key: string, update: (current: string[]) => string[]) =>
+    setCitationsByKey((all) => {
+      const next = update(all[key] ?? []);
+      const { [key]: _removed, ...rest } = all;
+      return next.length ? { ...rest, [key]: next } : rest;
+    });
   const ready = attachments;
+  const mcpPill = project && mcp?.projectId === project.id ? mcpStatus(mcp.names, permissionMode, planMode) : null;
   // While a turn runs, a message goes into the queue or steers the turn («Oppfølgingsatferd» under Chat).
   const followUp = running && !!thread && !pendingApproval;
   const followUpMode = settings.followUpBehavior ?? "steer";
   const invertKeys = enterToSend ? (MAC ? "⌘+Enter" : "Ctrl+Enter") : (MAC ? "⌘+Shift+Enter" : "Ctrl+Shift+Enter");
   const followUpButton = followUpSend(followUpMode, false);
-  const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
+  const canSend = Boolean((draftText.trim() || ready.length || citations.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
   const showProjectHint = needsProject && !project;
   const trigger$ = findTrigger(draftText, caret);
   const triggerOpen = trigger$ && trigger$.start !== dismissed ? trigger$ : null;
@@ -486,6 +503,33 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   useEffect(() => { setAttachmentError(null); }, [attachmentKey]);
 
   useEffect(() => { if (project) setNeedsProject(false); }, [project?.id]);
+
+  // «MCP · N»: enabled custom servers for this project, refreshed after changes in Verktøy og MCP.
+  useEffect(() => {
+    const refresh = () => setMcpRevision((value) => value + 1);
+    window.addEventListener(MCP_SERVERS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(MCP_SERVERS_CHANGED_EVENT, refresh);
+  }, []);
+  useEffect(() => {
+    if (!project) return;
+    const controller = new AbortController();
+    void client.listMcpServers(project.id, controller.signal)
+      .then((servers) => setMcp({ projectId: project.id, names: activeMcpServerNames(servers, project.id) }))
+      .catch(() => { if (!controller.signal.aborted) setMcp(null); });
+    return () => controller.abort();
+  }, [client, project?.id, mcpRevision]);
+
+  // «Siter» in the timeline: add the selected text as a citation to the current draft and focus the field.
+  const citeRef = useRef<(text: string) => void>(() => {});
+  citeRef.current = (text) => {
+    updateCitations(attachmentKey, (current) => addCitation(current, text));
+    editor.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    const onCite = (event: Event) => citeRef.current((event as CustomEvent<{ text?: string }>).detail?.text ?? "");
+    window.addEventListener(COMPOSER_CITE_EVENT, onCite);
+    return () => window.removeEventListener(COMPOSER_CITE_EVENT, onCite);
+  }, []);
 
   useLayoutEffect(() => {
     const node = editor.current;
@@ -617,20 +661,28 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     // While the agent works the message steers the turn or waits in the queue («Oppfølging»; the modifier flips it).
     const delivery = followUp ? followUpSend(followUpMode, invert).delivery : undefined;
     const queued = ready;
-    if (!queued.length) { void send(undefined, false, delivery).catch(reportError); return; }
+    // Citations go first as Markdown blockquotes; the user's own text follows after an empty line.
+    const quoted = citations;
+    const text = quoted.length ? formatMessageWithCitations(quoted, draftText) : undefined;
+    if (!queued.length && !quoted.length) { void send(undefined, false, delivery).catch(reportError); return; }
     const origin = attachmentKey;
     const keys = new Set(queued.map((entry) => entry.key));
     let target = origin;
     let started = false;
     void send(async (threadId) => {
-      // A draft that just became a thread hands its attachments to that thread, so a failure keeps them there.
+      // A draft that just became a thread hands its attachments and citations to that thread, so a failure keeps them there.
       const destination = `thread/${threadId}`;
       if (destination !== origin) {
         const moving = queued;
-        setAttachmentsByKey((all) => {
+        if (moving.length) setAttachmentsByKey((all) => {
           const { [origin]: left = [], ...rest } = all;
           const stay = left.filter((entry) => !keys.has(entry.key));
           return { ...rest, ...(stay.length && { [origin]: stay }), [destination]: [...(all[destination] ?? []), ...moving] };
+        });
+        if (quoted.length) setCitationsByKey((all) => {
+          const { [origin]: left = [], ...rest } = all;
+          const stay = left.filter((citation) => !quoted.includes(citation));
+          return { ...rest, ...(stay.length && { [origin]: stay }), [destination]: quoted.reduce(addCitation, all[destination] ?? []) };
         });
         target = destination;
       }
@@ -646,8 +698,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
       started = true;
       return ids;
-    }, true, delivery).then(() => {
+    }, queued.length > 0, delivery, text).then((id) => {
       if (started) updateAttachments(target, (current) => current.filter((entry) => !keys.has(entry.key)));
+      // Sent: the citations are part of the message now. A failed send keeps them, like attachments.
+      if (id && quoted.length) updateCitations(target, (current) => current.filter((citation) => !quoted.includes(citation)));
     }, reportError);
   }
 
@@ -844,7 +898,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           event.preventDefault();
           void attachFiles(event.dataTransfer.files);
         }}>
-        {attachments.length > 0 && <ul className="t3-attachments px-3 pt-2.5" aria-label="Vedlegg">
+        {citations.length > 0 && <ul className="t3-citations px-3 pt-2.5" aria-label="Sitater">
+          {citations.map((citation) => <li key={citation} className="t3-citation" title={citation}>
+            <Quote size={13} aria-hidden="true" className="t3-citation-icon" />
+            <p className="t3-citation-text">{citation}</p>
+            <button type="button" aria-label="Fjern sitat"
+              onClick={() => updateCitations(attachmentKey, (current) => current.filter((item) => item !== citation))}>
+              <X size={12} aria-hidden="true" /></button>
+          </li>)}
+        </ul>}
+        {attachments.length > 0 && <ul className={`t3-attachments px-3 ${citations.length ? "pt-1" : "pt-2.5"}`} aria-label="Vedlegg">
           {attachments.map((entry) => <li key={entry.key} className="t3-attachment-chip"
             title={`${entry.file.name} · ${formatBytes(entry.file.size)}`}>
             <Paperclip size={12} aria-hidden="true" className="shrink-0" />
@@ -898,6 +961,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
               <Paperclip size={16} aria-hidden="true" />
             </button>
           </span>
+          {mcpPill && <button type="button" className={`${stripButton} t3-mcp-pill`} data-paused={mcpPill.paused || undefined}
+            title={mcpPill.title} aria-label={mcpPill.title} onClick={onOpenMcpSettings}>
+            <Plug size={12} aria-hidden="true" />{mcpPill.label}
+          </button>}
           <div className="ml-auto flex min-w-0 items-center gap-1">
             {!enterToSend && <span id={sendHintId} className="hidden shrink-0 text-[0.6875rem] text-faint @md:inline" title="Endres under Innstillinger › Chat">
               <kbd className="font-sans">Ctrl/⌘+Enter</kbd> sender

@@ -128,3 +128,10 @@ export function composerEnterAction(
 
 /** Window event the app dispatches for «Styr/kø motsatt» on a non-Enter chord; the composer submits inverted. */
 export const COMPOSER_SUBMIT_EVENT = "agentic:composer-submit";
+
+/** Window event the timeline's «Siter» button dispatches; the composer adds `detail.text` as a pending citation. */
+export const COMPOSER_CITE_EVENT = "agentic:composer-cite";
+
+export function requestCitation(text: string, target: Pick<EventTarget, "dispatchEvent"> = window) {
+  target.dispatchEvent(new CustomEvent<{ text: string }>(COMPOSER_CITE_EVENT, { detail: { text } }));
+}

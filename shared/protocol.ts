@@ -33,7 +33,7 @@
  * POST    /mcp-servers                              McpServerInput → McpServerConfig (201)
  * PATCH   /mcp-servers/:id                          McpServerPatch → McpServerConfig
  * DELETE  /mcp-servers/:id                          — → void (204)
- * POST    /mcp-servers/:id/test                     — → { ok, status?, message }
+ * POST    /mcp-servers/:id/test                     — → McpServerTestResult
  * GET     /skills?projectId=…                        — → Skill[]
  * PATCH   /skills/disabled                         { disabledSkills } → { disabledSkills }
  * GET     /diagnostics                              — → Diagnostics
@@ -690,6 +690,21 @@ export interface McpServerConfig extends Omit<McpServerInput, "headers" | "env" 
   enabled: boolean;
   createdAt: number;
   updatedAt: number;
+}
+/** One tool a server reported through `tools/list` during «Test». */
+export interface McpToolInfo { name: string; description?: string }
+/**
+ * Result of `POST /mcp-servers/:id/test`. `ok` and `message` are always present; the rest is filled in when the
+ * server completed a real MCP `initialize` + `tools/list` handshake (or `warning` when it only answered over HTTP).
+ */
+export interface McpServerTestResult {
+  ok: boolean;
+  status?: number;
+  message: string;
+  serverName?: string;
+  serverVersion?: string;
+  tools?: McpToolInfo[];
+  warning?: string;
 }
 export interface Skill { id: string; path: string; scope: "project" | "global"; name: string; description: string; enabled: boolean }
 export interface GitBranches {

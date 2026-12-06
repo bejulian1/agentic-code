@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
+import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
-import type { McpServerConfig, McpServerPatch } from "../../shared/protocol.ts";
+import type { McpServerConfig, McpServerPatch, McpServerTestResult } from "../../shared/protocol.ts";
 import { findCommands } from "./agents/runtime.ts";
 import type { AcpMcpServer } from "./acp-client.ts";
+import { probeHttp, probeStdio } from "./mcp-probe.ts";
 import { secretMetadata, type Secrets } from "./secrets.ts";
 import { AppError } from "./store-types.ts";
 
@@ -140,23 +142,20 @@ export class McpServers {
     return cwd && !isAbsolute(command) && !command.startsWith("~/") && /[\\/]/.test(command) ? resolve(cwd, command) : command;
   }
 
-  async test(id: string, projectPath: (id: string) => string) {
+  /** «Test»: a real MCP `initialize` + `tools/list` handshake (see mcp-probe.ts), never echoing secret values. */
+  async test(id: string, projectPath: (id: string) => string): Promise<McpServerTestResult> {
     const record = this.read(id);
     if (record.transport === "stdio") {
-      const env = { ...process.env, ...Object.fromEntries(this.values(record, "env").map(({ name, value }) => [name, value])) };
-      const command = this.command(record, record.projectId ? projectPath(record.projectId) : undefined);
-      const ok = (await findCommands([command], env)).length > 0;
-      return { ok, message: ok ? "Fant den kjørbare filen." : "Fant ikke den kjørbare filen." };
+      const values = this.values(record, "env");
+      const env = { ...process.env, ...Object.fromEntries(values.map(({ name, value }) => [name, value])) };
+      const cwd = record.projectId ? projectPath(record.projectId) : undefined;
+      const [executable] = await findCommands([this.command(record, cwd)], env);
+      if (!executable) return { ok: false, message: "Fant ikke den kjørbare filen." };
+      return probeStdio({ command: executable, args: record.args ?? [], env, cwd: cwd ?? homedir(), secrets: values.map(({ value }) => value) });
     }
-    try {
-      const headers = Object.fromEntries(this.values(record, "headers").map(({ name, value }) => [name, value]));
-      const response = await fetch(record.url!, { headers, redirect: "manual", signal: AbortSignal.timeout(5_000) });
-      await response.body?.cancel();
-      const status = response.status;
-      const ok = response.ok || status === 405; // Streamable HTTP servers may decline GET.
-      return { ok, status, message: ok ? "MCP-serveren svarte." : `MCP-serveren svarte med HTTP ${status}.` };
-    } catch {
-      return { ok: false, message: "Kunne ikke koble til MCP-serveren." };
-    }
+    const values = this.values(record, "headers");
+    return probeHttp({
+      url: record.url!, headers: Object.fromEntries(values.map(({ name, value }) => [name, value])), secrets: values.map(({ value }) => value),
+    });
   }
 }

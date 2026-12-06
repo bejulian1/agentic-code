@@ -546,7 +546,8 @@ export function App() {
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
                 onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand}
                 // The affected project's settings, with the missing folder explained there (M8).
-                onChangeProjectFolder={project ? () => show({ kind: "project", id: project.id, focus: "folder" }) : undefined} />}
+                onChangeProjectFolder={project ? () => show({ kind: "project", id: project.id, focus: "folder" }) : undefined}
+                onOpenMcpSettings={() => show({ kind: "settings", section: "tools" })} />}
             </div>
           </div>}
           {bottomTerminal && project && !usage && !reviews && <BottomTerminalDrawer key={`bottom/${panelKey}`} projectId={project.id}

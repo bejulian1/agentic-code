@@ -1,5 +1,5 @@
 import type {
-  AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch,
+  AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch, McpServerTestResult,
   Skill, SubagentSummary, ThreadDetails, ThreadSearchResult, ForkThreadRequest, RewindThreadRequest, RewindThreadResult,
   TurnCheckpoint, CheckpointDiffResult, Attachment, AttachmentUpload, WorkspaceFile, WorkspaceEntry, TerminalSession, CreateTerminalSession,
   GitBranches, GitCheckoutRequest, GitDiscardRequest, GitHubList, GitWorktreeRemoveRequest, GitSyncRequest, GitPullRequestInput, GitCommit, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
@@ -119,7 +119,7 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     addMcpServer: (input: McpServerInput) => request<McpServerConfig>("/mcp-servers", "POST", input),
     updateMcpServer: (id: string, input: McpServerPatch) => request<McpServerConfig>(`/mcp-servers/${segment(id)}`, "PATCH", input),
     removeMcpServer: (id: string) => request<void>(`/mcp-servers/${segment(id)}`, "DELETE"),
-    testMcpServer: (id: string) => request<{ ok: boolean; message: string }>(`/mcp-servers/${segment(id)}/test`, "POST"),
+    testMcpServer: (id: string) => request<McpServerTestResult>(`/mcp-servers/${segment(id)}/test`, "POST"),
     listSkills: (projectId?: string, signal?: AbortSignal) => request<Skill[]>(`/skills${query("projectId", projectId)}`, "GET", undefined, signal),
     updateDisabledSkills: (disabledSkills: string[]) => request<{ disabledSkills: string[] }>("/skills/disabled", "PATCH", { disabledSkills }),
     getAntigravityRuntime: (signal?: AbortSignal) =>

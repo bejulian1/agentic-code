@@ -210,3 +210,36 @@ export function slashMenuItems<C, S>(commands: readonly C[], skills: readonly S[
   if (!options.showSkills) return ranked;
   return [...ranked, ...rankByQuery(skills, query, options.skillText, 6).map((item) => ({ kind: "skill" as const, item }))];
 }
+
+/** Longest citation kept from a selection; longer selections are cut with «…». */
+export const MAX_CITATION_LENGTH = 4_000;
+
+/**
+ * Tidies selected chat text for a citation: unified line endings, no trailing spaces, at most one empty line
+ * between paragraphs, trimmed and capped. Paragraph breaks are kept.
+ */
+export function cleanCitation(text: string): string {
+  const cleaned = text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+  const trimmed = cleaned.trim();
+  return trimmed.length > MAX_CITATION_LENGTH ? `${trimmed.slice(0, MAX_CITATION_LENGTH - 1).trimEnd()}…` : trimmed;
+}
+
+/** Adds a citation unless it is empty or already pending (clicking «Siter» twice adds it once). */
+export function addCitation(citations: readonly string[], text: string): string[] {
+  const cleaned = cleanCitation(text);
+  if (!cleaned || citations.includes(cleaned)) return [...citations];
+  return [...citations, cleaned];
+}
+
+/**
+ * The message sent with citations: each one as a Markdown blockquote (`> line`, `>` for empty lines), then the
+ * user's own text after an empty line. Without citations the body is returned as it is.
+ */
+export function formatMessageWithCitations(citations: readonly string[], body: string): string {
+  const quotes = citations.map(cleanCitation).filter(Boolean)
+    .map((citation) => citation.split("\n").map((line) => line ? `> ${line}` : ">").join("\n"));
+  const text = body.trim();
+  if (!quotes.length) return text;
+  return text ? `${quotes.join("\n\n")}\n\n${text}` : quotes.join("\n\n");
+}

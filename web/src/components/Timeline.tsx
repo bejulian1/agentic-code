@@ -19,6 +19,7 @@ import {
 } from "../lib/timeline-minimap.ts";
 import { SubagentCluster, SubagentWaitingLine } from "./SubagentCluster.tsx";
 import { TimelineMinimap } from "./TimelineMinimap.tsx";
+import { CiteSelectionButton } from "./CiteSelectionButton.tsx";
 
 export {
   clusterSubagents, filterToolCalls, fisheyeFactor, fisheyeWidths, minimapEntries, subagentClusterSummary, subagentOpenTarget,
@@ -731,6 +732,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       </div>
       </MarkdownSettings>
     </div>
+    {!source && <CiteSelectionButton container={scroller} />}
     {awayFromEnd && timeline.length > 0 && <button type="button" className="t3-scroll-end" onClick={scrollToEnd}
       aria-label="Rull til bunnen av tidslinjen" title="Rull til bunnen">
       <ChevronDown size={14} aria-hidden="true" />Rull til bunnen

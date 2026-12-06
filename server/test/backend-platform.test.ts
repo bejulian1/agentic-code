@@ -56,7 +56,11 @@ test("settings, secrets, scoped MCP CRUD and skills discovery respect the public
   const other = await json<{ id: string }>("/projects", "POST", { path: otherDir }, 201);
   assert.deepEqual((await json<McpServerConfig[]>("/mcp-servers?projectId=" + other.id)).map(({ id }) => id), [global.id]);
   assert.equal((await json<{ ok: boolean }>("/mcp-servers/" + global.id + "/test", "POST")).ok, true);
-  assert.equal((await json<{ ok: boolean }>("/mcp-servers/" + scoped.id + "/test", "POST")).ok, true);
+  // `node --version` exists but is no MCP server: «Test» now runs a real handshake and says so without leaking env secrets.
+  const notMcp = await json<{ ok: boolean; message: string }>("/mcp-servers/" + scoped.id + "/test", "POST");
+  assert.equal(notMcp.ok, false);
+  assert.match(notMcp.message, /håndtrykket/);
+  assert.ok(!notMcp.message.includes("scoped-secret-value"));
   assert.deepEqual(scoped.env.MCP_TOKEN, { configured: true, hint: "•••alue" });
   const scopedPath = "/mcp-servers/" + scoped.id;
   const merged = await json<McpServerConfig>(scopedPath, "PATCH", { env: { EXTRA: "new-value" } });
