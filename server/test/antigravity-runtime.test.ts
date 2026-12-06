@@ -172,6 +172,7 @@ test("legacy SQLite settings, project, thread and secret records migrate togethe
     const settings = migrated.getPublicSettings();
     assert.deepEqual(settings.enabledAgents, ["acp:antigravity", "demo"]);
     assert.deepEqual(settings.favoriteModels, []);
+    assert.equal(settings.sidebarGroupByProject, false);
     assert.equal(settings.secretMetadata?.[ANTIGRAVITY_API_KEY].hint, "•••alue");
     assert.ok(!JSON.stringify(settings).includes("secret-provider-value"));
     if (process.platform !== "win32") assert.equal((await stat(database)).mode & 0o777, 0o600);

@@ -28,7 +28,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   enabledAgents: ["demo"],
   autoEnabledAgents: [],
   customGitHosts: [],
-  sidebarGroupByProject: false,
+  sidebarGroupByProject: true,
+  providerInstances: [], defaultProjectWorkspaceMode: "local", autoDetectProjectIcons: true,
   sidebarSeparateWorking: true,
   density: "comfortable",
   fontSize: "md",
@@ -50,6 +51,80 @@ export const DEFAULT_SETTINGS: AppSettings = {
   snoozePresets: [60, 240, 1440], threadTagsCatalog: [], mergeMethod: "merge",
   branchNamingTemplate: "", worktreeAutoPrune: false, worktreeSetupScript: "", keybindings: {},
   disabledSkills: [], labs: {},
+  contrast: 100,
+  glassOpacity: 80,
+  htmlPreviewWidth: "match-chat",
+  narrowChat: false,
+  threadDetails: ["workspace", "editor", "scripts", "branch", "linked-pr", "commit-push", "changes", "lineage", "previous-agents", "tags"],
+  sidebarThreadRow: { project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "off", tags: "off" },
+  effortDisplay: "word",
+  uiFontSizePx: 15,
+  monoFontSizePx: 13,
+  customThemes: [],
+  customThemeId: "",
+
+  richTextComposer: true,
+  showSkillsInSlashMenu: true,
+  followUpBehavior: "steer",
+  subagentOpenTarget: "side-panel",
+  toolCallVisibility: "all",
+  screenReaderAnnouncements: "status",
+  screenReaderWindowTitle: false,
+
+  diffIgnoreWhitespace: true,
+  diffDefaultFileState: "collapsed",
+  diffColorScheme: "red-green",
+  prAutoOpenPanels: false,
+  prOpenInApp: true,
+
+  addProjectBaseDirectory: "",
+  cloneIntoHostFolders: false,
+  defaultModelId: null,
+  fallbackModelId: null,
+  fallbackReasoningEffort: "medium",
+  defaultWorkspaceMode: "local",
+  snoozeOptions: [
+    { id: "default-1h", kind: "relative", amount: 1, unit: "hours" },
+    { id: "default-3h", kind: "relative", amount: 3, unit: "hours" },
+    { id: "default-evening", kind: "today", time: "18:00" },
+    { id: "default-tomorrow", kind: "tomorrow", time: "09:00" },
+  ],
+  resumeAfterUsageLimits: false,
+  snoozeUntilUsageReset: false,
+  textGenerationAgentId: null,
+  textGenerationModelId: null,
+  textGenerationReasoningEffort: "medium",
+
+  autoPull: false,
+  stripAgentCredits: false,
+  mergeMethodPreference: "last-selected",
+  gitEnabled: true,
+  sourceControlProviders: { github: true, gitlab: false, bitbucket: false, forgejo: false, "azure-devops": false },
+  issueTrackers: { "github-issues": true, linear: false },
+  commitWritingStyle: "repository",
+  reviewGuides: false,
+  followPrTemplates: true,
+  sourceControlWriterModelEnabled: false,
+  sourceControlWriterModel: null,
+
+  worktreeLocation: "",
+  worktreeStartFromRemote: true,
+  worktreeBranchNaming: "static-prefix",
+  worktreeCleanupDeletedThreads: false,
+  worktreeCleanupMerged: false,
+  worktreeCleanupUnchanged: false,
+  worktreeCleanupInactiveDays: null,
+  worktreeCleanupSettledDays: null,
+  worktreeKeepLocalChanges: "uncommitted",
+
+  providerUpdateChecks: true,
+  resumeThreadsAfterRestart: true,
+  keepAwakeWhileWorking: true,
+  backgroundActivity: "balanced",
+  browserArtifactRetentionDays: null,
+  rotatedLogRetentionDays: null,
+  maintenanceLastRun: null,
+  scheduledTasks: [],
 };
 
 const FIVE_HOURS = 5 * 60 * 60 * 1000;
@@ -63,7 +138,7 @@ const PROJECT_FIELDS = `
 const THREAD_FIELDS = `
   id, project_id AS projectId, title, tags_json AS tags, agent_id AS agentId, model_id AS modelId,
   permission_mode AS permissionMode, plan_mode AS planMode, reasoning_effort AS reasoningEffort,
-  worktree_path AS worktreePath,
+  goal_mode AS goalMode, goal_summary AS goalSummary, queued_turns AS queuedTurns, worktree_path AS worktreePath,
   branch, pinned, archived, unread, snoozed_until AS snoozedUntil, running,
   awaiting_approval AS awaitingApproval, last_status AS lastStatus,
   linked_review_json AS linkedReview, parent_thread_id AS parentThreadId, role, isolation,
@@ -74,9 +149,11 @@ type ProjectRow = Omit<Project, "pinned" | "archived" | "actions"> & {
   archived: number;
   actions: string;
 };
-type ThreadRow = Omit<Thread, "planMode" | "reasoningEffort" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus" | "tags"> & {
+type ThreadRow = Omit<Thread, "queuedTurns" | "goalMode" | "planMode" | "reasoningEffort" | "pinned" | "archived" | "unread" | "running" | "awaitingApproval" | "linkedReview" | "lastStatus" | "tags"> & {
   reasoningEffort: string | null;
   planMode: number;
+  goalMode: number;
+  queuedTurns: string | null;
   tags: string | null;
   pinned: number;
   archived: number;
@@ -136,7 +213,7 @@ function toThread(row: ThreadRow): Thread {
     tags: fields.tags ? JSON.parse(fields.tags) as string[] : [],
     reasoningEffort: REASONING_EFFORTS.includes(reasoningEffort as ReasoningEffort)
       ? reasoningEffort as ReasoningEffort : DEFAULT_REASONING_EFFORT,
-    planMode: !!fields.planMode,
+    planMode: !!fields.planMode, goalMode: !!fields.goalMode, queuedTurns: JSON.parse(fields.queuedTurns ?? "[]"),
     pinned: !!fields.pinned,
     archived: !!fields.archived,
     unread: !!fields.unread,
@@ -155,12 +232,14 @@ export class AppStore {
   private readonly db: DatabaseSync;
 
   private readonly dbPath: string;
+  readonly profilesDir: string;
   readonly secrets: Secrets;
   readonly attachments: Attachments;
   readonly mcpServers: McpServers;
 
   constructor(dbPath: string, dataDir = dirname(dbPath)) {
     this.dbPath = dbPath;
+    this.profilesDir = join(dataDir, "profiles");
     if (dbPath !== ":memory:") {
       const fd = openSync(dbPath, "a", 0o600);
       closeSync(fd);
@@ -216,7 +295,8 @@ export class AppStore {
         this.db.exec("ALTER TABLE threads ADD COLUMN reasoning_effort TEXT");
       }
       if (!threadColumns.some(({ name }) => name === "tags_json")) this.db.exec("ALTER TABLE threads ADD COLUMN tags_json TEXT");
-      for (const column of ["role", "isolation", "delegation_request_id"]) {
+      if (!threadColumns.some(c => c.name === "goal_mode")) this.db.exec("ALTER TABLE threads ADD COLUMN goal_mode INTEGER NOT NULL DEFAULT 0");
+      for (const column of ["goal_summary", "queued_turns", "role", "isolation", "delegation_request_id"]) {
         if (!threadColumns.some(({ name }) => name === column)) this.db.exec(`ALTER TABLE threads ADD COLUMN ${column} TEXT`);
       }
       const projectColumns = this.db.prepare("PRAGMA table_info(projects)").all() as { name: string }[];
@@ -264,6 +344,12 @@ export class AppStore {
     return (this.db.prepare("SELECT sqlite_version() AS version").get() as { version: string }).version;
   }
 
+  clearInstanceCredentials(id: string) {
+    const prefix = `env.instance.${id}.`;
+    const rows = this.db.prepare("SELECT key FROM secrets WHERE substr(key, 1, ?) = ?").all(prefix.length, prefix) as { key: string }[];
+    for (const { key } of rows) if (sensitiveEnvironment.test(key.slice(prefix.length))) this.secrets.remove(key);
+  }
+
   getRuntimeSettings(): AppSettings {
     const settings = this.getSettings();
     const rows = this.db.prepare("SELECT key, value FROM secrets WHERE key GLOB 'env.*'").all() as { key: string; value: string }[];
@@ -283,6 +369,9 @@ export class AppStore {
     settings.agentConfigs = Object.fromEntries([...ids].map(id => {
       const config = Object.hasOwn(configs, id) ? configs[id] : undefined;
       return [id, { ...config, envVars: { ...config?.envVars, ...credentials.get(`env.agent.${id}`) } }];
+    }));
+    settings.providerInstances = settings.providerInstances?.map(instance => ({
+      ...instance, env: credentials.get(`env.instance.${instance.id}`),
     }));
     settings.customAgents = settings.customAgents?.map(agent => ({
       ...agent, envVars: { ...agent.envVars, ...credentials.get(`env.custom.${agent.id}`) },
@@ -324,7 +413,7 @@ export class AppStore {
       this.db.prepare("UPDATE projects SET fallback_agent_id = ? WHERE fallback_agent_id = ?").run(primary, legacy);
       this.db.prepare("DELETE FROM secrets WHERE key GLOB 'env.agent.acp:gemini.*'").run();
       if (saved) {
-        const settings = { ...structuredClone(DEFAULT_SETTINGS), ...saved };
+        const settings = { ...structuredClone(DEFAULT_SETTINGS), sidebarGroupByProject: false, ...saved };
         settings.defaultAgentId = canonicalAgentId(settings.defaultAgentId);
         settings.fallbackAgentId = settings.fallbackAgentId && canonicalAgentId(settings.fallbackAgentId);
         settings.enabledAgents = [...new Set(settings.enabledAgents.map(canonicalAgentId))];
@@ -351,6 +440,24 @@ export class AppStore {
     this.db.exec("BEGIN IMMEDIATE");
     try {
       const settings = this.getSettings();
+      if (patch.providerInstances) {
+        for (const old of settings.providerInstances ?? []) {
+          const replacement = patch.providerInstances.find(instance => instance.id === old.id);
+          if (!replacement) {
+            delete settings.agentConfigs?.[old.id];
+            this.db.prepare("DELETE FROM secrets WHERE key GLOB ?").run(`env.agent.${old.id}.*`);
+            this.db.prepare("UPDATE projects SET default_agent_id = NULL, default_model_id = NULL WHERE default_agent_id = ?").run(old.id);
+            this.db.prepare("UPDATE projects SET fallback_agent_id = NULL WHERE fallback_agent_id = ?").run(old.id);
+          }
+          if (!replacement || replacement.env !== undefined) this.db.prepare("DELETE FROM secrets WHERE key GLOB ?").run(`env.instance.${old.id}.*`);
+        }
+        patch = { ...patch, providerInstances: patch.providerInstances.map(({ env, ...instance }) => {
+          for (const [name, value] of Object.entries(env ?? {})) {
+            this.secrets.put(`env.instance.${instance.id}.${name}`, value, true);
+          }
+          return instance;
+        }) };
+      }
       if (patch.agentConfigs) {
         const secrets = this.db.prepare("SELECT key FROM secrets WHERE key GLOB 'env.agent.*'").all() as { key: string }[];
         for (const { key } of secrets) {
@@ -449,10 +556,10 @@ export class AppStore {
       RETURNING ${PROJECT_FIELDS}
     `).get(
       randomUUID(), input.name ?? (basename(input.path) || input.path), input.path, input.color ?? null,
-      input.icon === undefined ? detectProjectIcon(input.path) : input.icon,
+      input.icon === undefined && this.getSettings().autoDetectProjectIcons ? detectProjectIcon(input.path) : input.icon ?? null,
       Number(input.pinned ?? false), Number(input.archived ?? false), input.permissionMode ?? this.getSettings().defaultPermissionMode ?? "ask",
       input.defaultAgentId ?? null, input.defaultModelId ?? null, input.fallbackAgentId ?? null,
-      input.defaultWorkspaceMode ?? "local", JSON.stringify(input.actions ?? []), now, now,
+      input.defaultWorkspaceMode ?? this.getSettings().defaultProjectWorkspaceMode ?? "local", JSON.stringify(input.actions ?? []), now, now,
     ) as ProjectRow;
     return toProject(row);
   }
@@ -503,6 +610,16 @@ export class AppStore {
     return rows.map(toThread);
   }
 
+  workspacePaths(): Map<string, string> {
+    const rows = this.db.prepare(`
+      SELECT id, path FROM projects WHERE archived = 0
+      UNION ALL
+      SELECT t.id, COALESCE(t.worktree_path, p.path) FROM threads t JOIN projects p ON p.id = t.project_id
+      WHERE t.archived = 0 AND p.archived = 0
+    `).all() as { id: string; path: string }[];
+    return new Map(rows.map(row => [row.id, row.path]));
+  }
+
   getThread(id: string): Thread | null {
     const row = this.db.prepare(`SELECT ${THREAD_FIELDS} FROM threads WHERE id = ?`).get(id) as ThreadRow | undefined;
     return row ? toThread(row) : null;
@@ -534,14 +651,14 @@ export class AppStore {
   createThread(input: NewThread): Thread {
     const now = Date.now();
     const row = this.db.prepare(`
-      INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, plan_mode, reasoning_effort,
+      INSERT INTO threads (id, project_id, title, agent_id, model_id, permission_mode, goal_mode, goal_summary, plan_mode, reasoning_effort,
         worktree_path, branch, pinned, archived, unread, snoozed_until, parent_thread_id, tags_json, role, isolation, delegation_request_id, created_at, updated_at)
-      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+      SELECT ?, id, ?, ?, ?, COALESCE(?, permission_mode), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
       FROM projects WHERE id = ?
       RETURNING ${THREAD_FIELDS}
     `).get(
       input.id ?? randomUUID(), input.title ?? "Ny tråd", canonicalAgentId(input.agentId), input.modelId ?? null,
-      input.permissionMode ?? null, Number(input.planMode ?? false),
+      input.permissionMode ?? null, Number(input.goalMode ?? false), input.goalSummary ?? null, Number(input.planMode ?? false),
       input.reasoningEffort ?? this.getSettings().defaultReasoningEffort ?? DEFAULT_REASONING_EFFORT, input.worktreePath ?? null,
       input.branch ?? null, Number(input.pinned ?? false), Number(input.archived ?? false),
       Number(input.unread ?? false), input.snoozedUntil ?? null, input.parentThreadId ?? null, JSON.stringify(input.tags ?? []),
@@ -558,6 +675,8 @@ export class AppStore {
       tags_json: patch.tags === undefined ? undefined : JSON.stringify(patch.tags),
       model_id: patch.modelId,
       permission_mode: patch.permissionMode,
+      goal_mode: flag(patch.goalMode), goal_summary: patch.goalSummary,
+      queued_turns: patch.queuedTurns && JSON.stringify(patch.queuedTurns),
       plan_mode: flag(patch.planMode),
       reasoning_effort: patch.reasoningEffort,
       pinned: flag(patch.pinned),
@@ -797,11 +916,20 @@ export class AppStore {
     return row ? { ...row } : null;
   }
 
-  saveTurnReceipt(receipt: TurnReceipt): void {
-    this.db.prepare(`
-      INSERT INTO turn_receipts (thread_id, request_id, turn_id, created_at) VALUES (?, ?, ?, ?)
-      ON CONFLICT(thread_id, request_id) DO NOTHING
-    `).run(receipt.threadId, receipt.requestId, receipt.turnId, Date.now());
+  beginTurn(receipt: TurnReceipt, message: TimelineItem, patch: ThreadPatch): Thread {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      this.db.prepare("INSERT INTO turn_receipts (thread_id, request_id, turn_id, created_at) VALUES (?, ?, ?, ?)")
+        .run(receipt.threadId, receipt.requestId, receipt.turnId, Date.now());
+      this.upsertTimelineItem(message);
+      const updated = this.updateThread(receipt.threadId, patch);
+      if (!updated) throw new AppError(404, "thread_not_found", "Fant ikke tråden.");
+      this.db.exec("COMMIT");
+      return updated;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   private update<Row>(table: "projects" | "threads", fields: string, id: string, values: Record<string, SQLInputValue | undefined>): Row | undefined {

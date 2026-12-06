@@ -64,14 +64,14 @@ export class Subagents {
 
   recover() {
     for (const child of this.store.listThreads()) {
-      if (!child.isolation || !child.parentThreadId) continue;
-      const item = this.store.getTimelineItem(child.parentThreadId, child.id);
       if (child.running) {
         this.store.updateThread(child.id, { running: false, awaitingApproval: false, lastStatus: "stopped" });
         for (const entry of this.store.getTimeline(child.id)) {
           if (entry.type === "approval" && entry.status === "pending") this.store.upsertTimelineItem({ ...entry, status: "cancelled" });
         }
       }
+      if (!child.isolation || !child.parentThreadId) continue;
+      const item = this.store.getTimelineItem(child.parentThreadId, child.id);
       if (item?.type === "subagent" && item.status === "running") this.finish(getThread(this.store, child.id), item);
     }
   }

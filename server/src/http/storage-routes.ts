@@ -25,7 +25,8 @@ function redactCredentials(settings: AppSettings) {
   const secrets = configs.flatMap(config => Object.entries(config.envVars ?? {}))
     .filter(([key, value]) => value && /key|token|secret|pass(?:word|phrase|wd)?|credential|auth/i.test(key))
     .map(([, value]) => value);
-  const unique = [...new Set(secrets)].sort((a, b) => b.length - a.length);
+  const instanceValues = (settings.providerInstances ?? []).flatMap(instance => Object.values(instance.env ?? {}).filter(Boolean));
+  const unique = [...new Set([...secrets, ...instanceValues])].sort((a, b) => b.length - a.length);
   return (text: string) => unique.reduce((result, secret) => result.replaceAll(secret, "[skjult]"), text);
 }
 

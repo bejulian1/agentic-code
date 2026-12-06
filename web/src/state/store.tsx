@@ -17,7 +17,7 @@ import { moveProjectDraft, readActiveProject, readActiveThread, readDrafts, writ
 const defaultSettings: ExtendedSettings = {
   theme: "system", composerStyle: "roomy", defaultAgentId: "acp:codex",
   fallbackAgentId: null, favoriteModels: [], enabledAgents: [], autoEnabledAgents: [], customGitHosts: [],
-  sidebarGroupByProject: false, sidebarSeparateWorking: true,
+  providerInstances: [], sidebarGroupByProject: true, sidebarSeparateWorking: true,
 };
 const emptyTimeline: TimelineItem[] = [];
 

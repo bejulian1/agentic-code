@@ -1,7 +1,9 @@
+import { fork } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { basename, extname, isAbsolute, join, sep, win32 } from "node:path";
-import type { WorkspaceEntry, WorkspaceFile } from "../../shared/protocol.ts";
+import { lstat, open, readdir, realpath, unlink } from "node:fs/promises";
+import { basename, dirname, extname, isAbsolute, join, sep, win32 } from "node:path";
+import type { FileWriteResult, WorkspaceEntry, WorkspaceFile } from "../../shared/protocol.ts";
 import { git } from "./git.ts";
 import { AppError } from "./store-types.ts";
 
@@ -26,7 +28,7 @@ function pathParts(relative: string): string[] {
   if (isAbsolute(relative) || win32.isAbsolute(relative) || relative.includes("\\") || relative.length > 4_096 ||
       /[\x00-\x1f]/.test(relative)) throw invalid();
   const parts = relative.split("/");
-  if (parts.some(part => !part || part === "." || part === ".." || (process.platform === "win32" && part.includes(":")))) throw invalid();
+  if (parts.some(part => !part || part === "." || part === ".." || (process.platform === "win32" && (part.includes(":") || /[. ]$/.test(part))))) throw invalid();
   if (parts.some(part => excluded.has(part.toLowerCase()))) throw missing();
   return parts;
 }
@@ -153,7 +155,7 @@ export async function searchWorkspaceFiles(cwd: string, query: string, signal?: 
     a.entry.relativePath.localeCompare(b.entry.relativePath, "nb")).slice(0, 100).map(({ entry }) => entry);
 }
 
-export async function readWorkspaceFile(cwd: string, relativePath: string): Promise<WorkspaceFile> {
+export async function readWorkspaceFile(cwd: string, relativePath: string, limit = fileLimit): Promise<WorkspaceFile> {
   const root = await realpath(cwd).catch(() => { throw missing(); });
   const { target, info } = await resolvePath(root, relativePath);
   if (!info.isFile()) throw missing();
@@ -161,14 +163,14 @@ export async function readWorkspaceFile(cwd: string, relativePath: string): Prom
   try {
     const opened = await file.stat();
     const actual = await realpath(process.platform === "linux" ? `/proc/self/fd/${file.fd}` : target).catch(() => { throw missing(); });
-    if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev || !inside(root, actual)) throw missing();
+    if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev || actual !== target || !inside(root, actual)) throw missing();
     const { size } = opened;
-    const truncated = size > fileLimit;
-    const base = { relativePath, size, truncated };
+    const truncated = size > limit;
+    const base = { relativePath, size, truncated, mtimeMs: opened.mtimeMs };
     const extension = extname(relativePath).toLowerCase();
     if (imageTypes.has(extension)) return { ...base, kind: "image" };
     if (binaryTypes.has(extension)) return { ...base, kind: "binary" };
-    const bytes = Buffer.alloc(Math.min(size, fileLimit));
+    const bytes = Buffer.alloc(Math.min(size, limit));
     let offset = 0;
     while (offset < bytes.length) {
       const { bytesRead } = await file.read(bytes, offset, bytes.length - offset, offset);
@@ -178,7 +180,7 @@ export async function readWorkspaceFile(cwd: string, relativePath: string): Prom
     const content = bytes.subarray(0, offset);
     if (content.includes(0)) return { ...base, kind: "binary" };
     try {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(content, { stream: truncated });
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(content, { stream: truncated });
       const language = basename(relativePath).toLowerCase() === "dockerfile" ? "dockerfile" : languages[extension] ?? "plaintext";
       const lineCount = text ? text.split(/\r\n|\r|\n/).length : 0;
       return { ...base, kind: "text", text, language, lineCount };
@@ -188,4 +190,57 @@ export async function readWorkspaceFile(cwd: string, relativePath: string): Prom
   } finally {
     await file.close();
   }
+}
+
+export const editorLimit = 2 * 1024 * 1024;
+
+export class FileConflict extends AppError {
+  readonly mtimeMs: number;
+  constructor(mtimeMs: number) {
+    super(409, "file_conflict", "Filen ble endret på disken. Last inn den nyeste versjonen.");
+    this.mtimeMs = mtimeMs;
+  }
+}
+
+export async function writeWorkspaceFile(cwd: string, path: string, content: string, expectedMtimeMs?: number, expectedSize?: number) {
+  const size = Buffer.byteLength(content);
+  if (size > editorLimit) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
+  const root = await realpath(cwd);
+  const { target, info } = await resolvePath(root, path);
+  if (!info.isFile()) throw missing();
+  const original = await readWorkspaceFile(root, path, editorLimit);
+  if (original.truncated) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
+  if (original.kind !== "text" || content.includes("\0")) throw new AppError(400, "binary_file", "Editoren støtter bare tekstfiler.");
+  const parent = dirname(target);
+  if ((expectedMtimeMs !== undefined && expectedMtimeMs !== original.mtimeMs) ||
+      (expectedSize !== undefined && expectedSize !== original.size)) throw new FileConflict(original.mtimeMs);
+  if (original.text?.startsWith("\uFEFF") && !content.startsWith("\uFEFF")) {
+    if (size + 3 > editorLimit) throw new AppError(413, "file_too_large", "Filen kan være opptil 2 MiB.");
+    content = "\uFEFF" + content;
+  }
+  if (parent.split(sep).some(part => part.toLowerCase() === ".git")) throw invalid();
+  const temp = ".agentic-edit-" + randomUUID();
+  return new Promise<FileWriteResult>((resolve, reject) => {
+    const failed = () => reject(new AppError(500, "file_write_failed", "Kunne ikke lagre filen."));
+    const child = fork(new URL("./file-replace.ts", import.meta.url), [], {
+      cwd: parent, timeout: 10_000, killSignal: "SIGKILL", stdio: ["ignore", "ignore", "ignore", "ipc"], execArgv: ["--experimental-strip-types"], serialization: "advanced",
+    });
+    child.once("message", (reply: { missing?: boolean; conflict?: number; size?: number; mtimeMs?: number }) => {
+      if (reply.missing) reject(missing());
+      else if (reply.conflict !== undefined) reject(new FileConflict(reply.conflict));
+      else if (reply.size !== undefined && reply.mtimeMs !== undefined) resolve({ path, size: reply.size, mtimeMs: reply.mtimeMs });
+      else failed();
+    });
+    child.once("error", failed);
+    child.once("exit", async (_code, signal) => {
+      // A killed helper cannot run its finally block.
+      if (signal && await realpath(parent).catch(() => null) === parent) {
+        await unlink(join(parent, temp)).catch(() => {});
+      }
+      failed();
+    });
+    child.send({ parent, temp, size: original.size, name: basename(target), content, mode: info.mode, dev: info.dev, ino: info.ino, mtimeMs: original.mtimeMs }, error => {
+      if (error) failed();
+    });
+  });
 }

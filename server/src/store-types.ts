@@ -2,7 +2,7 @@ import type {
   AppSettings, CreateThread, Project, Thread, TimelineItem, TurnReceipt, UpdateThread, UsageSummary,
 } from "../../shared/protocol.ts";
 
-export type ThreadPatch = UpdateThread & Partial<Pick<Thread, "running" | "awaitingApproval" | "lastStatus" | "linkedReview" | "worktreePath" | "branch">>;
+export type ThreadPatch = UpdateThread & Partial<Pick<Thread, "queuedTurns" | "running" | "awaitingApproval" | "lastStatus" | "linkedReview" | "worktreePath" | "branch">>;
 
 export type NewThread = Omit<CreateThread, "branch"> & {
   id?: string; agentId: string; worktreePath?: string | null; branch?: string | null;
@@ -24,7 +24,7 @@ export interface AppStoreLike {
   recordUsage(agentId: string, threadId: string, inputTokens: number, outputTokens: number): unknown;
   getUsageSummary(): UsageSummary;
   getTurnReceipt(threadId: string, requestId: string): TurnReceipt | null | undefined;
-  saveTurnReceipt(receipt: TurnReceipt): unknown;
+  beginTurn(receipt: TurnReceipt, message: TimelineItem, patch: ThreadPatch): Thread;
 }
 
 export class AppError extends Error {

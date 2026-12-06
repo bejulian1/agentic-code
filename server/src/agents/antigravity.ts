@@ -353,7 +353,7 @@ const methodNames = {
 const isolatedKeys = new Set([
   "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_CLOUD_PROJECT",
   "GOOGLE_CLOUD_LOCATION", "GOOGLE_CLOUD_QUOTA_PROJECT", "GOOGLE_GENAI_USE_VERTEXAI", "GCLOUD_PROJECT",
-  "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME",
+  "CLOUDSDK_CORE_PROJECT", "AGY_ACP_CCPA_PROJECT", "AGY_ACP_ENABLE_OAUTH", "GEMINI_HOME", "ANTIGRAVITY_API_KEY",
   "BROWSER", "CHROME_CRASHPAD_PIPE_NAME", "ELECTRON_RUN_AS_NODE", "SSH_CONNECTION", "SSH_CLIENT",
   "AGY_CLI_FORCE_FILE_TOKEN_STORAGE", "AGY_ACP_FORCE_FILE_STORAGE",
 ]);
@@ -372,7 +372,7 @@ function browserCommand(): string | undefined {
   return [executable, "-e", source, "--", "%s"].map(quote).join(" ");
 }
 
-export function antigravityEnvironment(base: NodeJS.ProcessEnv, profile: string, config: AgentRuntimeConfig, key?: string): NodeJS.ProcessEnv {
+export function antigravityEnvironment(base: NodeJS.ProcessEnv, profile: string, config: AgentRuntimeConfig, key?: string, isolated = false): NodeJS.ProcessEnv {
   const env = Object.fromEntries(Object.entries(base).filter(([name]) => !isolatedKeys.has(name.toUpperCase())));
   const method = config.authMethod ?? "google-account";
   Object.assign(env, {
@@ -385,7 +385,7 @@ export function antigravityEnvironment(base: NodeJS.ProcessEnv, profile: string,
   if (method === "gemini-api-key" && key) env.GEMINI_API_KEY = key;
   if (method === "vertex-ai") {
     if (key) env.GOOGLE_API_KEY = key;
-    else env.GOOGLE_APPLICATION_CREDENTIALS = base.GOOGLE_APPLICATION_CREDENTIALS ?? process.env.GOOGLE_APPLICATION_CREDENTIALS;
+    else env.GOOGLE_APPLICATION_CREDENTIALS = base.GOOGLE_APPLICATION_CREDENTIALS ?? (isolated ? undefined : process.env.GOOGLE_APPLICATION_CREDENTIALS);
   }
   return env;
 }

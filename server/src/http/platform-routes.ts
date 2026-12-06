@@ -3,14 +3,16 @@ import { ANTIGRAVITY_API_KEY, type McpServerPatch, type WsServerEvent } from "..
 import { canonicalAgentId, type AgentRegistry } from "../agents.ts";
 import type { AuthSessions } from "../agents/auth-sessions.ts";
 import type { AppStore } from "../db.ts";
+import { cleanupWorkspaces } from "../maintenance.ts";
 import { diagnostics } from "../diagnostics.ts";
-import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles } from "../files.ts";
+import { listWorkspaceFiles, readWorkspaceFile, searchWorkspaceFiles, writeWorkspaceFile, FileConflict, editorLimit } from "../files.ts";
 import type { TurnRunner } from "../runner.ts";
 import { validateSecretKey } from "../secrets.ts";
 import { discoverSkills } from "../skills.ts";
 import { AppError, getProject, getThread } from "../store-types.ts";
 import type { Terminals } from "../terminal.ts";
 import { array, fields, invalid, string, strings } from "./settings-patch.ts";
+import { deleteInstance, resetInstanceProfile, saveInstance } from "./provider-instances.ts";
 import { workspaceFor } from "./workspace.ts";
 
 export interface PlatformContext {
@@ -28,6 +30,7 @@ interface Context extends PlatformContext {
   auth: AuthSessions;
   terminals: Terminals;
   runner: TurnRunner;
+  creatingWorktrees: ReadonlyMap<string, number>;
   wsClients: number;
   version: string;
 }
@@ -90,28 +93,50 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
   const secret = /^\/api\/secrets\/([^/]+)$/.exec(path);
   const mcp = /^\/api\/mcp-servers\/([^/]+)(\/test)?$/.exec(path);
   const terminal = /^\/api\/terminal\/sessions\/([^/]+)(?:\/(input|interrupt|resize))?$/.exec(path);
-  const files = /^\/api\/projects\/([^/]+)\/(files(?:\/search)?|file)$/.exec(path);
+  const files = /^\/api\/projects\/([^/]+)\/(files(?:\/(?:search|content))?|file)$/.exec(path);
   const logout = /^\/api\/agents\/([^/]+)\/auth\/logout$/.exec(path);
 
-  if (path === "/api/agents/antigravity/runtime" && method === "GET") {
+  const instanceRoute = /^\/api\/agents\/instances(?:\/([^/]+))?$/.exec(path);
+  if (instanceRoute && ((!instanceRoute[1] && method === "POST") || (instanceRoute[1] && (method === "PATCH" || method === "DELETE")))) {
+    const id = instanceRoute[1] && decodeURIComponent(instanceRoute[1]);
+    const input = method === "DELETE" ? undefined : await body();
+    if (id && (runner.isAgentRunning(id) || auth.isActive(id) || agents.isProbing(id))) throw new AppError(409, "instance_busy", "Instansen er i bruk.");
+    if (id && method === "DELETE") {
+      deleteInstance(store, id);
+      await auth.cancelAgent(id);
+      noContent();
+    } else json(saveInstance(store, input, id), method === "POST" ? 201 : 200);
+    if (id) agents.invalidate(id);
+    broadcast({ type: "settings.updated", settings: store.getPublicSettings() });
+  } else if (path === "/api/agents/antigravity/runtime" && method === "GET") {
     json(await agents.antigravityStatus());
   } else if (path === "/api/agents/antigravity/install" && method === "POST") {
     agents.installAntigravity();
     json(await agents.antigravityStatus(false), 202);
   } else if (path === "/api/agents/antigravity/runtime" && method === "DELETE") {
-    if (runner.isAgentRunning("acp:antigravity") || auth.isActive("acp:antigravity")) {
+    const ids = ["acp:antigravity", ...store.getSettings().providerInstances.filter(item => item.baseAgentId === "acp:antigravity").map(item => item.id)];
+    if (ids.some(id => runner.isAgentRunning(id) || auth.isActive(id) || agents.isProbing(id))) {
       throw new AppError(409, "runtime_busy", "Stopp Antigravity-øktene før du fjerner kjøremiljøet.");
     }
     await agents.antigravity.remove();
-    agents.invalidate("acp:antigravity");
+    for (const id of ids) agents.invalidate(id);
     const runtime = await agents.antigravityStatus(false);
     broadcast({ type: "antigravity.runtime", runtime });
     json(runtime);
   } else if (logout && method === "POST") {
     const id = canonicalAgentId(decodeURIComponent(logout[1]));
     if (runner.isAgentRunning(id)) throw new AppError(409, "agent_busy", "Stopp aktive turer før du logger ut.");
-    await auth.cancelAgent(id);
-    if (await agents.logout(id)) store.secrets.remove(ANTIGRAVITY_API_KEY);
+    let removePrimaryKey = false;
+    try { removePrimaryKey = await auth.logout(id); }
+    catch (error) {
+      if (!id.startsWith("inst:") || !(error instanceof AppError) || !["logout_failed", "logout_unavailable"].includes(error.code)) throw error;
+      resetInstanceProfile(store, id);
+    }
+    if (id.startsWith("inst:")) {
+      store.clearInstanceCredentials(id);
+      agents.invalidate(id);
+    }
+    else if (removePrimaryKey) store.secrets.remove(ANTIGRAVITY_API_KEY);
     const settings = store.getPublicSettings();
     const agent = agents.listAgents(settings.enabledAgents).find(agent => agent.id === id);
     if (agent) broadcast({ type: "agent.updated", agent });
@@ -154,6 +179,21 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     const settings = store.getPublicSettings();
     broadcast({ type: "settings.updated", settings });
     json({ disabledSkills: settings.disabledSkills });
+  } else if (files?.[2] === "files/content" && method === "PUT") {
+    const project = getProject(store, decodeURIComponent(files[1]));
+    const { path, content, threadId, expectedMtimeMs, expectedSize } = fields(await body(), new Set(["path", "content", "threadId", "expectedMtimeMs", "expectedSize"]));
+    if ((expectedSize !== undefined && (typeof expectedSize !== "number" || !Number.isSafeInteger(expectedSize) || expectedSize < 0)) ||
+        typeof content !== "string" || (expectedMtimeMs !== undefined && (typeof expectedMtimeMs !== "number" || !Number.isFinite(expectedMtimeMs)))) {
+      invalid("Ugyldig filinnhold eller endringstid.");
+    }
+    const cwd = workspaceFor(store, project, threadId === undefined ? null : string(threadId, "tråd-ID"));
+    try {
+      json(await runner.withIdleWorkspace(project.id, cwd, () => writeWorkspaceFile(cwd, string(path, "filsti", 4096), content, expectedMtimeMs, expectedSize)));
+      broadcast({ type: "git.changed", projectId: project.id });
+    } catch (error) {
+      if (!(error instanceof FileConflict)) throw error;
+      json({ error: { code: error.code, message: error.message }, mtimeMs: error.mtimeMs }, 409);
+    }
   } else if (files && method === "GET") {
     const project = getProject(store, decodeURIComponent(files[1]));
     const cwd = workspaceFor(store, project, url.searchParams.get("threadId"));
@@ -162,8 +202,8 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
       const depth = Number(url.searchParams.get("depth") ?? 2);
       if (!Number.isInteger(depth) || depth < 1 || depth > 8) invalid("Velg en mappedybde mellom 1 og 8.");
       json(await listWorkspaceFiles(cwd, relative, depth));
-    } else if (files[2] === "file") {
-      json(await readWorkspaceFile(cwd, relative));
+    } else if (files[2] === "file" || files[2] === "files/content") {
+      json(await readWorkspaceFile(cwd, relative, files[2] === "file" ? undefined : editorLimit));
     } else {
       const query = url.searchParams.get("q") ?? "";
       if (query.length > 256) invalid("Søket etter filer er for langt.");
@@ -180,6 +220,7 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     const { threadId, projectId, command } = fields(await body(), new Set(["threadId", "projectId", "command"]));
     const thread = threadId === undefined || threadId === null ? undefined : getThread(store, string(threadId, "tråd-ID"));
     const project = getProject(store, projectId === undefined && thread ? thread.projectId : string(projectId, "prosjekt-ID"));
+    if (runner.isProjectLocked(project.id)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");
     json(terminals.create(project.id, thread?.id ?? null, workspaceFor(store, project, thread?.id ?? null),
       command === undefined ? undefined : string(command, "terminalkommando", 32_768)), 201);
   } else if (path === "/api/terminal/sessions" && method === "GET") {
@@ -194,7 +235,8 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
         if (typeof value !== "number" || !Number.isInteger(value) || value < 1 || value > 65535) invalid("Ugyldig terminalstørrelse.");
         return value;
       };
-      json({ resized: await terminals.resize(id, dimension(cols), dimension(rows)) });
+      const size = await terminals.resize(id, dimension(cols), dimension(rows));
+      json({ ...size, resized: size.applied });
       return true;
     }
     if (terminal[2] === "interrupt") await terminals.interrupt(id);
@@ -207,6 +249,11 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
   } else if (terminal && method === "DELETE" && !terminal[2]) {
     await terminals.remove(decodeURIComponent(terminal[1]));
     noContent();
+  } else if (path === "/api/maintenance/cleanup" && method === "POST") {
+    const result = await cleanupWorkspaces(store, runner, terminals, ctx.creatingWorktrees, broadcast);
+    store.patchSettings({ maintenanceLastRun: result });
+    broadcast({ type: "settings.updated", settings: store.getPublicSettings() });
+    json(result);
   } else if (path === "/api/diagnostics" && method === "GET") {
     json(await diagnostics(ctx.version, store, agents, {
       wsClients: ctx.wsClients, runningTurns: runner.runningCount, terminalSessions: terminals.activeCount,
