@@ -177,3 +177,38 @@ export function hoverCardPosition(
   const top = Math.max(margin, Math.min(row.top, viewport.height - card.height - margin));
   return { left: Math.round(left), top: Math.round(top) };
 }
+
+export interface ThreadCopyTargets {
+  /** Effective checkout/worktree or project path, or null when the project is unknown. */
+  path: string | null;
+  /** Git branch for the thread (active status branch falls back to thread.branch), or null. */
+  branch: string | null;
+  /** Direct link that opens this thread (`<origin>/?thread=<id>`), or `thread:<id>` outside a browser. */
+  thread: string;
+  /** Thread title (falls back to «Ny tråd»). */
+  title: string;
+  /** Thread UUID / ID. */
+  id: string;
+}
+
+/** Builds a clean deep link to open a thread in the workspace. */
+export function threadDeepLink(threadId: string, origin?: string | null): string {
+  const base = (origin ?? (typeof window !== "undefined" ? window.location.origin : "")).replace(/\/+$/, "");
+  return base ? `${base}/?thread=${encodeURIComponent(threadId)}` : `thread:${threadId}`;
+}
+
+/** Resolves all copyable identifiers for a thread (path, branch, deep-link, title, and thread ID). */
+export function threadCopyTargets(
+  thread: Pick<Thread, "id" | "title" | "worktreePath" | "branch">,
+  options: { projectPath?: string | null; branch?: string | null; origin?: string | null } = {},
+): ThreadCopyTargets {
+  const path = (thread.worktreePath || options.projectPath || "").trim() || null;
+  const branch = (options.branch ?? thread.branch ?? "").trim() || null;
+  return {
+    path,
+    branch,
+    thread: threadDeepLink(thread.id, options.origin),
+    title: (thread.title || "").trim() || "Ny tråd",
+    id: thread.id,
+  };
+}

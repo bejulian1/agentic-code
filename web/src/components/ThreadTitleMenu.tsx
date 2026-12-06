@@ -4,8 +4,9 @@ import type { Thread } from "../../../shared/protocol.ts";
 import "./thread-title-menu.css";
 
 export type TitleMenuAction =
-  | "find" | "new-on-branch" | "pin" | "settle" | "snooze" | "unsnooze" | "rename" | "regenerate"
-  | "copy-id" | "copy-title" | "project-settings" | "archive" | "delete";
+  | "find" | "new-on-branch" | "pin" | "settle" | "snooze" | "unsnooze" | "snooze-settings" | "rename" | "regenerate"
+  | "copy-path" | "copy-branch" | "copy-thread" | "copy-title" | "copy-id"
+  | "project-settings" | "archive" | "delete";
 
 export interface TitleMenuEntry {
   id: TitleMenuAction | "snooze-menu" | "copy-menu";
@@ -19,13 +20,16 @@ export interface TitleMenuEntry {
 }
 
 export interface TitleMenuContext {
-  /** The current branch, for «Ny tråd på <branch>». */
+  /** The current branch, for «Ny tråd på <branch>» and «Kopier › Gren». */
   branch: string | null;
+  /** Workspace/project path for «Kopier › Sti». */
+  path?: string | null;
   running: boolean;
   /** Whether the thread has a first prompt to build a title from. */
   hasPrompt: boolean;
   canDelete: boolean;
   canOpenProjectSettings: boolean;
+  canOpenSnoozeSettings?: boolean;
   /** Snooze presets resolved to real times («Om 1 time · 14:05»). */
   snoozeOptions: ReadonlyArray<{ label: string; time: string; at: number }>;
   now?: number;
@@ -33,7 +37,7 @@ export interface TitleMenuContext {
 
 /**
  * The T3 thread title menu, as data: find, new thread on the branch, pin, settle, snooze ▸, rename, regenerate
- * title, copy ▸, project settings, archive and delete. Pure so the enabled states can be tested.
+ * title, copy ▸ (path, branch, thread link, title, thread ID), project settings, archive and delete.
  */
 export function threadTitleMenu(thread: Pick<Thread, "pinned" | "archived" | "snoozedUntil">, context: TitleMenuContext): TitleMenuEntry[][] {
   const now = context.now ?? Date.now();
@@ -41,6 +45,7 @@ export function threadTitleMenu(thread: Pick<Thread, "pinned" | "archived" | "sn
   const snooze: TitleMenuEntry[] = [
     ...(snoozed ? [{ id: "unsnooze" as const, label: "Fjern slumring" }] : []),
     ...context.snoozeOptions.map((option) => ({ id: "snooze" as const, label: option.label, hint: option.time, at: option.at })),
+    ...(context.canOpenSnoozeSettings ? [{ id: "snooze-settings" as const, label: "Rediger slumrealternativer" }] : []),
   ];
   return [
     [
@@ -55,7 +60,17 @@ export function threadTitleMenu(thread: Pick<Thread, "pinned" | "archived" | "sn
       { id: "regenerate", label: "Generer tittel på nytt", disabled: !context.hasPrompt },
     ],
     [
-      { id: "copy-menu", label: "Kopier", submenu: [{ id: "copy-id", label: "Tråd-ID" }, { id: "copy-title", label: "Trådtittel" }] },
+      {
+        id: "copy-menu",
+        label: "Kopier",
+        submenu: [
+          { id: "copy-path", label: "Sti", disabled: !context.path },
+          { id: "copy-branch", label: "Gren", disabled: !context.branch },
+          { id: "copy-thread", label: "Trådlenke" },
+          { id: "copy-title", label: "Trådtittel" },
+          { id: "copy-id", label: "Tråd-ID" },
+        ],
+      },
       { id: "project-settings", label: "Prosjektinnstillinger", disabled: !context.canOpenProjectSettings },
     ],
     [

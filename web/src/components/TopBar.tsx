@@ -1,4 +1,5 @@
 import { shortcutHint } from "../lib/keybindings.ts";
+import { threadCopyTargets } from "../lib/sidebar-model.ts";
 import { legacyOverridesV2 } from "./settings/keybindings-v2-model.ts";
 import { buildSnoozeMenu, normalizeSnoozeRules } from "./settings/threads-settings-model.ts";
 import { ThreadTitleMenu, threadTitleMenu, TitleRenameField, type TitleMenuEntry } from "./ThreadTitleMenu.tsx";
@@ -29,6 +30,8 @@ export interface TopBarProps {
   runningActionId: string | null;
   onNewThread?: () => void;
   onOpenProjectSettings?: () => void;
+  /** Opens Settings › Tråder to customize snooze options. */
+  onOpenSnoozeSettings?: () => void;
   /** «Bunnterminal»: the interactive shell under the composer. */
   bottomTerminalOpen?: boolean;
   onToggleBottomTerminal?: () => void;
@@ -105,7 +108,7 @@ function Menu({ label, icon, open, setOpen, root, trigger, children, disabled }:
 export function TopBar({
   sidebarOpen, usageOpen, onRegenerateTitle, onToggleSidebar, gitPanelOpen = false, onToggleGitPanel,
   detailsOpen = false, onToggleDetails, liveChildren = 0, onOpenLinkReview, onDeleteThread, onRunProjectAction, runningActionId, onNewThread, onOpenProjectSettings,
-  bottomTerminalOpen = false, onToggleBottomTerminal, onFindInThread, onNewThreadOnBranch, notify,
+  onOpenSnoozeSettings, bottomTerminalOpen = false, onToggleBottomTerminal, onFindInThread, onNewThreadOnBranch, notify,
 }: TopBarProps) {
   const store = useAppStore();
   const { project, thread, gitStatus, settings, timeline, updateSettings, updateThread, reportError } = store;
@@ -123,8 +126,11 @@ export function TopBar({
   const dark = settings.theme === "dark" || (settings.theme === "system" && prefersDark);
 
   const branch = gitStatus?.branch ?? thread?.branch ?? null;
+  const copyTargets = thread ? threadCopyTargets(thread, { projectPath: project?.path, branch }) : null;
   const titleGroups = thread ? threadTitleMenu(thread, {
-    branch, running: store.running, hasPrompt: !!firstPrompt, canDelete: !!onDeleteThread, canOpenProjectSettings: !!onOpenProjectSettings,
+    branch: copyTargets?.branch ?? null, path: copyTargets?.path ?? null,
+    running: store.running, hasPrompt: !!firstPrompt, canDelete: !!onDeleteThread,
+    canOpenProjectSettings: !!onOpenProjectSettings, canOpenSnoozeSettings: !!onOpenSnoozeSettings,
     snoozeOptions: buildSnoozeMenu(normalizeSnoozeRules(settings.snoozeOptions, settings.snoozePresets), Date.now())
       .flatMap((option) => option.at === null ? [] : [{ label: option.label, time: option.time, at: option.at }]),
   }) : [];
@@ -135,7 +141,7 @@ export function TopBar({
 
   /** Runs a «Trådvalg» entry from the title dropdown. */
   function titleAction(entry: TitleMenuEntry) {
-    if (!thread) return;
+    if (!thread || !copyTargets) return;
     const act = (task: () => unknown) => { void Promise.resolve().then(task).catch(reportError); };
     switch (entry.id) {
       case "find": return onFindInThread?.();
@@ -144,10 +150,14 @@ export function TopBar({
       case "settle": return act(() => updateThread(thread.id, { archived: true, unread: false }).then(() => notify?.("Tråden er fullført")));
       case "snooze": return act(() => updateThread(thread.id, { snoozedUntil: entry.at ?? null }).then(() => notify?.(`Slumret til ${entry.hint ?? ""}`.trim())));
       case "unsnooze": return act(() => updateThread(thread.id, { snoozedUntil: null }));
+      case "snooze-settings": return onOpenSnoozeSettings?.();
       case "rename": return setRenaming(true);
       case "regenerate": return act(() => onRegenerateTitle(thread));
-      case "copy-id": return copy(thread.id, "Tråd-ID-en er kopiert");
-      case "copy-title": return copy(thread.title || "Ny tråd", "Trådtittelen er kopiert");
+      case "copy-path": return copyTargets.path ? copy(copyTargets.path, "Stien er kopiert") : undefined;
+      case "copy-branch": return copyTargets.branch ? copy(copyTargets.branch, "Grenen er kopiert") : undefined;
+      case "copy-thread": return copy(copyTargets.thread, "Trådlenken er kopiert");
+      case "copy-title": return copy(copyTargets.title, "Trådtittelen er kopiert");
+      case "copy-id": return copy(copyTargets.id, "Tråd-ID-en er kopiert");
       case "project-settings": return onOpenProjectSettings?.();
       case "archive": return act(() => updateThread(thread.id, { archived: true, unread: false, pinned: false, snoozedUntil: null })
         .then(() => notify?.("Tråden er arkivert")));

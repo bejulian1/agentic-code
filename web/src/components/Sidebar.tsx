@@ -8,12 +8,12 @@ import {
 } from "react";
 import {
   AlarmClock, AlarmClockOff, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
-  CircleCheck, CircleDot, Clock3, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, Layers, ListTree, Monitor, Pencil, Pin, PinOff,
+  CircleCheck, CircleDot, Clock3, Copy, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, Hash, Layers, Link2, ListTree, Monitor, Pencil, Pin, PinOff,
   Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquarePen, SquareTerminal, Target, Trash2, X,
 } from "lucide-react";
 import type { AgentStatus, Project, Thread, WorkspaceDiffStats } from "../../../shared/protocol.ts";
 import {
-  childCounts, formatDiffDelta, machineLabel, rowItems, showMoreLabel, sidebarRowLayout, visibleProjectThreads,
+  childCounts, formatDiffDelta, machineLabel, rowItems, showMoreLabel, sidebarRowLayout, threadCopyTargets, visibleProjectThreads,
 } from "../lib/sidebar-model.ts";
 import { DEFAULT_SIDEBAR_ROW, type SidebarRowItemId, type SidebarRowLayout } from "./settings/appearance-v2-model.ts";
 import { resolveLabs } from "./settings/MaintenanceLabsSettingsV2.tsx";
@@ -553,6 +553,8 @@ export interface SidebarProps {
   reviewsOpen?: "prs" | "issues" | null;
   /** Back/forward through visited threads. */
   history?: { canBack: boolean; canForward: boolean; back: () => void; forward: () => void };
+  /** Short toast notice for clipboard copy and snooze feedback. */
+  notify?: (message: string) => void;
 }
 
 /** Remembers when each thread started working, so «Jobber 18s» counts from the start of the turn. */
@@ -588,10 +590,10 @@ function localInputValue(at: number) {
 
 export function Sidebar({
   open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
-  onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false, onOpenReviews, reviewsOpen = null, history,
+  onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false, onOpenReviews, reviewsOpen = null, history, notify,
 }: SidebarProps) {
   const {
-    agents, readyAgents, projects, threads, projectId, threadId, settings, newThread, selectThread, updateThread,
+    agents, readyAgents, projects, threads, projectId, threadId, gitStatus, settings, newThread, selectThread, updateThread,
     updateSettings, reportError, createThread, refresh, diffStats,
   } = useAppStore();
   const narrow = useNarrowSidebar();
@@ -710,9 +712,16 @@ export function Sidebar({
     void updateThread(thread.id, change).catch(reportError);
   }
 
-  function snooze(thread: Thread, until: number | null) {
+  function copyText(text: string, message: string) {
+    void navigator.clipboard?.writeText(text).then(() => notify?.(message), () => notify?.("Kunne ikke kopiere til utklippstavlen."));
+  }
+
+  function snooze(thread: Thread, until: number | null, hint?: string) {
     setNow(Date.now());
-    patch(thread, { snoozedUntil: until });
+    void updateThread(thread.id, { snoozedUntil: until }).then(() => {
+      if (until === null) notify?.("Slumring er fjernet");
+      else notify?.(`Slumret til ${hint ?? formatWake(until, Date.now())}`);
+    }, reportError);
   }
 
   const openMenu = (thread: Thread) => (point: { x: number; y: number }, trigger: HTMLElement) =>
@@ -751,7 +760,7 @@ export function Sidebar({
     return [
       snoozeOptions().map((option) => ({
         label: `${option.label} · ${option.time}`, icon: option.relative ? <Clock3 size={14} /> : <AlarmClock size={14} />,
-        onSelect: () => snooze(thread, option.at),
+        onSelect: () => snooze(thread, option.at, option.time),
       })),
       [
         { label: "Velg tidspunkt …", icon: <CalendarClock size={14} />,
@@ -764,7 +773,10 @@ export function Sidebar({
   function menuGroups(thread: Thread): ThreadMenuItem[][] {
     const project = projectById.get(thread.projectId);
     const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > now;
+    const activeBranch = thread.id === threadId ? gitStatus?.branch ?? thread.branch : thread.branch;
+    const copy = threadCopyTargets(thread, { projectPath: project?.path, branch: activeBranch });
     const target = thread.branch && !thread.worktreePath ? thread.branch : project?.name ?? "prosjektet";
+    const canSnooze = !thread.archived && !isWorking(thread);
     return [
       [
         { label: thread.branch && !thread.worktreePath ? `Ny tråd på ${target}` : `Ny tråd i ${target}`,
@@ -774,10 +786,33 @@ export function Sidebar({
         thread.archived
           ? { label: "Flytt tilbake til innboks", icon: <ArchiveRestore size={14} />, onSelect: () => patch(thread, { archived: false }) }
           : { label: "Merk som ferdig", icon: <Check size={14} />, onSelect: () => patch(thread, { archived: true, unread: false }) },
-        ...(snoozed ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
-          : thread.archived || isWorking(thread) ? [] : snoozeOptions()
-            .map(option => ({ label: `Slumre · ${option.label} (${option.time})`, icon: <Clock3 size={14} />,
-              onSelect: () => snooze(thread, option.at) }))),
+      ],
+      [
+        ...(snoozed
+          ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
+          : canSnooze ? [
+            ...snoozeOptions().map((option) => ({
+              label: `Slumre · ${option.label} (${option.time})`,
+              icon: option.relative ? <Clock3 size={14} /> : <AlarmClock size={14} />,
+              onSelect: () => snooze(thread, option.at, option.time),
+            })),
+            { label: "Slumre · Velg tidspunkt …", icon: <CalendarClock size={14} />,
+              onSelect: () => setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) }) },
+            { label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />,
+              onSelect: () => act(() => onOpenSettings("threads"), false) },
+          ] : []),
+      ],
+      [
+        { label: "Kopier sti", icon: <Folder size={14} />, disabled: !copy.path,
+          onSelect: () => { if (copy.path) copyText(copy.path, "Stien er kopiert"); } },
+        { label: "Kopier gren", icon: <GitBranch size={14} />, disabled: !copy.branch,
+          onSelect: () => { if (copy.branch) copyText(copy.branch, "Grenen er kopiert"); } },
+        { label: "Kopier trådlenke", icon: <Link2 size={14} />,
+          onSelect: () => copyText(copy.thread, "Trådlenken er kopiert") },
+        { label: "Kopier trådtittel", icon: <Copy size={14} />,
+          onSelect: () => copyText(copy.title, "Trådtittelen er kopiert") },
+        { label: "Kopier tråd-ID", icon: <Hash size={14} />,
+          onSelect: () => copyText(copy.id, "Tråd-ID-en er kopiert") },
       ],
       [
         { label: "Gi nytt navn", icon: <Pencil size={14} />, onSelect: () => setRenamingId(thread.id) },

@@ -4,7 +4,7 @@ import { after, test } from "node:test";
 import type { AgentStatus, Project, Thread } from "../../shared/protocol.ts";
 import {
   childCounts, compactCount, formatDiffDelta, hoverCardModel, hoverCardPosition, HOVER_CARD_DELAY_MS, machineLabel, prStack, rowItems,
-  showMoreLabel, sidebarRowLayout, visibleProjectThreads,
+  showMoreLabel, sidebarRowLayout, threadCopyTargets, threadDeepLink, visibleProjectThreads,
 } from "../src/lib/sidebar-model.ts";
 import { DEFAULT_SIDEBAR_ROW } from "../src/components/settings/appearance-v2-model.ts";
 import { closeSsr, loadModule, render } from "./ssr-render.ts";
@@ -150,4 +150,32 @@ test("Sidebar wires grouped rows, «Vis N flere», badges and the hover card", a
   assert.match(twoLine, /Mål/);
   const quiet = render(ThreadCard, { ...base, thread: thread("q"), twoLine: true, diff: { additions: 0, deletions: 0, files: 0 } });
   assert.doesNotMatch(quiet, /t3-diff-delta/);
+});
+
+test("threadCopyTargets and Sidebar right-click menu expose path, branch, thread link, title, ID and snooze actions", () => {
+  const worktreeThread = thread("t-42", { title: "Fiks innlogging", branch: "feat/auth", worktreePath: "/wt/auth" });
+  assert.deepEqual(threadCopyTargets(worktreeThread, { projectPath: "/repo/app", origin: "http://127.0.0.1:4321" }), {
+    path: "/wt/auth",
+    branch: "feat/auth",
+    thread: "http://127.0.0.1:4321/?thread=t-42",
+    title: "Fiks innlogging",
+    id: "t-42",
+  });
+  // Falls back to project path and active branch when worktreePath / thread.branch are absent.
+  assert.deepEqual(threadCopyTargets(thread("t-43", { title: "", branch: null }), { projectPath: "/repo/app", branch: "main", origin: "" }), {
+    path: "/repo/app",
+    branch: "main",
+    thread: "thread:t-43",
+    title: "Ny tråd",
+    id: "t-43",
+  });
+  assert.equal(threadDeepLink("a/b", "http://localhost:4321/"), "http://localhost:4321/?thread=a%2Fb");
+
+  const sidebar = source("../src/components/Sidebar.tsx");
+  for (const label of [
+    "Kopier sti", "Kopier gren", "Kopier trådlenke", "Kopier trådtittel", "Kopier tråd-ID",
+    "Slumre · Velg tidspunkt …", "Rediger slumrealternativer",
+  ]) {
+    assert.ok(sidebar.includes(label), `Sidebar mangler kontekstmenyvalg: ${label}`);
+  }
 });

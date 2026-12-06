@@ -78,7 +78,8 @@ test("the thread title menu has T3's entries, submenus and enabled states", asyn
   const { threadTitleMenu, ThreadTitleMenu } = await loadModule<typeof import("../src/components/ThreadTitleMenu.tsx")>(
     "/src/components/ThreadTitleMenu.tsx");
   const context = {
-    branch: "main", running: false, hasPrompt: true, canDelete: true, canOpenProjectSettings: true, now: 1_000,
+    branch: "main", path: "/repo/agentic-code", running: false, hasPrompt: true, canDelete: true,
+    canOpenProjectSettings: true, canOpenSnoozeSettings: true, now: 1_000,
     snoozeOptions: [{ label: "Om 1 time", time: "14:05", at: 3_601_000 }],
   };
   const groups = threadTitleMenu({ pinned: false, archived: false, snoozedUntil: null }, context);
@@ -89,14 +90,21 @@ test("the thread title menu has T3's entries, submenus and enabled states", asyn
     ["Arkiver tråd", "Slett"],
   ]);
   const flat = groups.flat();
-  assert.deepEqual(flat.find((entry) => entry.id === "copy-menu")?.submenu?.map((entry) => entry.label), ["Tråd-ID", "Trådtittel"]);
-  assert.deepEqual(flat.find((entry) => entry.id === "snooze-menu")?.submenu, [{ id: "snooze", label: "Om 1 time", hint: "14:05", at: 3_601_000 }]);
+  assert.deepEqual(flat.find((entry) => entry.id === "copy-menu")?.submenu?.map((entry) => entry.label),
+    ["Sti", "Gren", "Trådlenke", "Trådtittel", "Tråd-ID"]);
+  assert.deepEqual(flat.find((entry) => entry.id === "snooze-menu")?.submenu, [
+    { id: "snooze", label: "Om 1 time", hint: "14:05", at: 3_601_000 },
+    { id: "snooze-settings", label: "Rediger slumrealternativer" },
+  ]);
   assert.equal(flat.find((entry) => entry.id === "delete")?.danger, true);
 
-  const busy = threadTitleMenu({ pinned: true, archived: false, snoozedUntil: 5_000 }, { ...context, running: true, hasPrompt: false, branch: null }).flat();
+  const busy = threadTitleMenu({ pinned: true, archived: false, snoozedUntil: 5_000 }, { ...context, running: true, hasPrompt: false, branch: null, path: null }).flat();
   const state = (id: string) => busy.find((entry) => entry.id === id);
   assert.equal(state("pin")?.label, "Løsne tråd");
   assert.equal(state("new-on-branch")?.label, "Ny tråd i prosjektet");
+  assert.equal(state("copy-menu")?.submenu?.find((entry) => entry.id === "copy-path")?.disabled, true);
+  assert.equal(state("copy-menu")?.submenu?.find((entry) => entry.id === "copy-branch")?.disabled, true);
+  assert.equal(state("copy-menu")?.submenu?.find((entry) => entry.id === "copy-id")?.disabled, undefined);
   for (const id of ["settle", "snooze-menu", "regenerate", "archive", "delete"]) assert.equal(state(id)?.disabled, true, id);
   const snoozed = threadTitleMenu({ pinned: false, archived: false, snoozedUntil: 5_000 }, context).flat();
   assert.equal(snoozed.find((entry) => entry.id === "snooze-menu")?.submenu?.[0].label, "Fjern slumring");

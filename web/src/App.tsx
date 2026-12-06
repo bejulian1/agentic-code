@@ -168,6 +168,16 @@ export function App() {
     store.selectThread(next.entries[next.index]);
     navigateWorkspace();
   }
+  const deepLinked = useRef(false);
+  useEffect(() => {
+    if (deepLinked.current || !threads.length) return;
+    const requested = new URLSearchParams(window.location.search).get("thread");
+    if (!requested) { deepLinked.current = true; return; }
+    if (threads.some((entry) => entry.id === requested)) {
+      deepLinked.current = true;
+      store.selectThread(requested);
+    }
+  }, [threads, store]);
   useEffect(() => {
     if (overlay?.kind === "project" && !settingsProject ||
         (overlay?.kind === "delete" || overlay?.kind === "review") && !targetThread) setOverlay(null);
@@ -497,7 +507,7 @@ export function App() {
       onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })}
       usageOpen={usage} onOpenReviews={openReviews} reviewsOpen={reviews}
       history={{ canBack: canTravel(history, -1, threadExists), canForward: canTravel(history, 1, threadExists), back: () => go(-1), forward: () => go(1) }}
-      onDeleteThread={t => show({ kind: "delete", id: t.id })} />
+      onDeleteThread={t => show({ kind: "delete", id: t.id })} notify={notify} />
     <div className="flex min-w-0 flex-1 flex-col">
       <TopBar sidebarOpen={sidebarOpen} usageOpen={usage} onToggleSidebar={() => narrow ? setDrawer(!drawer) : setDesktopSidebar(!desktopSidebar)}
         gitPanelOpen={panelOpen} onToggleGitPanel={() => panelOpen ? closePanel() : panel.setOpen(true)}
@@ -506,6 +516,7 @@ export function App() {
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
         onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
         onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined}
+        onOpenSnoozeSettings={() => show({ kind: "settings", section: "threads" })}
         bottomTerminalOpen={bottomTerminal && !!project} onToggleBottomTerminal={() => toggleBottomTerminal()} notify={notify}
         onFindInThread={() => runCommand("find-thread")}
         onNewThreadOnBranch={(source, branch) => {
