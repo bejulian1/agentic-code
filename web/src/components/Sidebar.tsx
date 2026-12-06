@@ -1,23 +1,33 @@
 import { shortcutHint } from "../lib/keybindings.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
-  type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
 import {
-  AlarmClockOff, ArchiveRestore, Bot, ChartNoAxesColumn, Check, ChevronDown, ChevronRight, CircleCheck, CircleDot, Clock3,
-  Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, ListTree, Pencil, Pin, PinOff, Plus, Search,
-  Settings, SquarePen, SquareTerminal, Trash2, X,
+  AlarmClock, AlarmClockOff, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
+  CircleCheck, CircleDot, Clock3, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, ListTree, Pencil, Pin, PinOff,
+  Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquarePen, SquareTerminal, Trash2, X,
 } from "lucide-react";
 import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
+import { clampSidebarWidth, separatorKey, SIDEBAR_WIDTH } from "../lib/navigation.ts";
 import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
+import { ModalFrame, outlineButtonClass, primaryButtonClass } from "./SettingsPrimitives.tsx";
 
 const narrowQuery = "(width < 860px)";
 /** Smaller, quieter icon triggers for the top chrome. */
 const quietButton = "inline-grid size-6.5 shrink-0 place-items-center rounded-md text-faint hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground focus-visible:outline-2 focus-visible:outline-ring";
+/** Compact hover actions on a thread card: 20 px tall so they sit inside the top metadata row. */
+const quickAction = "inline-grid h-5 w-6 shrink-0 place-items-center rounded text-muted hover:bg-hover hover:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
 const iconButton = "inline-grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
-const sidebarSurface = "h-dvh w-[264px] max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-sidebar text-foreground";
+const sidebarSurface = "h-dvh max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-sidebar text-foreground";
+const WIDTH_KEY = "agentic.sidebar.width";
+
+function readSidebarWidth() {
+  try { const value = Number(localStorage.getItem(WIDTH_KEY)); return value ? clampSidebarWidth(value) : SIDEBAR_WIDTH.default; }
+  catch { return SIDEBAR_WIDTH.default; }
+}
 
 function subscribeToWidth(onChange: () => void) {
   const media = window.matchMedia(narrowQuery);
@@ -50,6 +60,8 @@ export interface SidebarFilter {
   separateWorking: boolean;
   projectId?: string | null;
   query?: string;
+  /** Only threads carrying this tag. */
+  tag?: string | null;
   projects?: readonly Pick<Project, "id" | "name">[];
 }
 
@@ -65,6 +77,7 @@ export function getSidebarSections(threads: readonly Thread[], filter: SidebarFi
   const names = new Map(filter.projects?.map(({ id, name }) => [id, name]));
   const matches = (thread: Thread) => {
     if (filter.projectId && thread.projectId !== filter.projectId) return false;
+    if (filter.tag && !thread.tags.includes(filter.tag)) return false;
     if (!terms.length) return true;
     const haystack = normalize([thread.title, names.get(thread.projectId), thread.branch,
       thread.linkedReview && `#${thread.linkedReview.number}`].filter(Boolean).join(" "));
@@ -77,7 +90,16 @@ export function getSidebarSections(threads: readonly Thread[], filter: SidebarFi
     inbox: filter.separateWorking ? active.filter((thread) => !isWorking(thread)) : active,
     working: filter.separateWorking ? active.filter(isWorking) : [],
     settled: ordered.filter((thread) => thread.archived),
+    snoozed: ordered.filter((thread) => !thread.archived && !!thread.snoozedUntil && thread.snoozedUntil > now)
+      .sort((a, b) => (a.snoozedUntil ?? 0) - (b.snoozedUntil ?? 0)),
   };
+}
+
+/** Tags on threads that are still in play, most used first. */
+export function sidebarTags(threads: readonly Pick<Thread, "tags" | "archived">[]) {
+  const counts = new Map<string, number>();
+  for (const thread of threads) if (!thread.archived) for (const tag of thread.tags) counts.set(tag, (counts.get(tag) ?? 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], "nb")).map(([tag]) => tag);
 }
 
 /** Compact Norwegian age or duration: «nå», «45s», «7m», «14t», «3d», «2u». */
@@ -140,7 +162,8 @@ export interface ThreadCardProps {
   menuOpen?: boolean;
   onSelect: () => void;
   onSettle?: () => void;
-  onSnooze?: () => void;
+  /** Opens the snooze presets under the clock button. */
+  onSnooze?: (trigger: HTMLElement) => void;
   /** Opens the thread menu at the pointer (right-click) or under the given button. */
   onOpenMenu?: (point: { x: number; y: number }, trigger: HTMLElement) => void;
   onRename?: (title: string | null) => void;
@@ -230,14 +253,18 @@ export function ThreadCard({
         </span>
       </button>
       {(onSettle || onSnooze || onOpenMenu) && (
-        <div className={`pointer-events-none absolute top-1.5 right-1.5 flex gap-0.5 rounded-md p-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 ${selected ? "bg-raised" : "bg-sidebar"}`}>
-          {onSnooze && <button type="button" onClick={onSnooze} className={iconButton}
-            title="Slumre i én time" aria-label={`Slumre ${title} i én time`}><Clock3 size={13} aria-hidden="true" /></button>}
-          {onSettle && <button type="button" onClick={onSettle} className={iconButton}
-            title="Marker som ferdig" aria-label={`Marker ${title} som ferdig`}><Check size={14} aria-hidden="true" /></button>}
-          {onOpenMenu && <button type="button" aria-haspopup="menu" aria-expanded={!!menuOpen} className={iconButton} title="Flere valg"
+        // Pinned to the top metadata row (h-5) so the title on row 2 is never covered; a short fade on the left keeps
+        // the clipped metadata from ending in a hard edge.
+        <div className={`pointer-events-none absolute top-1.5 right-1.5 flex h-5 items-center gap-0.5 rounded opacity-0 transition-opacity duration-150 before:pointer-events-none before:absolute before:inset-y-0 before:-left-4 before:w-4 before:bg-linear-to-l before:to-transparent ${selected ? "before:from-raised" : "before:from-(--quick-bg)"} group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 ${selected ? "bg-raised" : "bg-(--quick-bg)"}`}
+          /* The row is hover/70 over the sidebar while the actions show; match it with a solid colour. */
+          style={{ "--quick-bg": "color-mix(in srgb, var(--hover) 70%, var(--sidebar))" } as CSSProperties}>
+          {onSnooze && <button type="button" onClick={(event) => onSnooze(event.currentTarget)} className={quickAction} aria-haspopup="menu"
+            title="Slumre …" aria-label={`Slumre ${title}`}><Clock3 size={12} aria-hidden="true" /></button>}
+          {onSettle && <button type="button" onClick={onSettle} className={quickAction}
+            title="Marker som ferdig" aria-label={`Marker ${title} som ferdig`}><Check size={13} aria-hidden="true" /></button>}
+          {onOpenMenu && <button type="button" aria-haspopup="menu" aria-expanded={!!menuOpen} className={quickAction} title="Flere valg"
             aria-label={`Flere valg for ${title}`} onClick={(event) => onOpenMenu(menuPoint(event), event.currentTarget)}>
-            <Ellipsis size={14} aria-hidden="true" /></button>}
+            <Ellipsis size={13} aria-hidden="true" /></button>}
         </div>
       )}
     </li>
@@ -245,9 +272,11 @@ export function ThreadCard({
 }
 
 /** One muted line per settled thread, as in the collapsed archive. */
-export function SettledRow({ thread, project, selected, now, onSelect, onRestore, onOpenMenu, renaming, onRename }: {
+export function SettledRow({ thread, project, selected, now, onSelect, onRestore, onOpenMenu, renaming, onRename,
+  restoreLabel = "Flytt tilbake til innboksen", restoreIcon, meta }: {
   thread: Thread; project?: Project; selected: boolean; now: number; onSelect: () => void; onRestore: () => void;
   onOpenMenu?: ThreadCardProps["onOpenMenu"]; renaming?: boolean; onRename?: (title: string | null) => void;
+  restoreLabel?: string; restoreIcon?: ReactNode; meta?: string;
 }) {
   const review = thread.linkedReview;
   const title = thread.title || "Ny tråd";
@@ -263,11 +292,11 @@ export function SettledRow({ thread, project, selected, now, onSelect, onRestore
         <span className="opacity-70 grayscale"><ProjectIcon project={project} size={14} /></span>
         <span className={`min-w-0 flex-1 truncate ${selected ? "text-foreground" : ""}`}>{title}</span>
         {review && <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint">{review.label === "MR" ? "!" : "#"}{review.number}</span>}
-        <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint group-hover:invisible group-focus-within:invisible">{formatAge(now - thread.updatedAt)}</span>
+        <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint group-hover:invisible group-focus-within:invisible">{meta ?? formatAge(now - thread.updatedAt)}</span>
       </button>
-      <button type="button" onClick={onRestore} title="Flytt tilbake til innboksen" aria-label={`Flytt ${title} tilbake til innboksen`}
+      <button type="button" onClick={onRestore} title={restoreLabel} aria-label={`${restoreLabel}: ${title}`}
         className={`${iconButton} pointer-events-none absolute right-1 opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100`}>
-        <ArchiveRestore size={13} aria-hidden="true" />
+        {restoreIcon ?? <ArchiveRestore size={13} aria-hidden="true" />}
       </button>
     </li>
   );
@@ -401,6 +430,11 @@ export interface SidebarProps {
   onDeleteThread?: (thread: Thread) => void;
   gitPanelOpen?: boolean;
   usageOpen?: boolean;
+  /** Footer PR and issue views; the open one is marked as current. */
+  onOpenReviews?: (mode: "prs" | "issues") => void;
+  reviewsOpen?: "prs" | "issues" | null;
+  /** Back/forward through visited threads. */
+  history?: { canBack: boolean; canForward: boolean; back: () => void; forward: () => void };
 }
 
 /** Remembers when each thread started working, so «Jobber 18s» counts from the start of the turn. */
@@ -415,6 +449,25 @@ function useWorkingSince(threads: readonly Thread[]) {
   return map;
 }
 
+/** «i morgen 08:00», «tor. 14:30» or «14:30» for when a snoozed thread wakes up. */
+export function formatWake(at: number, now = Date.now()) {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString("nb-NO", { hour: "2-digit", minute: "2-digit" });
+  const day = new Date(now);
+  day.setHours(0, 0, 0, 0);
+  const days = Math.floor((at - day.getTime()) / 86_400_000);
+  if (days <= 0) return time;
+  if (days === 1) return `i morgen ${time}`;
+  if (days < 7) return `${date.toLocaleDateString("nb-NO", { weekday: "short" })} ${time}`;
+  return `${date.toLocaleDateString("nb-NO", { day: "numeric", month: "short" })} ${time}`;
+}
+
+/** Value for a datetime-local input, in local time. */
+function localInputValue(at: number) {
+  const date = new Date(at - new Date(at).getTimezoneOffset() * 60_000);
+  return date.toISOString().slice(0, 16);
+}
+
 function snoozeDuration(minutes: number) {
   if (minutes === 1440) return "ett døgn";
   if (minutes === 60) return "én time";
@@ -425,11 +478,11 @@ function snoozeDuration(minutes: number) {
 
 export function Sidebar({
   open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
-  onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false,
+  onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false, onOpenReviews, reviewsOpen = null, history,
 }: SidebarProps) {
   const {
     agents, readyAgents, projects, threads, projectId, threadId, settings, newThread, selectThread, updateThread,
-    updateSettings, reportError, createThread,
+    updateSettings, reportError, createThread, refresh,
   } = useAppStore();
   const narrow = useNarrowSidebar();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -446,6 +499,16 @@ export function Sidebar({
   const [threadMenu, setThreadMenu] = useState<{ thread: Thread; point: { x: number; y: number }; trigger: HTMLElement } | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
+  const [snoozedOpen, setSnoozedOpen] = useState(false);
+  const [snoozeMenu, setSnoozeMenu] = useState<{ thread: Thread; point: { x: number; y: number }; trigger: HTMLElement } | null>(null);
+  const [customSnooze, setCustomSnooze] = useState<{ thread: Thread; value: string } | null>(null);
+  const [width, setWidth] = useState(readSidebarWidth);
+  const [refreshing, setRefreshing] = useState(false);
+  const drag = useRef<{ x: number; width: number } | null>(null);
+  /** Ends a resize drag; also runs on pointercancel and lost capture so `data-resizing` never sticks. */
+  const endDrag = () => { drag.current = null; delete document.documentElement.dataset.resizing; };
+  useEffect(() => endDrag, []);
   const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
   const paletteKeys = shortcutHint("palette", settings.keybindings);
   const groupByProject = settings.sidebarGroupByProject;
@@ -453,8 +516,9 @@ export function Sidebar({
   const visibleProjects = projects.filter(({ archived }) => !archived)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || a.name.localeCompare(b.name, "nb"));
   const filterProject = projects.find(({ id }) => id === projectFilter) ?? null;
-  const { inbox, working, settled } = getSidebarSections(threads, {
-    now, separateWorking, projectId: filterProject?.id ?? null, query, projects,
+  const tags = sidebarTags(threads);
+  const { inbox, working, settled, snoozed } = getSidebarSections(threads, {
+    now, separateWorking, projectId: filterProject?.id ?? null, query, projects, tag: tagFilter,
   });
   const since = useWorkingSince(threads);
   const anyWorking = threads.some(isWorking);
@@ -466,6 +530,16 @@ export function Sidebar({
   useEffect(() => {
     if (projectFilter && !filterProject) setProjectFilter(null);
   }, [projectFilter, filterProject]);
+
+  useEffect(() => {
+    if (tagFilter && !tags.includes(tagFilter)) setTagFilter(null);
+  }, [tagFilter, tags]);
+
+  function resize(next: number) {
+    const value = clampSidebarWidth(next);
+    setWidth(value);
+    try { localStorage.setItem(WIDTH_KEY, String(value)); } catch { /* private mode */ }
+  }
 
   // Live «Jobber 18s» needs a one-second tick; ages only need a minute.
   useEffect(() => {
@@ -549,6 +623,21 @@ export function Sidebar({
     } else act(() => { newThread(thread.projectId); onNavigate(); }, false);
   }
 
+  function snoozeGroups(thread: Thread): ThreadMenuItem[][] {
+    const presets = (settings.snoozePresets ?? [60, 240, 1440]).slice().sort((a, b) => a - b);
+    const morning = tomorrowMorning();
+    return [
+      presets.map((minutes) => ({ label: `Slumre i ${snoozeDuration(minutes)}`, icon: <Clock3 size={14} />,
+        onSelect: () => snooze(thread, Date.now() + minutes * 60_000) })),
+      [
+        { label: `Til ${formatWake(morning)}`, icon: <AlarmClock size={14} />, onSelect: () => snooze(thread, morning) },
+        { label: "Velg tidspunkt …", icon: <CalendarClock size={14} />,
+          onSelect: () => setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) }) },
+      ],
+      [{ label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />, onSelect: () => act(onOpenSettings, false) }],
+    ];
+  }
+
   function menuGroups(thread: Thread): ThreadMenuItem[][] {
     const project = projectById.get(thread.projectId);
     const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > now;
@@ -587,7 +676,10 @@ export function Sidebar({
       agent={agentById.get(thread.agentId)} selected={thread.id === threadId} hideProject={hideProject}
       status={threadStatus(thread, now, since.get(thread.id))} onSelect={() => openThread(thread)}
       onSettle={() => patch(thread, { archived: true, unread: false })}
-      onSnooze={isWorking(thread) ? undefined : () => snooze(thread, Date.now() + (settings.snoozePresets?.[0] ?? 60) * 60_000)}
+      onSnooze={isWorking(thread) ? undefined : (trigger) => {
+        const rect = trigger.getBoundingClientRect();
+        setSnoozeMenu((current) => current?.trigger === trigger ? null : { thread, point: { x: rect.left, y: rect.bottom + 4 }, trigger });
+      }}
       onOpenMenu={openMenu(thread)} menuOpen={threadMenu?.thread.id === thread.id} renaming={renamingId === thread.id}
       onRename={rename(thread)} />;
   }
@@ -640,16 +732,17 @@ export function Sidebar({
           <SquareTerminal size={12} aria-hidden="true" />
         </span>
         <span id="workspace-sidebar-title" className="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold tracking-tight">Agentic Code</span>
+        {history && <div role="group" aria-label="Historikk" className="t3-nav-arrows">
+          <button type="button" className={quietButton} disabled={!history.canBack} title="Tilbake (Alt+←)" aria-label="Gå tilbake" aria-keyshortcuts="Alt+ArrowLeft"
+            onClick={history.back}><ArrowLeft size={14} aria-hidden="true" /></button>
+          <button type="button" className={quietButton} disabled={!history.canForward} title="Fram (Alt+→)" aria-label="Gå fram" aria-keyshortcuts="Alt+ArrowRight"
+            onClick={history.forward}><ArrowRight size={14} aria-hidden="true" /></button>
+        </div>}
         <div role="group" aria-label="Snarveier" className="flex shrink-0 items-center">
           <button type="button" className={quietButton} title={newThreadKeys.label ? `Ny tråd (${newThreadKeys.label})` : "Ny tråd"} aria-label="Ny tråd" aria-keyshortcuts={newThreadKeys.aria}
             onClick={() => act(() => { newThread(filterProject?.id); onNavigate(); }, false)}><SquarePen size={14} aria-hidden="true" /></button>
           <button type="button" className={quietButton} title="Nytt prosjekt" aria-label="Nytt prosjekt"
             onClick={() => act(onAddProject, false)}><FolderPlus size={14} aria-hidden="true" /></button>
-          <button type="button" className={quietButton} aria-pressed={groupByProject}
-            title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
-            onClick={() => { void updateSettings({ sidebarGroupByProject: !groupByProject }).catch(reportError); }}>
-            <ListTree size={14} aria-hidden="true" />
-          </button>
           {narrow && <button type="button" onClick={onClose} className={quietButton} aria-label="Lukk sidepanelet"><X size={15} aria-hidden="true" /></button>}
         </div>
       </div>
@@ -714,8 +807,17 @@ export function Sidebar({
               </div>
             )}
           </div>
+          <button type="button" className={quietButton} aria-pressed={groupByProject}
+            title={groupByProject ? "Vis som én innboks" : "Grupper etter prosjekt"} aria-label="Grupper etter prosjekt"
+            onClick={() => { void updateSettings({ sidebarGroupByProject: !groupByProject }).catch(reportError); }}>
+            <ListTree size={14} aria-hidden="true" />
+          </button>
         </div>
       </div>
+      {tags.length > 0 && <div role="group" aria-label="Filtrer på merkelapp" className="t3-tag-filters mt-1.5">
+        {tags.slice(0, 12).map((tag) => <button key={tag} type="button" className="t3-tag-filter" aria-pressed={tagFilter === tag}
+          onClick={() => setTagFilter(tagFilter === tag ? null : tag)}>#{tag}</button>)}
+      </div>}
       <nav aria-label="Innboks" className="mt-1 min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-2">
         {groupByProject ? <>
           {grouped}
@@ -726,11 +828,22 @@ export function Sidebar({
           {!inbox.length && <p className="px-2.5 py-2 text-xs text-muted">{emptyText}</p>}
         </>}
       </nav>
-      {(working.length > 0 || settled.length > 0) && (
+      {(working.length > 0 || settled.length > 0 || snoozed.length > 0) && (
         <div className="flex max-h-[55%] min-h-0 shrink-0 flex-col gap-0.5 overflow-y-auto overscroll-contain border-t border-border px-2 py-1.5">
           {working.length > 0 && (
             <DockSection id="sidebar-working" label="Arbeider" count={working.length} open={workingOpen} onToggle={() => setWorkingOpen(!workingOpen)}>
               <ul className="space-y-px pb-1">{working.map((thread) => card(thread))}</ul>
+            </DockSection>
+          )}
+          {snoozed.length > 0 && (
+            <DockSection id="sidebar-snoozed" label="Slumret" count={snoozed.length} open={snoozedOpen} onToggle={() => setSnoozedOpen(!snoozedOpen)}>
+              <ul className="space-y-px pb-1">
+                {snoozed.map((thread) => <SettledRow key={thread.id} thread={thread} project={projectById.get(thread.projectId)}
+                  selected={thread.id === threadId} now={now} onSelect={() => openThread(thread)} onOpenMenu={openMenu(thread)}
+                  renaming={renamingId === thread.id} onRename={rename(thread)} meta={formatWake(thread.snoozedUntil ?? now, now)}
+                  restoreLabel="Fjern slumring" restoreIcon={<AlarmClockOff size={13} aria-hidden="true" />}
+                  onRestore={() => snooze(thread, null)} />)}
+              </ul>
             </DockSection>
           )}
           {settled.length > 0 && (
@@ -745,16 +858,29 @@ export function Sidebar({
           )}
         </div>
       )}
-      <footer className="flex shrink-0 items-center gap-0.5 border-t border-border px-2 py-1.5">
+      <footer className="t3-sidebar-footer shrink-0">
         <button type="button" className={iconButton} onClick={() => act(onOpenSettings, false)} title="Innstillinger" aria-label="Innstillinger">
           <Settings size={15} aria-hidden="true" />
         </button>
-        {onToggleGitPanel && <button type="button" className={iconButton} aria-pressed={gitPanelOpen} disabled={!projectId}
+        {onOpenReviews ? <>
+          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "prs"} disabled={!projectId}
+            onClick={() => act(() => onOpenReviews("prs"), false)} title="Pull requests" aria-label="Pull requests">
+            <GitPullRequest size={15} aria-hidden="true" />
+          </button>
+          <button type="button" className={iconButton} aria-pressed={reviewsOpen === "issues"} disabled={!projectId}
+            onClick={() => act(() => onOpenReviews("issues"), false)} title="GitHub-saker" aria-label="GitHub-saker">
+            <CircleDot size={15} aria-hidden="true" />
+          </button>
+        </> : onToggleGitPanel && <button type="button" className={iconButton} aria-pressed={gitPanelOpen} disabled={!projectId}
           onClick={() => act(onToggleGitPanel, false)} title="Git og PR" aria-label="Git og PR">
           <GitPullRequest size={15} aria-hidden="true" />
         </button>}
         <button type="button" className={iconButton} aria-pressed={usageOpen} onClick={() => act(onOpenUsage, false)} title="Bruk" aria-label="Bruk">
           <ChartNoAxesColumn size={15} aria-hidden="true" />
+        </button>
+        <button type="button" className={iconButton} disabled={refreshing} title="Oppdater" aria-label="Oppdater tråder og prosjekter"
+          onClick={() => { setRefreshing(true); void Promise.resolve(refresh()).catch(reportError).finally(() => setRefreshing(false)); }}>
+          <RefreshCw size={14} aria-hidden="true" className={refreshing ? "motion-safe:animate-spin" : ""} />
         </button>
         <button type="button" onClick={() => act(onOpenSetup, false)}
           title={`Agentoppsett · ${readyAgents.length} av ${agents.length} klare`}
@@ -765,10 +891,56 @@ export function Sidebar({
       </footer>
       {threadMenu && <ThreadContextMenu label={`Valg for ${threadMenu.thread.title || "Ny tråd"}`} point={threadMenu.point} trigger={threadMenu.trigger}
         groups={menuGroups(threads.find(({ id }) => id === threadMenu.thread.id) ?? threadMenu.thread)} onClose={closeMenu} />}
+      {snoozeMenu && <ThreadContextMenu label={`Slumre ${snoozeMenu.thread.title || "Ny tråd"}`} point={snoozeMenu.point} trigger={snoozeMenu.trigger}
+        groups={snoozeGroups(snoozeMenu.thread)} onClose={(restore) => {
+          const trigger = snoozeMenu.trigger;
+          setSnoozeMenu(null);
+          if (restore && trigger.isConnected) trigger.focus({ preventScroll: true });
+        }} />}
+      {customSnooze && <ModalFrame title="Slumre til et tidspunkt" widthClass="max-w-sm" onClose={() => setCustomSnooze(null)}>
+        <form className="grid gap-4 p-5" onSubmit={(event) => {
+          event.preventDefault();
+          const at = new Date(customSnooze.value).getTime();
+          if (!Number.isFinite(at) || at <= Date.now()) return;
+          snooze(customSnooze.thread, at);
+          setCustomSnooze(null);
+        }}>
+          <label className="grid gap-1.5 text-sm">
+            <span className="text-muted">«{customSnooze.thread.title || "Ny tråd"}» kommer tilbake i innboksen</span>
+            <input type="datetime-local" required value={customSnooze.value} min={localInputValue(Date.now())}
+              onChange={(event) => setCustomSnooze({ ...customSnooze, value: event.target.value })}
+              className="h-9 rounded-lg border border-border bg-surface px-2.5 text-sm text-foreground" />
+          </label>
+          <div className="flex justify-end gap-2">
+            <button type="button" className={outlineButtonClass} onClick={() => setCustomSnooze(null)}>Avbryt</button>
+            <button type="submit" className={primaryButtonClass} disabled={!(new Date(customSnooze.value).getTime() > Date.now())}>Slumre</button>
+          </div>
+        </form>
+      </ModalFrame>}
     </div>
   );
 
-  if (!narrow) return <aside id="workspace-sidebar" aria-labelledby="workspace-sidebar-title" className={`${sidebarSurface} shrink-0`}>{contents}</aside>;
+  if (!narrow) return <aside id="workspace-sidebar" aria-labelledby="workspace-sidebar-title" className={`${sidebarSurface.replace(" overflow-hidden", "")} relative shrink-0`}
+    style={{ width }}>
+    {contents}
+    <div role="separator" aria-orientation="vertical" aria-label="Endre bredden på sidepanelet" tabIndex={0} className="t3-sidebar-resize"
+      aria-valuemin={SIDEBAR_WIDTH.min} aria-valuemax={SIDEBAR_WIDTH.max} aria-valuenow={width}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.currentTarget.setPointerCapture(event.pointerId);
+        drag.current = { x: event.clientX, width };
+        document.documentElement.dataset.resizing = "col";
+      }}
+      onPointerMove={(event) => { if (drag.current) resize(drag.current.width + event.clientX - drag.current.x); }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+      onDoubleClick={() => resize(SIDEBAR_WIDTH.default)}
+      onKeyDown={(event) => {
+        const next = separatorKey(event.key, event.shiftKey, width, SIDEBAR_WIDTH, 1);
+        if (next !== null) { event.preventDefault(); resize(next); }
+      }} />
+  </aside>;
 
   return (
     <dialog ref={dialog} id="workspace-sidebar" role="dialog" aria-labelledby="workspace-sidebar-title" aria-modal="true"
@@ -783,6 +955,7 @@ export function Sidebar({
         event.preventDefault();
         (event.shiftKey ? controls.at(-1) : controls[0])?.focus();
       }}
+      style={{ width: Math.min(width, 340) }}
       className={`${sidebarSurface} fixed inset-y-0 left-0 m-0 max-h-none border-y-0 border-l-0 p-0 shadow-2xl backdrop:bg-black/50`}>
       {contents}
     </dialog>

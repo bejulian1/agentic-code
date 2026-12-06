@@ -18,7 +18,7 @@
     "build": "npm run typecheck && vite build --config web/vite.config.ts",
     "start": "node --experimental-strip-types server/src/index.ts",
     "demo": "node --experimental-strip-types server/src/demo.ts",
-    "test": "node --experimental-strip-types --test \"shared/test/*.test.ts\" \"server/test/*.test.ts\"",
+    "test": "node --experimental-strip-types --test \"shared/test/*.test.ts\" \"server/test/*.test.ts\" \"web/test/*.test.ts\"",
     "typecheck": "tsc -p tsconfig.json && tsc -p server && tsc -p web && tsc -p desktop"
   },
   "dependencies": {

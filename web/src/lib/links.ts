@@ -130,3 +130,43 @@ export function looksLikeFilePath(value: string) {
   if (!match || /^\.+$/.test(match[2])) return false;
   return fileExtensions.has(match[3].toLowerCase()) || (Boolean(match[1]) && /[A-Za-z]/.test(match[3]));
 }
+
+/**
+ * Offline brand marks for well-known developer sites, matched on the host or any subdomain of it.
+ * `stack:` names a bundled SVGL mark and `agent:` an official agent mark. No favicon is ever fetched.
+ */
+const SITE_MARKS: Record<string, `stack:${string}` | `agent:${string}`> = {
+  "npmjs.com": "stack:npm", "npmjs.org": "stack:npm", "youtube.com": "stack:youtube", "youtu.be": "stack:youtube",
+  "linear.app": "stack:linear", "notion.so": "stack:notion", "notion.site": "stack:notion", "figma.com": "stack:figma",
+  "vercel.com": "stack:vercel", "vercel.app": "stack:vercel", "cloudflare.com": "stack:cloudflare", "workers.dev": "stack:cloudflare",
+  "pages.dev": "stack:cloudflare", "supabase.com": "stack:supabase", "supabase.co": "stack:supabase", "discord.com": "stack:discord",
+  "discord.gg": "stack:discord", "stripe.com": "stack:stripe", "openai.com": "stack:openai", "chatgpt.com": "stack:openai",
+  "anthropic.com": "stack:anthropic", "claude.ai": "agent:claude", "claude.com": "agent:claude", "antigravity.google": "agent:antigravity",
+  "nextjs.org": "stack:nextjs", "tailwindcss.com": "stack:tailwindcss", "nodejs.org": "stack:nodejs", "go.dev": "stack:go",
+  "golang.org": "stack:go", "pkg.go.dev": "stack:go", "react.dev": "stack:react", "reactjs.org": "stack:react",
+  "typescriptlang.org": "stack:typescript", "vite.dev": "stack:vite", "vitejs.dev": "stack:vite", "python.org": "stack:python",
+  "pypi.org": "stack:python", "rust-lang.org": "stack:rust", "crates.io": "stack:rust", "docs.rs": "stack:rust",
+  "docker.com": "stack:docker", "vuejs.org": "stack:vue", "svelte.dev": "stack:svelte", "electronjs.org": "stack:electron",
+  "postgresql.org": "stack:postgresql", "sqlite.org": "stack:sqlite",
+};
+
+export type SiteMark = { kind: "stack"; name: string } | { kind: "agent"; brand: string };
+
+export function siteMarkFor(hostname: string): SiteMark | null {
+  const host = hostname.toLowerCase().replace(/^www\./, "").replace(/\.$/, "");
+  for (let candidate = host; candidate.includes("."); candidate = candidate.slice(candidate.indexOf(".") + 1)) {
+    const mark = SITE_MARKS[candidate];
+    if (mark) return mark.startsWith("agent:") ? { kind: "agent", brand: mark.slice(6) } : { kind: "stack", name: mark.slice(6) };
+  }
+  return null;
+}
+
+/** A one-letter badge and a stable hue for hosts without a bundled mark: «example.org» → «E». */
+export function hostMonogram(hostname: string) {
+  const host = hostname.toLowerCase().replace(/^www\./, "");
+  const labels = host.split(".").filter(Boolean);
+  const name = labels.length > 2 && labels.at(-2)!.length <= 3 ? labels.at(-3)! : labels.at(-2) ?? labels[0] ?? "?";
+  let hash = 0;
+  for (const char of name) hash = (hash * 31 + char.codePointAt(0)!) >>> 0;
+  return { letter: ([...name].find((char) => /[\p{L}\p{N}]/u.test(char)) ?? "?").toLocaleUpperCase("nb"), hue: hash % 360 };
+}

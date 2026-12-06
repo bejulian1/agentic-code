@@ -23,7 +23,8 @@ export function ProjectIcon({ project, name, size = 16, className = "" }: {
   size?: number;
   className?: string;
 }) {
-  if (project?.icon && hasSiteOrStackIcon(project.icon)) return <SiteOrStackIcon name={project.icon} size={size} className={`shrink-0 ${className}`} />;
+  // Monochrome marks (Rust, Vercel, Next.js …) draw in currentColor, so pin it to the foreground on every theme.
+  if (project?.icon && hasSiteOrStackIcon(project.icon)) return <SiteOrStackIcon name={project.icon} size={size} className={`shrink-0 text-foreground ${className}`} />;
   const label = project?.name ?? name ?? "";
   if (!label) {
     return <span aria-hidden="true" style={{ width: size, height: size }}

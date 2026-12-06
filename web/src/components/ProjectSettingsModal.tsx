@@ -1,12 +1,16 @@
 import { useId, useState } from "react";
 import type { FormEvent } from "react";
-import { Folder, Plus, Trash2 } from "lucide-react";
+import { LoaderCircle, Plus, Trash2, WandSparkles } from "lucide-react";
 import type { AgentStatus, Project, ProjectAction, UpdateProject } from "../../../shared/protocol.ts";
 import {
   BrandBadge, ModalFrame, actionError, buttonClass, cardClass, dangerButtonClass, detailClass, errorClass, inputClass,
   outlineButtonClass, primaryButtonClass, selectClass,
 } from "./SettingsModal.tsx";
 import type { ActionResult, RenderAgentIcon } from "./SettingsModal.tsx";
+import { api } from "../lib/api.ts";
+import { detectProjectIcon, PROJECT_ICON_CHOICES } from "../lib/project-icon.ts";
+import { SiteOrStackIcon } from "./BrandIcons.tsx";
+import { ProjectIcon } from "./ProjectIcon.tsx";
 
 export const NO_PROJECT_FALLBACK = "none";
 const defaultColor = "#818cf8";
@@ -38,6 +42,9 @@ function ProjectSettingsForm({
   project, agents, appDefaultAgentId, onClose, onUpdateProject, onDeleteProject, renderAgentIcon,
 }: Omit<ProjectSettingsModalProps, "open">) {
   const [color, setColor] = useState(project.color ?? null);
+  const [icon, setIcon] = useState(project.icon ?? null);
+  const [detecting, setDetecting] = useState(false);
+  const [detected, setDetected] = useState<string | null | undefined>(undefined);
   const [permissionMode, setPermissionMode] = useState(project.permissionMode);
   const [defaultWorkspaceMode, setDefaultWorkspaceMode] = useState(project.defaultWorkspaceMode);
   const [defaultAgentId, setDefaultAgentId] = useState(project.defaultAgentId);
@@ -76,15 +83,15 @@ function ProjectSettingsForm({
       ...(shortcut?.trim() && { shortcut: shortcut.trim() }),
     }));
     void perform(() => onUpdateProject({
-      color, permissionMode, defaultWorkspaceMode, defaultAgentId, defaultModelId, fallbackAgentId, actions: savedActions,
+      color, icon, permissionMode, defaultWorkspaceMode, defaultAgentId, defaultModelId, fallbackAgentId, actions: savedActions,
     }));
   }
 
   return (
     <form onSubmit={save} className="grid gap-5 px-5 py-5 sm:px-6">
       <div className={`${cardClass} flex items-center gap-3 px-3 py-2.5`}>
-        <span className="grid size-9 shrink-0 place-items-center rounded-md bg-raised" style={{ color: color ?? "var(--accent)" }}>
-          <Folder size={18} aria-hidden="true" />
+        <span className="grid size-9 shrink-0 place-items-center rounded-md bg-raised">
+          <ProjectIcon project={{ name: project.name, color, icon }} size={22} />
         </span>
         <div className="min-w-0">
           <p className="break-words text-sm font-semibold">{project.name}</p>
@@ -92,6 +99,31 @@ function ProjectSettingsForm({
         </div>
       </div>
       <fieldset disabled={saving} className="grid min-w-0 gap-5">
+        <fieldset className="grid min-w-0 gap-2">
+          <legend className="mb-2 text-sm font-medium">Prosjektikon</legend>
+          <div role="radiogroup" aria-label="Prosjektikon" className="t3-icon-grid">
+            <button type="button" className="t3-icon-choice t3-icon-choice-auto" disabled={detecting}
+              title="Velg ikon ut fra filene i prosjektet"
+              onClick={async () => {
+                setDetecting(true);
+                try { const value = await detectProjectIcon(api, project.id); setDetected(value); setIcon(value); }
+                catch { setDetected(null); }
+                finally { setDetecting(false); }
+              }}>
+              {detecting ? <LoaderCircle size={14} aria-hidden="true" className="motion-safe:animate-spin" /> : <WandSparkles size={14} aria-hidden="true" />} Automatisk
+            </button>
+            <button type="button" role="radio" aria-checked={icon === null} className="t3-icon-choice" title="Monogram" aria-label="Monogram"
+              onClick={() => setIcon(null)}>
+              <ProjectIcon project={{ name: project.name, color, icon: null }} size={20} />
+            </button>
+            {PROJECT_ICON_CHOICES.map((name) => <button key={name} type="button" role="radio" aria-checked={icon === name} className="t3-icon-choice text-foreground"
+              title={name} aria-label={name} onClick={() => setIcon(name)}>
+              <SiteOrStackIcon name={name} size={20} />
+            </button>)}
+          </div>
+          {detected !== undefined && <p role="status" className="text-xs text-muted">
+            {detected ? `Fant ${detected} i prosjektet.` : "Fant ingen kjent stack – bruker monogram."}</p>}
+        </fieldset>
         <fieldset className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <legend className="mb-2 text-sm font-medium">Prosjektfarge</legend>
           {colors.map(([name, value]) => (

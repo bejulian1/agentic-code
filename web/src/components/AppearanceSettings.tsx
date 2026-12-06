@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useState, type CSSProperties } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
 import { THEME_PRESETS, type ThemeMode } from "../../../shared/protocol.ts";
 import { APPEARANCE_DEFAULTS, THEME_NAMES } from "../lib/themes.ts";
@@ -94,8 +94,26 @@ export function AppearanceSettings({ settings, busy, save }: {
   </div>;
 }
 
+/**
+ * Literal palettes for the base light (Papir) and dark (Obsidian) previews. The swatch must not inherit the
+ * current theme's variables, or «Lyst» and «Papir» render dark while the app itself is dark.
+ */
+export const SWATCH_PALETTES = {
+  light: {
+    "--bg": "#fbfbfc", "--sidebar": "#f1f1f4", "--border": "rgb(9 9 11 / 12%)", "--border-strong": "rgb(9 9 11 / 22%)",
+    "--selected": "#dbe6fd", "--accent": "#2563eb", color: "#09090b",
+  },
+  dark: {
+    "--bg": "#09090b", "--sidebar": "#0d0d10", "--border": "rgb(255 255 255 / 10%)", "--border-strong": "rgb(255 255 255 / 18%)",
+    "--selected": "rgb(59 130 246 / 22%)", "--accent": "#326bd5", color: "#f4f4f5",
+  },
+} as const;
+
 function ThemeSwatch({ mode, preset }: { mode: ThemeMode; preset?: string }) {
-  return <span className="t3-theme-swatch" data-theme-preset={preset} style={{ colorScheme: mode === "system" ? "light dark" : mode }} aria-hidden="true">
+  // Other presets bring their own variables through `[data-theme-preset]`; the base pair uses literal colours.
+  const palette = mode !== "system" && (!preset || preset === "paper" || preset === "obsidian") ? SWATCH_PALETTES[mode] : {};
+  return <span className="t3-theme-swatch" data-theme-preset={preset} data-swatch-mode={mode}
+    style={{ colorScheme: mode === "system" ? "light dark" : mode, ...palette } as CSSProperties} aria-hidden="true">
     <span className="t3-theme-swatch-rail"><i /><i /><i /></span>
     <span className="t3-theme-swatch-main"><i /><i /><b /></span>
   </span>;

@@ -5,7 +5,7 @@ import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { buildCompareUrl, detectGitRemote } from "../../shared/git-hosts.ts";
 import type { CustomGitHostConfig } from "../../shared/git-hosts.ts";
-import type { CommitResult, GitBranches, GitCommit, GitDiff, GitPullRequestInput, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
+import type { CommitResult, GitBranches, GitCommit, GitDiff, GitHubItem, GitHubList, GitPullRequestInput, GitStatusSummary, GitWorktree } from "../../shared/protocol.ts";
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_BRANCHES = ["main", "master", "trunk", "develop"];
@@ -13,6 +13,8 @@ const DIFF_LIMIT = 512 * 1024;
 
 export class GitInputError extends Error {}
 export class GitConflictError extends Error {}
+/** `git worktree remove` without `--force` refused because the worktree has modified or untracked files. */
+export class GitWorktreeDirtyError extends GitConflictError {}
 
 type GitError = NodeJS.ErrnoException & { stdout?: string; stderr?: string };
 
@@ -118,26 +120,41 @@ export async function getGitStatus(cwd: string, customHosts?: readonly CustomGit
   return { isRepo: true, ...status, worktrees: parseWorktrees(worktrees), gitHost, compareUrl };
 }
 
-export async function readDiff(cwd: string, args: string[]): Promise<string> {
+export interface DiffOutput { patch: string; truncated: boolean }
+
+/**
+ * Reads `git diff` with fixed `a/` and `b/` prefixes (so `diff.mnemonicPrefix`/`diff.noprefix` cannot change the
+ * file paths) and caps the output at DIFF_LIMIT bytes, reporting whether it was cut.
+ */
+export async function readDiffOutput(cwd: string, args: string[]): Promise<DiffOutput> {
   let output: string;
+  let truncated = false;
   try {
-    output = await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", ...args, "--"]);
+    output = await git(cwd, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/", ...args, "--"]);
   } catch (error) {
     const failure = error as GitError;
     if (failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" || !failure.message.startsWith("stdout") || failure.stdout === undefined) {
       throw error;
     }
     output = failure.stdout;
+    truncated = true;
   }
   const bytes = Buffer.from(output, "utf8");
-  if (bytes.length <= DIFF_LIMIT) return output;
+  if (bytes.length <= DIFF_LIMIT) return { patch: output, truncated };
   // Keep the byte cap without ending on a partial UTF-8 character.
-  return new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(0, DIFF_LIMIT), { stream: true });
+  return { patch: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(0, DIFF_LIMIT), { stream: true }), truncated: true };
+}
+
+export async function readDiff(cwd: string, args: string[]): Promise<string> {
+  return (await readDiffOutput(cwd, args)).patch;
 }
 
 export async function getGitDiff(cwd: string): Promise<GitDiff> {
-  const [staged, unstaged] = await Promise.all([readDiff(cwd, ["--cached"]), readDiff(cwd, [])]);
-  return { staged, unstaged };
+  const [staged, unstaged] = await Promise.all([readDiffOutput(cwd, ["--cached"]), readDiffOutput(cwd, [])]);
+  return {
+    staged: staged.patch, unstaged: unstaged.patch,
+    ...((staged.truncated || unstaged.truncated) && { truncated: { staged: staged.truncated, unstaged: unstaged.truncated } }),
+  };
 }
 
 function validatePaths(paths: string[]): void {
@@ -229,7 +246,15 @@ export async function removeGitWorktree(cwd: string, path: string, force = false
       throw new GitConflictError("Arbeidstreet ble ikke opprettet av Agentic Code.");
     }
   }
-  await git(main.path, ["worktree", "remove", ...(force ? ["--force"] : []), "--", target]);
+  try {
+    await git(main.path, ["worktree", "remove", ...(force ? ["--force"] : []), "--", target]);
+  } catch (error) {
+    const stderr = String((error as GitError).stderr ?? "");
+    if (!force && /contains modified or untracked files|use --force to delete it|is dirty/i.test(stderr)) {
+      throw new GitWorktreeDirtyError("Arbeidstreet har endringer som ikke er committet. Slett likevel for å forkaste dem.");
+    }
+    throw error;
+  }
 }
 
 export async function rollbackGitWorktree(cwd: string, path: string, branch: string) {
@@ -335,6 +360,75 @@ export async function createPullRequest(cwd: string, input: GitPullRequestInput,
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     if (error instanceof GitConflictError) throw error;
     throw new GitConflictError("GitHub CLI kunne ikke opprette pull requesten. Kontroller innlogging, gren og Git-vert.");
+  }
+}
+
+const githubFields = {
+  prs: "number,title,url,state,author,updatedAt,headRefName,isDraft,labels",
+  issues: "number,title,url,state,author,updatedAt,labels",
+} as const;
+
+function githubItems(stdout: string): GitHubItem[] {
+  const parsed: unknown = JSON.parse(stdout);
+  if (!Array.isArray(parsed)) return [];
+  return parsed.flatMap((entry): GitHubItem[] => {
+    const value = entry as Record<string, unknown>;
+    const url = typeof value.url === "string" ? URL.parse(value.url) : null;
+    if (typeof value.number !== "number" || typeof value.title !== "string" || !url || url.protocol !== "https:" || url.username || url.password) return [];
+    const author = (value.author as { login?: unknown } | null)?.login;
+    const labels = Array.isArray(value.labels) ? value.labels.flatMap((label) => typeof (label as { name?: unknown })?.name === "string"
+      ? [(label as { name: string }).name.slice(0, 64)] : []).slice(0, 8) : [];
+    return [{
+      number: value.number, title: value.title.slice(0, 512), url: url.toString(), state: typeof value.state === "string" ? value.state : "OPEN",
+      author: typeof author === "string" ? author : null, updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
+      ...(typeof value.headRefName === "string" && { branch: value.headRefName }), ...(typeof value.isDraft === "boolean" && { isDraft: value.isDraft }),
+      labels,
+    }];
+  });
+}
+
+/** The `gh -R` value for a GitHub remote: `owner/repo` on github.com and `host/owner/repo` on GitHub Enterprise. */
+export function githubRepoArgument(remoteWebUrl: string, repo: string): string | null {
+  const host = URL.parse(remoteWebUrl)?.host.toLowerCase();
+  if (!host || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
+  return host === "github.com" || host === "www.github.com" ? repo : `${host}/${repo}`;
+}
+
+/** A short, safe summary of why gh failed: authentication problems get their own reason. */
+export function describeGhFailure(stderr: string): { reason: "gh_auth" | "gh_failed"; message: string } {
+  const text = stderr.replace(/\x1b\[[0-9;]*m/g, "").trim();
+  if (/auth login|not logged in|authentication|HTTP 401|bad credentials|GH_TOKEN|requires authentication/i.test(text)) {
+    return { reason: "gh_auth", message: "GitHub CLI er ikke logget inn for denne verten. Kjør «gh auth login» og prøv igjen." };
+  }
+  const line = text.split(/\r?\n/).map((entry) => entry.trim()).find(Boolean)?.slice(0, 240);
+  return { reason: "gh_failed", message: line ? `GitHub CLI kunne ikke hente listen: ${line}` : "GitHub CLI kunne ikke hente listen." };
+}
+
+/**
+ * Open pull requests or issues through GitHub CLI. `repoArgument` pins gh to the repo shown in the header (forks and
+ * multi-remote checkouts would otherwise list the default remote). Missing gh or a non-GitHub remote yields an empty,
+ * explained list.
+ */
+export async function listGitHubItems(cwd: string, kind: "prs" | "issues", token?: string, enterprise = false, command = "gh", repoArgument?: string | null): Promise<GitHubList> {
+  try {
+    const { stdout } = await execFileAsync(command, [kind === "prs" ? "pr" : "issue", "list", ...(repoArgument ? ["-R", repoArgument] : []),
+      "--state", "open", "--limit", "40", "--json", githubFields[kind]], {
+      cwd, timeout: 30_000, maxBuffer: 2 * 1024 * 1024,
+      env: { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1",
+        ...(token && { [enterprise ? "GH_ENTERPRISE_TOKEN" : "GH_TOKEN"]: token }) },
+    });
+    return { available: true, items: githubItems(stdout) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { available: false, reason: "gh_missing", message: "Installer GitHub CLI (gh) og logg inn for å se dem her.", items: [] };
+    }
+    if (error instanceof SyntaxError) {
+      return { available: false, reason: "gh_failed", message: "GitHub CLI returnerte et svar som ikke kunne leses.", items: [] };
+    }
+    if ((error as { killed?: boolean }).killed) {
+      return { available: false, reason: "gh_failed", message: "GitHub CLI svarte ikke i tide. Prøv igjen.", items: [] };
+    }
+    return { available: false, ...describeGhFailure(String((error as GitError).stderr ?? "")), items: [] };
   }
 }
 

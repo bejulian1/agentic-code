@@ -4,19 +4,23 @@
 // KaTeX output (rendered with trust: false), Mermaid SVG (securityLevel "strict", sanitised by
 // Mermaid) and the bundled brand and file-type marks.
 import {
-  createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode,
+  createContext, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode, type RefObject,
 } from "react";
 import katex from "katex";
 import {
-  BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText,
+  BookOpen, Braces, Check, CirclePlay, Code, Copy, Database, Expand, Eye, ExternalLink, FileCode, FileCode2, FileDiff, FileText, Globe,
   Image, Info, Lightbulb, Mail, MessageSquareWarning, OctagonAlert, Package, Palette, Server, Shapes, Sigma, Terminal,
-  TriangleAlert, Workflow, type LucideIcon,
+  TriangleAlert, Workflow, X, type LucideIcon,
 } from "lucide-react";
 import { highlight, languageLabel, normalizeLanguage } from "../lib/highlight.ts";
-import { classifyLink, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, type LinkInfo } from "../lib/links.ts";
+import { buildPreviewDocument, clampPreviewHeight, previewSandbox, type ColorScheme } from "../lib/html-preview.ts";
+import { classifyLink, hostMonogram, looksLikeFilePath, referenceLabel, safeUrl, shortUrl, siteMarkFor, type LinkInfo } from "../lib/links.ts";
 import { cachedMermaid, isMermaidLanguage, renderMermaid, type MermaidResult } from "../lib/mermaid.ts";
-import { GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
+import { AgentBrandIcon, GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
+import type { AgentBrandId } from "../../../shared/agents.ts";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
+
+export { buildPreviewDocument, clampPreviewHeight, previewSandbox, previewThemeTokens, sanitizePreviewMarkup } from "../lib/html-preview.ts";
 
 if (import.meta.env) void import("katex/dist/katex.min.css");
 
@@ -38,7 +42,7 @@ export function MarkdownSettings({ math, children }: { math: boolean; children?:
 
 /* ------------------------------------------------------------------ colour scheme */
 
-export type ColorScheme = "light" | "dark";
+export type { ColorScheme } from "../lib/html-preview.ts";
 
 function documentScheme(): ColorScheme {
   if (typeof document === "undefined") return "dark";
@@ -97,26 +101,18 @@ function MathFormula({ tex, display }: { tex: string; display: boolean }) {
 
 const siteIcons: Record<string, LucideIcon> = { docs: BookOpen, npm: Package, local: Server, video: CirclePlay, mail: Mail };
 
-const siteMarks: Record<string, string> = {
-  "npmjs.com": "npm", "npmjs.org": "npm", "youtube.com": "youtube", "m.youtube.com": "youtube", "youtu.be": "youtube",
-  "linear.app": "linear", "notion.so": "notion", "notion.site": "notion", "figma.com": "figma", "vercel.com": "vercel",
-  "cloudflare.com": "cloudflare", "supabase.com": "supabase", "discord.com": "discord", "discord.gg": "discord",
-  "stripe.com": "stripe", "openai.com": "openai", "anthropic.com": "anthropic", "nextjs.org": "nextjs",
-  "tailwindcss.com": "tailwindcss", "nodejs.org": "nodejs", "go.dev": "go", "react.dev": "react",
-  "typescriptlang.org": "typescript", "vite.dev": "vite", "python.org": "python", "rust-lang.org": "rust",
-  "docker.com": "docker", "vuejs.org": "vue", "svelte.dev": "svelte", "electronjs.org": "electron",
-  "postgresql.org": "postgresql", "sqlite.org": "sqlite",
-};
-
 function LinkIcon({ info, hostname }: { info: LinkInfo; hostname: string }) {
-  if (info.kind === "git") return <GitHostBrandIcon icon={info.host} size={13} className="md-link-icon" />;
-  const host = Object.keys(siteMarks).find(key => hostname === key || hostname.endsWith("." + key));
-  if (host) return <SiteOrStackIcon name={siteMarks[host]} size={13} className="md-link-icon" />;
+  if (info.kind === "git") return <GitHostBrandIcon icon={info.host} size={13} className="md-link-icon md-brand-mark" />;
+  const mark = siteMarkFor(hostname);
+  if (mark?.kind === "stack") return <SiteOrStackIcon name={mark.name} size={13} className="md-link-icon md-brand-mark" />;
+  if (mark?.kind === "agent") return <AgentBrandIcon brand={mark.brand as AgentBrandId} size={13} className="md-link-icon md-brand-mark" />;
   if (info.kind === "site") {
     const Icon = siteIcons[info.site];
     return <Icon size={13} strokeWidth={2} aria-hidden="true" className="md-link-icon" />;
   }
-  return null;
+  // Unknown hosts get a quiet letter badge instead of a fetched favicon, so no request leaves the app.
+  const { letter, hue } = hostMonogram(hostname);
+  return <span aria-hidden="true" className="md-link-icon md-link-monogram" style={{ "--mono-hue": hue } as CSSProperties}>{letter}</span>;
 }
 
 function SmartLink({ href, label, bare }: { href: string; label?: ReactNode; bare: boolean }) {
@@ -444,103 +440,81 @@ export function canPreview(lang: string, complete: boolean) {
   return complete && previewLanguages.has(normalizeLanguage(lang));
 }
 
-/**
- * Design tokens for previews, so inline charts and mock-ups can match the app with
- * `var(--background)`, `var(--card)`, `var(--accent)` and friends. Names follow the common
- * shadcn convention; values mirror theme.css for obsidian (dark) and paper (light).
- */
-export function previewThemeTokens(scheme: ColorScheme): Record<string, string> {
-  const dark = scheme === "dark";
-  return {
-    "--background": dark ? "#111114" : "#ffffff",
-    "--foreground": dark ? "#f4f4f5" : "#09090b",
-    "--card": dark ? "#18181b" : "#fbfbfc",
-    "--card-foreground": dark ? "#f4f4f5" : "#09090b",
-    "--muted": dark ? "#1e1e22" : "#f1f1f4",
-    "--muted-foreground": dark ? "#a1a1aa" : "#52525b",
-    "--border": dark ? "rgb(255 255 255 / 10%)" : "rgb(9 9 11 / 11%)",
-    "--accent": dark ? "#3b82f6" : "#2563eb",
-    "--accent-foreground": "#ffffff",
-    "--primary": dark ? "#3b82f6" : "#2563eb",
-    "--primary-foreground": "#ffffff",
-    "--ring": dark ? "#60a5fa" : "#2563eb",
-    "--success": dark ? "#34d399" : "#047857",
-    "--warning": dark ? "#fbbf24" : "#b45309",
-    "--danger": dark ? "#fca5a5" : "#b91c1c",
-    "--chart-1": dark ? "#60a5fa" : "#2563eb",
-    "--chart-2": dark ? "#34d399" : "#059669",
-    "--chart-3": dark ? "#fbbf24" : "#d97706",
-    "--chart-4": dark ? "#f472b6" : "#db2777",
-    "--chart-5": dark ? "#a78bfa" : "#7c3aed",
-    "--radius": "10px",
-    "--font-sans": "Inter, Geist, system-ui, sans-serif",
-    "--font-mono": "\"JetBrains Mono\", ui-monospace, monospace",
-  };
-}
-
-/**
- * The document for a sandboxed preview. The frame runs without allow-same-origin, so it has an
- * opaque origin; the CSP blocks every network request, and the only message it sends is its height.
- */
-export function buildPreviewDocument(code: string, lang: string, scheme: ColorScheme, staticPreview = false) {
-  const svg = normalizeLanguage(lang) === "svg";
-  const tokens = Object.entries(previewThemeTokens(scheme)).map(([name, value]) => `${name}:${value}`).join(";");
-  const head = [
-    '<base target="_blank">',
-    "<meta charset=\"utf-8\">",
-    `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src ${staticPreview ? "'none'" : "'unsafe-inline'"}; img-src data: blob:; font-src data:; media-src data: blob:; base-uri 'none'; form-action 'none'">`,
-    "<meta name=\"referrer\" content=\"no-referrer\">",
-    `<style>:root{color-scheme:${scheme};${tokens}}html,body{margin:0;height:auto}body{padding:16px;font:14px/1.55 var(--font-sans);`
-      + "background:var(--background);color:var(--foreground)}"
-      + (svg ? "body{display:flex;justify-content:center;align-items:center;min-height:120px}svg{max-width:100%;height:auto}" : "")
-      + "img,video,canvas{max-width:100%}</style>",
-    staticPreview ? "" : "<script>(()=>{let last=0;const post=()=>{const b=document.body;if(!b)return;const h=Math.ceil(b.getBoundingClientRect().height);"
-      + "if(h!==last){last=h;parent.postMessage({agenticPreviewHeight:h},\"*\")}};"
-      + "new ResizeObserver(post).observe(document.documentElement);addEventListener(\"DOMContentLoaded\",()=>{post();"
-      + "new ResizeObserver(post).observe(document.body)});addEventListener(\"load\",post)})()</script>",
-  ].join("");
-  let body = code.replace(/^\s*<!doctype[^>]*>/i, "");
-  if (staticPreview) {
-    const template = document.createElement("template");
-    template.innerHTML = body;
-    for (const element of template.content.querySelectorAll("a, area")) {
-      while (element.firstChild) element.before(element.firstChild);
-      element.remove();
-    }
-    for (const element of template.content.querySelectorAll("meta[http-equiv], base, iframe, frame, object, embed, template")) element.remove();
-    body = template.innerHTML;
-  }
-  return `<!doctype html><html><head>${head}</head><body>${body}</body></html>`;
-}
-
-function PreviewFrame({ code, lang }: { code: string; lang: string }) {
-  const frame = useRef<HTMLIFrameElement>(null);
-  const [height, setHeight] = useState(normalizeLanguage(lang) === "svg" ? 200 : 260);
-  const scheme = useColorScheme();
-  const srcDoc = useMemo(() => buildPreviewDocument(code, lang, scheme), [code, lang, scheme]);
+function useFrameHeight(frame: RefObject<HTMLIFrameElement | null>, initial: number) {
+  const [height, setHeight] = useState(clampPreviewHeight(initial));
   useEffect(() => {
     function onMessage(event: MessageEvent) {
       if (event.source !== frame.current?.contentWindow) return;
       const value = (event.data as { agenticPreviewHeight?: unknown } | null)?.agenticPreviewHeight;
-      if (typeof value === "number" && Number.isFinite(value)) setHeight(Math.min(720, Math.max(80, Math.ceil(value))));
+      if (typeof value === "number" && Number.isFinite(value)) setHeight(clampPreviewHeight(value));
     }
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, []);
-  return (
-    <iframe ref={frame} title="Forhåndsvisning" className="md-preview" sandbox="allow-scripts" referrerPolicy="no-referrer"
-      loading="lazy" srcDoc={srcDoc} style={{ height }} />
-  );
+  }, [frame]);
+  return height;
 }
 
-export function HtmlTimelinePreview({ html, title, height }: { html: string; title?: string; height?: number }) {
+/**
+ * HTML from an agent's `html_render` call, an `html_preview` item or an HTML/SVG code block. Static by default
+ * (`sandbox=""`, `script-src 'none'`); «Kjør skript» opts this one preview in to `allow-scripts` after a click.
+ */
+export function HtmlTimelinePreview({ html, title, height: initial, lang = "html", initialMode = "preview" }: {
+  html: string; title?: string; height?: number; lang?: string; initialMode?: "preview" | "code";
+}) {
   const scheme = useColorScheme();
-  const srcDoc = useMemo(() => buildPreviewDocument(html, "html", scheme, true), [html, scheme]);
-  return <section className="overflow-hidden rounded-lg border border-border" aria-label={title || "HTML-forhåndsvisning"}>
-    {title && <h3 className="border-b border-border px-3 py-2 text-sm font-medium">{title}</h3>}
-    <iframe title={title || "HTML-forhåndsvisning"} className="md-preview" sandbox="" referrerPolicy="no-referrer" loading="lazy"
-      style={{ height: Math.max(80, Math.min(2000, height ?? 300)) }} srcDoc={srcDoc} />
-  </section>;
+  const [mode, setMode] = useState<"preview" | "code">(initialMode);
+  const [expanded, setExpanded] = useState(false);
+  const [scripts, setScripts] = useState(false);
+  const frame = useRef<HTMLIFrameElement>(null);
+  const srcDoc = useMemo(() => buildPreviewDocument(html, lang, scheme, !scripts), [html, lang, scheme, scripts]);
+  const height = useFrameHeight(frame, initial ?? (lang === "svg" ? 200 : 260));
+  const dialog = useRef<HTMLDialogElement>(null);
+  const label = title || (lang === "svg" ? "SVG" : "HTML");
+  const sandbox = previewSandbox(scripts);
+  const copyLabel = lang === "svg" ? "Kopier SVG" : "Kopier HTML";
+  useEffect(() => {
+    const node = dialog.current;
+    if (expanded && node && !node.open) node.showModal();
+    if (!expanded && node?.open) node.close();
+  }, [expanded]);
+  return <figure className="md-codeblock md-html-card" aria-label={label} data-lang={lang}>
+    <figcaption className="md-codeblock-head md-html-head">
+      <span className="md-codeblock-lang">{title ? <Globe size={13} aria-hidden="true" /> : <LanguageIcon id={lang} />}<span className="truncate">{label}</span></span>
+      <span className="md-codeblock-actions md-html-actions">
+        <span role="group" aria-label="Visning" className="md-segmented">
+          <button type="button" aria-pressed={mode === "preview"} aria-label="Forhåndsvis" title="Forhåndsvis" onClick={() => setMode("preview")}>
+            <Eye size={12} aria-hidden="true" /> <span className="md-btn-label">Forhåndsvis</span>
+          </button>
+          <button type="button" aria-pressed={mode === "code"} aria-label="Kode" title="Kode" onClick={() => setMode("code")}>
+            <Code size={12} aria-hidden="true" /> <span className="md-btn-label">Kode</span>
+          </button>
+        </span>
+        <CopyButton code={html} label={copyLabel} compact />
+        <button type="button" className="md-copy md-run-scripts" aria-pressed={scripts} data-armed={scripts || undefined}
+          aria-label={scripts ? "Skript kjører – klikk for å stoppe" : "Kjør skript i forhåndsvisningen"}
+          title={scripts ? "Skript er slått på for denne forhåndsvisningen. Klikk for å gå tilbake til statisk visning."
+            : "Forhåndsvisningen er statisk. Klikk for å kjøre sidens skript i en isolert sandkasse uten nettverk."}
+          onClick={() => { setScripts((value) => !value); setMode("preview"); }}>
+          <CirclePlay size={12} aria-hidden="true" /> <span className="md-btn-label">{scripts ? "Skript på" : "Kjør skript"}</span>
+        </button>
+        <button type="button" className="md-copy" onClick={() => setExpanded(true)} aria-label="Vis i fullskjerm" title="Fullskjerm">
+          <Expand size={12} aria-hidden="true" /> <span className="md-btn-label">Utvid</span>
+        </button>
+      </span>
+    </figcaption>
+    {mode === "preview"
+      ? <iframe ref={frame} title={label} className="md-preview" sandbox={sandbox} referrerPolicy="no-referrer" loading="lazy"
+        style={{ height }} srcDoc={srcDoc} />
+      : <CodeLines code={html} id={lang} complete />}
+    {expanded && <dialog ref={dialog} className="md-html-dialog" aria-label={label} onClose={() => setExpanded(false)}
+      onClick={(event) => { if (event.target === event.currentTarget) setExpanded(false); }}>
+      <div className="md-html-dialog-head">
+        <span className="truncate font-medium">{label}</span>
+        <button type="button" className="md-copy" onClick={() => setExpanded(false)} aria-label="Lukk fullskjerm"><X size={14} aria-hidden="true" /></button>
+      </div>
+      <iframe title={`${label} i fullskjerm`} className="md-preview md-html-dialog-frame" sandbox={sandbox} referrerPolicy="no-referrer" srcDoc={srcDoc} />
+    </dialog>}
+  </figure>;
 }
 
 async function copyText(value: string) {
@@ -560,7 +534,7 @@ async function copyText(value: string) {
   }
 }
 
-function CopyButton({ code }: { code: string }) {
+function CopyButton({ code, label = "Kopier", compact = false }: { code: string; label?: string; compact?: boolean }) {
   const [copied, setCopied] = useState(false);
   useEffect(() => {
     if (!copied) return;
@@ -568,9 +542,10 @@ function CopyButton({ code }: { code: string }) {
     return () => clearTimeout(timer);
   }, [copied]);
   return (
-    <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : "Kopier kode"}
+    <button type="button" className="md-copy" aria-label={copied ? "Kopiert" : label === "Kopier" ? "Kopier kode" : label}
       onClick={() => { void copyText(code).then((ok) => setCopied(ok)); }}>
-      {copied ? <><Check size={12} aria-hidden="true" /> Kopiert</> : <><Copy size={12} aria-hidden="true" /> Kopier</>}
+      {copied ? <><Check size={12} aria-hidden="true" /> {compact ? <span className="md-btn-label">Kopiert</span> : "Kopiert"}</>
+        : <><Copy size={12} aria-hidden="true" /> {compact ? <span className="md-btn-label">{label}</span> : label}</>}
     </button>
   );
 }
@@ -594,29 +569,16 @@ export const CodeBlock = memo(function CodeBlock({ code, lang, complete, initial
 function PlainCodeBlock({ code, lang, complete, initialMode }: {
   code: string; lang: string; complete: boolean; initialMode: "code" | "preview";
 }) {
-  const [mode, setMode] = useState(initialMode);
   const id = normalizeLanguage(lang);
-  const previewable = canPreview(lang, complete);
-  const showPreview = previewable && mode === "preview";
+  // Complete HTML and SVG fences get the static-by-default preview card; everything else is a plain code block.
+  if (canPreview(lang, complete)) return <HtmlTimelinePreview html={code} lang={id} initialMode={initialMode} />;
   return (
     <figure className="md-codeblock" data-lang={id || undefined}>
       <figcaption className="md-codeblock-head">
         <span className="md-codeblock-lang"><LanguageIcon id={id} />{id ? languageLabel(id) : "Kode"}</span>
-        <span className="md-codeblock-actions">
-          {previewable && (
-            <span role="group" aria-label="Visning" className="md-segmented">
-              <button type="button" aria-pressed={showPreview} onClick={() => setMode("preview")}>
-                <Eye size={12} aria-hidden="true" /> Forhåndsvis
-              </button>
-              <button type="button" aria-pressed={!showPreview} onClick={() => setMode("code")}>
-                <Code size={12} aria-hidden="true" /> Kode
-              </button>
-            </span>
-          )}
-          <CopyButton code={code} />
-        </span>
+        <span className="md-codeblock-actions"><CopyButton code={code} /></span>
       </figcaption>
-      {showPreview ? <PreviewFrame code={code} lang={id} /> : <CodeLines code={code} id={id} complete={complete} />}
+      <CodeLines code={code} id={id} complete={complete} />
     </figure>
   );
 }

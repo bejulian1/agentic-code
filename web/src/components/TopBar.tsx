@@ -1,7 +1,7 @@
 import { shortcutHint } from "../lib/keybindings.ts";
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelLeft, PanelRight,
+  ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelLeft, PanelRight, PanelTopOpen,
   Pin, Play, Plus, Settings, Sparkles, SquarePen, Sun, Trash2,
 } from "lucide-react";
 import type { ThemeMode, Thread } from "../../../shared/protocol.ts";
@@ -15,6 +15,11 @@ export interface TopBarProps {
   onToggleSidebar: () => void;
   gitPanelOpen?: boolean;
   onToggleGitPanel: () => void;
+  /** Floating «Tråddetaljer og lineage» card. */
+  detailsOpen?: boolean;
+  onToggleDetails?: () => void;
+  /** Number of running child agents, shown on the details toggle. */
+  liveChildren?: number;
   onOpenLinkReview: (thread: Thread) => void;
   onDeleteThread?: (thread: Thread) => void | Promise<void>;
   onRunProjectAction: (id: string) => Promise<void>;
@@ -88,7 +93,7 @@ function Menu({ label, icon, open, setOpen, root, trigger, children, disabled }:
 
 export function TopBar({
   sidebarOpen, usageOpen, onRegenerateTitle, onToggleSidebar, gitPanelOpen = false, onToggleGitPanel,
-  onOpenLinkReview, onDeleteThread, onRunProjectAction, runningActionId, onNewThread, onOpenProjectSettings,
+  detailsOpen = false, onToggleDetails, liveChildren = 0, onOpenLinkReview, onDeleteThread, onRunProjectAction, runningActionId, onNewThread, onOpenProjectSettings,
 }: TopBarProps) {
   const store = useAppStore();
   const { project, thread, gitStatus, settings, timeline, updateSettings, updateThread, reportError } = store;
@@ -152,9 +157,15 @@ export function TopBar({
           </MenuAction>
         </div>}
       </Menu>
+      {thread && onToggleDetails && <button id="details-toggle" type="button" className={`${iconButton} relative`} onClick={onToggleDetails}
+        aria-pressed={detailsOpen} aria-label={liveChildren ? `Tråddetaljer, ${liveChildren} underagenter kjører` : "Tråddetaljer og lineage"}
+        title={liveChildren ? `Tråddetaljer · ${liveChildren} kjører` : "Tråddetaljer og lineage"}>
+        <PanelTopOpen size={16} aria-hidden="true" />
+        {liveChildren > 0 && <span aria-hidden="true" className="absolute top-1 right-0.5 grid min-w-3.5 place-items-center rounded-full bg-success px-0.5 text-[0.5625rem] leading-3.5 font-semibold text-background tabular-nums">{liveChildren}</span>}
+      </button>}
       <button id="git-toggle" type="button" className={`${iconButton} relative`} onClick={onToggleGitPanel} aria-pressed={gitPanelOpen}
-        aria-label={dirtyCount ? `Diff og Git, ${dirtyCount} endrede filer` : "Diff og Git"}
-        title={dirtyCount ? `Diff og Git · ${dirtyCount} endrede filer` : "Diff og Git"} disabled={!project}>
+        aria-label={dirtyCount ? `Høyrepanel, ${dirtyCount} endrede filer` : "Høyrepanel"}
+        title={dirtyCount ? `Høyrepanel · ${dirtyCount} endrede filer` : "Høyrepanel"} disabled={!project}>
         <PanelRight size={16} aria-hidden="true" />
         {dirtyCount > 0 && <span aria-hidden="true" className="absolute top-1.5 right-1 size-1.5 rounded-full bg-accent" />}
       </button>

@@ -1,0 +1,263 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  ArrowUpFromLine, Bot, Check, ChevronDown, ChevronRight, Copy, CornerLeftUp, ExternalLink, FileDiff, FolderGit2, GitBranch, GitMerge,
+  GitPullRequest, Hash, History, Laptop, Link2, LoaderCircle, Plus, Send, SquareTerminal, Tag, Unlink, Workflow, X,
+} from "lucide-react";
+import type { Project, SubagentSummary, Thread, ThreadDetails } from "../../../shared/protocol.ts";
+import { parsePatch, totals } from "../lib/diff.ts";
+import { formatElapsed } from "../lib/navigation.ts";
+import { editorLink, editorShellCommand, openInEditorLabel } from "../lib/settings-compat.ts";
+import { useAppStore } from "../state/store.tsx";
+import { AgentBrandIcon, EditorBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
+import { BranchPicker } from "./BranchToolbar.tsx";
+import { EditorMenu } from "./surfaces/FilesSurface.tsx";
+import { actionError } from "./SettingsPrimitives.tsx";
+
+const numberFormat = new Intl.NumberFormat("nb-NO", { notation: "compact", maximumFractionDigits: 1 });
+
+/** Splits children into the live lineage and «Tidligere agenter». Pure so it can be tested. */
+export function lineageGroups(children: readonly SubagentSummary[]) {
+  const live = children.filter((child) => child.running || child.awaitingApproval || child.status === "running");
+  const previous = children.filter((child) => !live.includes(child));
+  return { live, previous };
+}
+
+function Section({ title, icon, action, children }: { title: string; icon?: ReactNode; action?: ReactNode; children: ReactNode }) {
+  return <section className="t3-details-section" aria-label={title}>
+    <h3>{icon}{title}<span className="flex-1" />{action}</h3>
+    {children}
+  </section>;
+}
+
+/**
+ * Floating «Tråddetaljer og lineage» card, docked over the top right of the chat (a popover on narrow
+ * screens): workspace and editor, Git and review, live subagent lineage and thread metadata.
+ */
+export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpenWorkspace, onOpenSubagent, onOpenThread, onDelegate, notify }: {
+  project: Project; thread: Thread; onClose: () => void; onOpenDiff: () => void; onOpenWorkspace: (focus: "scripts" | "commit" | null) => void;
+  onOpenSubagent: (id: string, title: string) => void; onOpenThread: (id: string) => void; onDelegate: () => void; notify: (message: string) => void;
+}) {
+  const { client, threads, agents, gitStatus, preferences, updateSettings, updateThread, linkReview, refreshGit } = useAppStore();
+  const [details, setDetails] = useState<ThreadDetails | null>(null);
+  const [diffTotals, setDiffTotals] = useState<{ additions: number; deletions: number } | null>(null);
+  const [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
+  const [pending, setPending] = useState<string | null>(null);
+  const [branchPicker, setBranchPicker] = useState(false);
+  const [editorMenu, setEditorMenu] = useState(false);
+  const [showPrevious, setShowPrevious] = useState(false);
+  const [tagDraft, setTagDraft] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  const card = useRef<HTMLElement>(null);
+  const path = thread.worktreePath || project.path;
+  const editor = preferences.defaultEditor;
+  const link = editorLink(path, editor);
+  const review = thread.linkedReview;
+  const parent = thread.parentThreadId ? threads.find((entry) => entry.id === thread.parentThreadId) : null;
+  const agent = agents.find((entry) => entry.id === thread.agentId);
+  const branch = gitStatus?.branch ?? thread.branch ?? null;
+
+  // Polls one request at a time (the next starts 4 s after the previous settles), drops responses for an earlier
+  // thread, and keeps its own error so a successful poll clears a stale failure without hiding action errors.
+  useEffect(() => {
+    let alive = true;
+    let timer = 0;
+    const load = async () => {
+      try {
+        const value = await client.getThreadDetails(thread.id);
+        if (!alive) return;
+        setDetails(value);
+        setPollError("");
+      } catch (failure) {
+        if (alive) setPollError(actionError(failure));
+      } finally {
+        if (alive) timer = window.setTimeout(() => void load(), 4000);
+      }
+    };
+    void load();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [client, thread.id, thread.updatedAt]);
+
+  useEffect(() => { setDetails(null); setPollError(""); }, [thread.id]);
+
+  useEffect(() => {
+    if (!gitStatus?.isRepo) { setDiffTotals(null); return; }
+    const controller = new AbortController();
+    void client.getGitDiff(project.id, thread.id, controller.signal)
+      .then((diff) => { if (!controller.signal.aborted) setDiffTotals(totals(parsePatch(`${diff.unstaged}\n${diff.staged}`))); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [client, project.id, thread.id, gitStatus]);
+
+  const { live, previous } = useMemo(() => lineageGroups(details?.children ?? []), [details]);
+
+  useEffect(() => {
+    if (!live.length) return;
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [live.length]);
+
+  useEffect(() => { card.current?.focus(); }, []);
+
+  async function run(key: string, action: () => Promise<unknown>, success?: string) {
+    setPending(key);
+    setError("");
+    try { await action(); refreshGit(); if (success) notify(success); }
+    catch (failure) { setError(actionError(failure)); }
+    finally { setPending(null); }
+  }
+
+  async function copy(value: string, message: string) {
+    try { await navigator.clipboard.writeText(value); notify(message); } catch { setError("Kunne ikke kopiere til utklippstavlen."); }
+  }
+
+  function addTag() {
+    const tag = tagDraft.trim().replace(/^#/, "");
+    if (!tag || thread.tags.includes(tag)) { setTagDraft(""); return; }
+    setTagDraft("");
+    void run("tags", () => updateThread(thread.id, { tags: [...thread.tags, tag] }));
+  }
+
+  const childRow = (child: SubagentSummary) => {
+    const childThread = threads.find((entry) => entry.id === child.childThreadId);
+    const childAgent = agents.find((entry) => entry.id === child.agentId);
+    const running = child.running || child.status === "running";
+    const meta = child.awaitingApproval ? "Venter" : running ? formatElapsed(now - (childThread?.createdAt ?? now))
+      : child.status === "error" ? "Feilet" : child.status === "stopped" ? "Stoppet" : "Ferdig";
+    return <li key={child.childThreadId}>
+      <button type="button" className="t3-details-row t3-lineage-row" onClick={() => onOpenSubagent(child.childThreadId, child.title)}
+        title={`Åpne ${child.title} i sidepanelet`}>
+        <span className="relative inline-flex">{childAgent ? <AgentBrandIcon brand={childAgent.brand} size={14} /> : <Bot size={14} aria-hidden="true" />}
+          {running && <span aria-hidden="true" className="t3-live-dot t3-live-dot-sm" />}</span>
+        <span className="t3-details-label">{child.title}</span>
+        {child.role && <span className="t3-pill">{child.role}</span>}
+        <span className="t3-details-meta" data-running={running || undefined}>{meta}</span>
+      </button>
+    </li>;
+  };
+
+  const usage = details?.usage;
+  return (
+    <aside ref={card} className="t3-details-card" aria-label="Tråddetaljer og lineage" tabIndex={-1} data-shortcut-scope=""
+      onKeyDown={(event) => {
+        // The card owns Escape: it closes the card and never reaches the composer (stop) or an approval (deny).
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.stopPropagation();
+        if (!event.defaultPrevented) { event.preventDefault(); onClose(); }
+      }}>
+      <header className="t3-details-head">
+        {agent && <AgentBrandIcon brand={agent.brand} size={15} />}
+        <h2 title={thread.title}>{thread.title || "Ny tråd"}</h2>
+        <button type="button" className="t3-tool" aria-label="Lukk tråddetaljer" title="Lukk" onClick={onClose}><X size={14} aria-hidden="true" /></button>
+      </header>
+      {(error || pollError) && <p role="alert" className="t3-surface-error">{error || pollError}</p>}
+
+      <Section title="Arbeidsområde" icon={thread.worktreePath ? <FolderGit2 size={12} aria-hidden="true" /> : <Laptop size={12} aria-hidden="true" />}>
+        <button type="button" className="t3-details-row" title={`${path} · kopier sti`} onClick={() => void copy(path, "Mappestien er kopiert")}>
+          <span className="t3-details-label font-mono text-[0.75rem]">{path.split("/").filter(Boolean).at(-1) ?? path}</span>
+          <span className="t3-details-meta">{thread.worktreePath ? "Arbeidstre" : "Lokal"}</span>
+        </button>
+        <div className="t3-split-button w-full">
+          {link ? <a href={link} className="t3-chip-button flex-1 justify-start"><EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</a>
+            : <button type="button" className="t3-chip-button flex-1 justify-start" onClick={() => void copy(editorShellCommand(path, editor), "Kommandoen er kopiert")}>
+              <EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</button>}
+          <button type="button" className="t3-chip-button" aria-label="Velg editor" aria-haspopup="menu" aria-expanded={editorMenu} onClick={() => setEditorMenu(!editorMenu)}>
+            <ChevronDown size={13} aria-hidden="true" /></button>
+          {editorMenu && <EditorMenu current={editor} onClose={() => setEditorMenu(false)}
+            onPick={(id) => { setEditorMenu(false); void updateSettings({ defaultEditor: id }); }} />}
+        </div>
+        <button type="button" className="t3-details-row text-muted" onClick={() => onOpenWorkspace("scripts")}>
+          <Plus size={14} aria-hidden="true" /><span className="t3-details-label">Legg til prosjektskript</span>
+          {project.actions.length > 0 && <span className="t3-details-meta">{project.actions.length}</span>}
+        </button>
+      </Section>
+
+      {gitStatus?.isRepo && <Section title="Git og review" icon={<GitBranch size={12} aria-hidden="true" />}>
+        <div className="relative">
+          <button type="button" className="t3-details-row" aria-haspopup="dialog" aria-expanded={branchPicker} onClick={() => setBranchPicker(!branchPicker)}>
+            <GitBranch size={14} aria-hidden="true" />
+            <span className="t3-details-label font-mono text-[0.75rem]">{branch ?? "Frakoblet HEAD"}</span>
+            {(gitStatus.ahead > 0 || gitStatus.behind > 0) && <span className="t3-details-meta">↑{gitStatus.ahead} ↓{gitStatus.behind}</span>}
+            <ChevronDown size={12} aria-hidden="true" />
+          </button>
+          {branchPicker && <BranchPicker projectId={project.id} threadId={thread.id} current={branch} onClose={() => setBranchPicker(false)} />}
+        </div>
+        {review ? <div className="t3-details-pr">
+          <a href={review.url} target="_blank" rel="noopener noreferrer" className="t3-details-pr-title" title={review.url}>
+            <GitPullRequest size={14} aria-hidden="true" className="shrink-0 text-success" />
+            <span className="truncate">{review.label} {review.label === "MR" ? "!" : "#"}{review.number}</span>
+            <span className="truncate text-[0.6875rem] font-normal text-muted">{review.repo}</span>
+            <ExternalLink size={12} aria-hidden="true" className="ml-auto shrink-0 text-muted" />
+          </a>
+          <div className="flex flex-wrap gap-1.5">
+            <a href={review.url} target="_blank" rel="noopener noreferrer" className="t3-chip-button"><GitMerge size={13} aria-hidden="true" /> Slå sammen</a>
+            <button type="button" className="t3-chip-button" disabled={!!pending} onClick={() => void run("unlink", () => linkReview(thread.id, null), "Tilknytningen er fjernet")}>
+              <Unlink size={13} aria-hidden="true" /> Fjern kobling</button>
+          </div>
+        </div> : <button type="button" className="t3-details-row text-muted" onClick={() => onOpenWorkspace(null)}>
+          <Link2 size={14} aria-hidden="true" /><span className="t3-details-label">Knytt til eller opprett PR</span>
+          {gitStatus.gitHost && <GitHostBrandIcon icon={gitStatus.gitHost.icon} size={13} />}
+        </button>}
+        <button type="button" className="t3-details-row" onClick={() => onOpenWorkspace("commit")}>
+          {pending === "commit" ? <LoaderCircle size={14} aria-hidden="true" className="motion-safe:animate-spin" /> : <ArrowUpFromLine size={14} aria-hidden="true" />}
+          <span className="t3-details-label">Commit og push</span>
+          {gitStatus.staged.length > 0 && <span className="t3-details-meta">{gitStatus.staged.length} klargjort</span>}
+        </button>
+        <button type="button" className="t3-details-row" onClick={onOpenDiff}>
+          <FileDiff size={14} aria-hidden="true" />
+          <span className="t3-details-label">Endringer</span>
+          {diffTotals && <span className="t3-stat-pill"><span className="text-success">+{diffTotals.additions.toLocaleString("nb-NO")}</span>
+            <span className="text-danger">−{diffTotals.deletions.toLocaleString("nb-NO")}</span></span>}
+          <ChevronRight size={13} aria-hidden="true" />
+        </button>
+      </Section>}
+
+      <Section title={live.length ? `Lineage · ${live.length} kjører` : "Lineage"} icon={<Workflow size={12} aria-hidden="true" />}
+        action={<button type="button" className="t3-tool size-6" aria-label="Deleger oppgave" title="Deleger oppgave …" onClick={onDelegate}><Send size={12} aria-hidden="true" /></button>}>
+        {parent && <button type="button" className="t3-details-row" onClick={() => onOpenThread(parent.id)} title="Gå til foreldertråden">
+          <CornerLeftUp size={14} aria-hidden="true" /><span className="t3-details-label">Subagent av · {parent.title || "Ny tråd"}</span>
+        </button>}
+        {!details && <p className="text-[0.75rem] text-muted" role="status">Laster …</p>}
+        {details && !details.children.length && !parent && <p className="text-[0.75rem] text-muted">Ingen underagenter ennå.</p>}
+        {live.length > 0 && <ul className="grid">{live.map(childRow)}</ul>}
+        {previous.length > 0 && <>
+          <button type="button" className="t3-details-row text-muted" aria-expanded={showPrevious} onClick={() => setShowPrevious(!showPrevious)}>
+            <History size={14} aria-hidden="true" /><span className="t3-details-label">Tidligere agenter</span>
+            <span className="t3-details-meta">{previous.length}</span>
+            <ChevronRight size={13} aria-hidden="true" className={showPrevious ? "rotate-90" : ""} />
+          </button>
+          {showPrevious && <ul className="grid">{previous.map(childRow)}</ul>}
+        </>}
+      </Section>
+
+      <Section title="Metadata" icon={<Hash size={12} aria-hidden="true" />}>
+        <dl className="t3-details-kv">
+          <dt>Tråd-ID</dt>
+          <dd><button type="button" className="inline-flex max-w-full items-center gap-1 font-mono text-[0.6875rem] hover:text-foreground" title="Kopier tråd-ID"
+            onClick={() => { void navigator.clipboard.writeText(thread.id).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1400); }).catch(() => {}); }}>
+            <span className="truncate">{thread.id.slice(0, 13)}…</span>{copied ? <Check size={11} aria-label="Kopiert" /> : <Copy size={11} aria-hidden="true" />}
+          </button></dd>
+          {usage && <><dt>Tokens</dt><dd title={`${usage.inputTokens.toLocaleString("nb-NO")} inn · ${usage.outputTokens.toLocaleString("nb-NO")} ut`}>
+            {numberFormat.format(usage.inputTokens)} inn · {numberFormat.format(usage.outputTokens)} ut</dd>
+            <dt>Turer</dt><dd>{usage.turns}</dd></>}
+          {details && <><dt>Sjekkpunkter</dt><dd>{details.checkpoints.length}</dd></>}
+        </dl>
+        <div className="t3-details-tags" aria-label="Merkelapper">
+          <Tag size={12} aria-hidden="true" className="text-muted" />
+          {thread.tags.map((tag) => <span key={tag} className="t3-pill">{tag}
+            <button type="button" aria-label={`Fjern merkelapp ${tag}`} className="-mr-1 hover:text-foreground"
+              onClick={() => void run("tags", () => updateThread(thread.id, { tags: thread.tags.filter((entry) => entry !== tag) }))}><X size={10} aria-hidden="true" /></button>
+          </span>)}
+          <input value={tagDraft} onChange={(event) => setTagDraft(event.target.value)} placeholder="+ merkelapp" aria-label="Legg til merkelapp"
+            onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addTag(); } }} onBlur={() => { if (tagDraft.trim()) addTag(); }} />
+        </div>
+      </Section>
+      <div className="t3-details-section">
+        <button type="button" className="t3-details-row text-muted" onClick={() => onOpenWorkspace(null)}>
+          <SquareTerminal size={14} aria-hidden="true" /><span className="t3-details-label">Åpne arbeidsområde og Git</span><ChevronRight size={13} aria-hidden="true" />
+        </button>
+      </div>
+    </aside>
+  );
+}

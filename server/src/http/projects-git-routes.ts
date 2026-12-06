@@ -6,8 +6,8 @@ import { constants } from "node:os";
 import type { Project, ProjectAction, ProjectActionRunResult, UpdateProject, WsServerEvent } from "../../../shared/protocol.ts";
 import type { AppStore } from "../db.ts";
 import {
-  GitConflictError, GitInputError, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
-  getGitDiff, getGitStatus, gitLog, listGitBranches, removeGitWorktree, stageFiles, syncGit, unstageFiles,
+  GitConflictError, GitInputError, GitWorktreeDirtyError, githubRepoArgument, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
+  getGitDiff, getGitStatus, gitLog, listGitBranches, listGitHubItems, removeGitWorktree, stageFiles, syncGit, unstageFiles,
 } from "../git.ts";
 import { workspaceFor } from "./workspace.ts";
 import { AppError } from "../store-types.ts";
@@ -174,10 +174,10 @@ async function body(ctx: ProjectsGitContext): Promise<Record<string, unknown>> {
 export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promise<boolean> {
   const { req, res, url, store, sendJson, sendError, broadcast } = ctx;
   const collection = url.pathname === "/api/projects" && (req.method === "GET" || req.method === "POST");
-  const resource = /^\/api\/projects\/([^/]+)(?:\/git\/(status|diff|stage|commit|worktree|branches|checkout|discard|sync|log|pr)|\/actions\/([^/]+)\/run)?$/.exec(url.pathname);
+  const resource = /^\/api\/projects\/([^/]+)(?:\/git\/(status|diff|stage|commit|worktree|branches|checkout|discard|sync|log|prs|issues|pr)|\/actions\/([^/]+)\/run)?$/.exec(url.pathname);
   const rawActionId = resource?.[3];
   const operation = resource?.[2] ?? (rawActionId ? "run" : undefined);
-  const method = ["status", "diff", "branches", "log"].includes(operation ?? "") ? "GET" : "POST";
+  const method = ["status", "diff", "branches", "log", "prs", "issues"].includes(operation ?? "") ? "GET" : "POST";
   const removingWorktree = operation === "worktree" && req.method === "DELETE";
   if (!collection && (!resource || (operation ? req.method !== method && !removingWorktree : req.method !== "PATCH" && req.method !== "DELETE"))) {
     return false;
@@ -312,6 +312,23 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
         res.writeHead(204).end();
         break;
       }
+      case "prs":
+      case "issues": {
+        const status = await getGitStatus(cwd, store.getSettings().customGitHosts);
+        const host = status.gitHost;
+        const repo = host?.repo ?? null;
+        if (!status.isRepo) {
+          sendJson(res, 200, { available: false, reason: "not_repo", message: "Arbeidsområdet har ikke et Git-repo.", repo, items: [] });
+        } else if (host?.hostId !== "github" && host?.hostId !== "github-enterprise") {
+          sendJson(res, 200, { available: false, reason: "not_github", message: "Repoet ligger ikke på GitHub.", repo, items: [] });
+        } else {
+          const hostname = new URL(host.remoteWebUrl).hostname;
+          const token = store.secrets.get(`git.${hostname}.token`);
+          sendJson(res, 200, { ...await listGitHubItems(cwd, operation, token, host.hostId === "github-enterprise", "gh",
+            githubRepoArgument(host.remoteWebUrl, host.repo)), repo });
+        }
+        return true;
+      }
       case "pr": {
         const { title, body: description, base, draft } = await body(ctx);
         if (!nonempty(title) || title.length > 512 || (description !== undefined && (typeof description !== "string" ||
@@ -353,6 +370,7 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
     return true;
   } catch (error) {
     if (error instanceof InvalidProjectInput || error instanceof GitInputError) return fail(400, "invalid_input", error.message);
+    if (error instanceof GitWorktreeDirtyError) return fail(409, "worktree_dirty", error.message);
     if (error instanceof GitConflictError) return fail(409, "git_conflict", error.message);
     if (operation && operation !== "run" && typeof (error as { code?: unknown }).code === "number") {
       return fail(409, "git_failed", "Git kunne ikke fullføre handlingen i dette repoet.");
