@@ -138,21 +138,20 @@ test("renders the T3 layout: scope bar, version control, providers, issue tracke
   assert.match(html, /<code[^>]*>gh<\/code> til 2\.81\.0/);
   assert.match(html, /data-host="github"/);
   assert.match(html, /data-host="forgejo"/);
-  assert.match(html, /Ikke autentisert/);
-  // GitHub is on by default; the Git toggle reflects gitEnabled.
+  assert.match(html, /Integrasjonen er under utvikling/);
+  // GitHub is available and Git reports its detected status.
   assert.match(html, /aria-label="Bruk GitHub"[^>]*checked=""/);
-  assert.match(html, /aria-label="Git"[^>]*checked=""/);
+  assert.doesNotMatch(html, /aria-label="Git"[^>]*type="checkbox"/);
   assert.doesNotMatch(html, /aria-label="Bruk Bitbucket"[^>]*checked=""/);
   // The rescan button is disabled until a handler is passed.
   assert.match(html, /aria-label="Søk etter verktøy på nytt"[^>]*disabled=""/);
   assert.doesNotMatch(render({ onRescan: () => undefined }), /aria-label="Søk etter verktøy på nytt"[^>]*disabled=""/);
 });
 
-test("issue trackers stay off until GitHub or Linear is configured, and secrets never render in plain text", () => {
+test("only GitHub accepts credentials and Linear stays in preview even with a legacy token", () => {
   const unconfigured = render({ diagnostics: { gitVersion: null, gh: { available: false, version: null } } });
   assert.match(unconfigured, /aria-label="Bruk GitHub-saker"[^>]*disabled=""/);
-  assert.match(unconfigured, /aria-label="Bruk Linear"[^>]*disabled=""/);
-  assert.match(unconfigured, /Ikke tilkoblet\. Legg til din personlige API-nøkkel/);
+  assert.doesNotMatch(unconfigured, /Bruk Linear|personlige API-nøkkel/);
   assert.match(unconfigured, /Ikke funnet\. Installer Git/);
 
   const configured = render({
@@ -161,8 +160,7 @@ test("issue trackers stay off until GitHub or Linear is configured, and secrets 
     settings: { ...baseSettings, issueTrackers: { "github-issues": true, linear: true } } as unknown as Props["settings"],
   });
   assert.doesNotMatch(configured, /aria-label="Bruk GitHub-saker"[^>]*disabled=""/);
-  assert.match(configured, /aria-label="Bruk Linear"[^>]*checked=""/);
-  assert.match(configured, /Tilkoblet\. API-nøkkel lagret \(•••9f3a\)/);
+  assert.doesNotMatch(configured, /Bruk Linear|•••9f3a/);
   assert.doesNotMatch(configured, /lin_api_[A-Za-z0-9]/);
   // Secret keys are valid for the server's secret store.
   for (const key of Object.values(SOURCE_CONTROL_SECRET_KEYS)) assert.match(key, /^[a-z0-9][a-z0-9_.:-]{0,255}$/i);

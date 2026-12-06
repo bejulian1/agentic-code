@@ -412,7 +412,6 @@ export function SourceControlSettingsV2({
   const statuses = Object.fromEntries(SOURCE_CONTROL_PROVIDERS.map((provider) =>
     [provider.id, providerStatus(provider, probes, secretFor(SOURCE_CONTROL_SECRET_KEYS[provider.id]))])) as Record<SourceControlProviderId, ProviderStatus>;
   const githubReady = statuses.github.configured || !!probes?.gh?.available;
-  const linearKey = secretFor(SOURCE_CONTROL_SECRET_KEYS.linear);
 
   const writerModels = agents.flatMap((agent) => agent.models.map((model) => ({
     value: `${agent.id}/${model.id}`, label: `${agent.name} · ${model.name}`,
@@ -440,7 +439,7 @@ export function SourceControlSettingsV2({
 
       <Section title="Repositorier">
         <SwitchRow label="Pull automatisk" checked={values.autoPull} disabled={busy}
-          detail="Holder standardgrenen oppdatert når arbeidsmappen ikke har lokale endringer eller commits. Prosjekter kan overstyre dette."
+          detail="Forhåndsvisning · Holder standardgrenen oppdatert når arbeidsmappen ikke har lokale endringer eller commits. Prosjekter kan overstyre dette."
           onChange={(autoPull) => void save("autoPull", { autoPull })} />
         <SwitchRow label="Fjern agent-kreditering ved fletting" checked={values.stripAgentCredits} disabled={busy}
           detail="Fjerner gjenkjente agent-krediteringslinjer fra flette- og squash-meldinger, og beholder menneskelige medforfattere. Gjelder også automatisk fletting, men ikke flettekøer, stablede flettinger eller eksisterende commits."
@@ -471,8 +470,6 @@ export function SourceControlSettingsV2({
         <ToolRow name="Git" icon={<GitMark />} tone={probes?.gitVersion ? "ready" : probes ? "missing" : "unknown"}
           version={versionLabel("git", probes?.gitVersion)}
           detail={probes?.gitVersion ? "Tilgjengelig" : probes ? "Ikke funnet. Installer Git fra https://git-scm.com og søk på nytt." : "Ikke sjekket ennå."}>
-          <PanelSwitch label="Git" checked={values.gitEnabled} disabled={busy}
-            onChange={(gitEnabled) => void save("gitEnabled", { gitEnabled })} />
         </ToolRow>
         <ToolRow name="Jujutsu" icon={<JujutsuMark />} tone="unknown" badge={<SoonBadge />}
           detail="Støtte for Jujutsu kommer snart." />
@@ -480,6 +477,8 @@ export function SourceControlSettingsV2({
 
       <Section title="Kildekontroll-leverandører">
         {SOURCE_CONTROL_PROVIDERS.map((provider) => {
+          if (provider.id !== "github") return <ToolRow key={provider.id} name={provider.name} tone="unknown"
+            icon={<GitHostBrandIcon icon={provider.icon} size={17} />} badge={<SoonBadge />} detail="Integrasjonen er under utvikling." />;
           const status = statuses[provider.id];
           const key = SOURCE_CONTROL_SECRET_KEYS[provider.id];
           const panelId = `${id}-${provider.id}-panel`;
@@ -550,17 +549,8 @@ export function SourceControlSettingsV2({
           <PanelSwitch label="Bruk GitHub-saker" checked={githubReady && values.issueTrackers["github-issues"]} disabled={busy || !githubReady}
             onChange={(enabled) => void save("issues:github", { issueTrackers: { ...values.issueTrackers, "github-issues": enabled } })} />
         </ToolRow>
-        <ToolRow name="Linear" tone={linearKey ? "ready" : "unknown"} icon={<SiteOrStackIcon name="linear" size={17} />}
-          detail={linearKey ? `Tilkoblet. API-nøkkel lagret (${linearKey.hint}).` : "Ikke tilkoblet. Legg til din personlige API-nøkkel for å liste sakene dine."}
-          expanded={expanded === "linear"} panelId={`${id}-linear-panel`} onExpand={() => toggle("linear")}
-          panel={
-            <SecretField secretKey={SOURCE_CONTROL_SECRET_KEYS.linear} label="Personlig API-nøkkel for Linear"
-              help="Lag en nøkkel under Settings → Security & access → Personal API keys i Linear. Nøkkelen lagres på serveren, og her vises bare de siste tegnene."
-              placeholder="lin_api_…" metadata={linearKey} actions={secretActions} onError={setError} />
-          }>
-          <PanelSwitch label="Bruk Linear" checked={!!linearKey && values.issueTrackers.linear} disabled={busy || !linearKey}
-            onChange={(enabled) => void save("issues:linear", { issueTrackers: { ...values.issueTrackers, linear: enabled } })} />
-        </ToolRow>
+        <ToolRow name="Linear" tone="unknown" icon={<SiteOrStackIcon name="linear" size={17} />}
+          badge={<SoonBadge />} detail="Integrasjonen er under utvikling." />
       </Section>
 
       <Section title="Commits og pull requests">
@@ -572,7 +562,7 @@ export function SourceControlSettingsV2({
           </select>
         </SettingRow>
         <SwitchRow label="Gjennomgangsguider (beta)" checked={values.reviewGuides} disabled={busy}
-          detail="Legg til en Guide-fane på pull requests der en agent forklarer endringene og peker ut beslutninger som trenger gjennomgang."
+          detail="Forhåndsvisning · Legg til en Guide-fane på pull requests der en agent forklarer endringene og peker ut beslutninger som trenger gjennomgang."
           onChange={(reviewGuides) => void save("reviewGuides", { reviewGuides })} />
         <div className="t3-setting-row py-1">
           <Disclosure open={advancedOpen} label="Avansert" controls={`${id}-advanced`} onToggle={() => setAdvanced(!advancedOpen)} />

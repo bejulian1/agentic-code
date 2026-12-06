@@ -164,10 +164,10 @@ export function ThreadsSettingsV2({
 
       <Section title="Bruksgrenser">
         <SwitchLine label="Fortsett etter bruksgrenser" checked={threads.resumeAfterUsageLimits} disabled={busy}
-          detail="Gjenoppta tråder automatisk når bruksgrensene tilbakestilles. Du kan avbryte automatisk gjenopptak i hver tråd."
+          detail="Forhåndsvisning · Gjenoppta tråder automatisk når bruksgrensene tilbakestilles. Du kan avbryte automatisk gjenopptak i hver tråd."
           onChange={(resumeAfterUsageLimits) => void save({ resumeAfterUsageLimits })} />
         <SwitchLine label="Slumre til grenser tilbakestilles" checked={threads.snoozeUntilUsageReset} disabled={busy}
-          detail="Slumre tråder til bruksgrensene tilbakestilles. Slå på automatisk gjenopptak for å fortsette agenten etterpå."
+          detail="Forhåndsvisning · Slumre tråder til bruksgrensene tilbakestilles. Slå på automatisk gjenopptak for å fortsette agenten etterpå."
           onChange={(snoozeUntilUsageReset) => void save({ snoozeUntilUsageReset })} />
       </Section>
 

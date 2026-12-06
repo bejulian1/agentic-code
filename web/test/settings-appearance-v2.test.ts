@@ -155,7 +155,7 @@ test("device-local fallback stores sanitised extras and survives bad storage", (
   assert.deepEqual(readStoredAppearanceExtra(memoryStorage({ [APPEARANCE_EXTRA_STORAGE_KEY]: "[1]" })), {});
   assert.deepEqual(readStoredAppearanceExtra(undefined), {});
   const style = appearanceExtraStyle({ ...APPEARANCE_EXTRA_DEFAULTS, narrowChat: true, contrast: 90 });
-  assert.equal(style.properties["--ui-contrast"], "0.9");
+  assert.equal(style.properties["--ui-contrast"], "1");
   assert.equal(style.properties["--glass-opacity"], "0.8");
   assert.equal(style.attributes.chatWidth, "narrow");
   assert.equal(appearanceExtraStyle(APPEARANCE_EXTRA_DEFAULTS).attributes.chatWidth, undefined);

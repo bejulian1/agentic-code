@@ -487,7 +487,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
   ): Promise<string | undefined> {
     const text = override?.trim() || draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
     const followUp: TurnDelivery | undefined = running && thread
-      ? delivery && delivery !== "send" ? delivery : settings.followUpBehavior ?? "queue" : delivery;
+      ? delivery && delivery !== "send" ? delivery : settings.followUpBehavior ?? "steer" : delivery;
     if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || (running && !followUp) || submittingRef.current) return;
     submittingRef.current = true;
     setSubmitting(true);

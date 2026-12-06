@@ -429,7 +429,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   const ready = attachments;
   // While a turn runs, a message goes into the queue or steers the turn («Oppfølgingsatferd» under Chat).
   const followUp = running && !!thread && !pendingApproval;
-  const followUpMode = settings.followUpBehavior ?? "queue";
+  const followUpMode = settings.followUpBehavior ?? "steer";
   const invertKeys = enterToSend ? (MAC ? "⌘+Enter" : "Ctrl+Enter") : (MAC ? "⌘+Shift+Enter" : "Ctrl+Shift+Enter");
   const followUpButton = followUpSend(followUpMode, false);
   const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));

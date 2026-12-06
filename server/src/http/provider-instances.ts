@@ -4,12 +4,12 @@ import { join, resolve, sep } from "node:path";
 import { AGENT_CATALOG } from "../../../shared/agents.ts";
 import type { ProviderInstanceConfig } from "../../../shared/protocol.ts";
 import { canonicalAgentId, checkInstanceArgs, checkProviderBinary } from "../agents.ts";
-import { nativeProviders } from "../agents/runtime.ts";
+import { checkProviderIsolation, nativeProviders } from "../agents/runtime.ts";
 import type { AppStore } from "../db.ts";
 import { AppError } from "../store-types.ts";
 import { fields, invalid, runtimeConfig, string } from "./settings-patch.ts";
 
-const allowed = new Set(["id", "baseAgentId", "name", "binaryPath", "args", "env", "profileDir", "homePath", "shadowHomePath",
+const allowed = new Set(["id", "baseAgentId", "name", "binaryPath", "args", "env", "envPatch", "profileDir", "homePath", "shadowHomePath",
   "enabled", "usageAccess", "accentColor", "antigravityApiKey", "antigravityAuthMethod", "gcpProject", "gcpLocation"]);
 
 function instanceDirectory(store: AppStore, id: string) {
@@ -58,7 +58,18 @@ export function saveInstance(store: AppStore, body: unknown, instanceId?: string
     throw new AppError(409, "instance_exists", "Instans-ID-en er i bruk.");
   }
   const name = string(merged.name, "navn").trim();
-  const config = runtimeConfig({ usageAccess: merged.usageAccess, accentColor: merged.accentColor, binaryPath: merged.binaryPath, launchArgs: merged.args, envVars: merged.env,
+  if (input.envPatch !== undefined) {
+    if (!old || input.env !== undefined) invalid("Ugyldig oppdatering av miljøvariabler.");
+    const env = { ...store.getRuntimeSettings().providerInstances.find(item => item.id === id)?.env };
+    for (const [key, value] of Object.entries(fields(input.envPatch))) {
+      if (!/^[a-z_][a-z0-9_]{0,127}$/i.test(key) || Object.hasOwn(Object.prototype, key)) invalid("Ugyldig miljøvariabel.");
+      if (value === null) delete env[key];
+      else if (typeof value === "string") env[key] = value;
+      else invalid("Ugyldig miljøverdi.");
+    }
+    merged.env = env;
+  }
+  const config = runtimeConfig({ usageAccess: merged.usageAccess, accentColor: merged.accentColor, binaryPath: merged.binaryPath === "" || merged.binaryPath === null ? undefined : merged.binaryPath, launchArgs: merged.args, envVars: merged.env,
     authMethod: merged.antigravityAuthMethod, gcpProject: merged.gcpProject, gcpLocation: merged.gcpLocation });
   checkInstanceArgs(baseAgentId, config.launchArgs);
   const native = nativeProviders.get(baseAgentId);
@@ -75,6 +86,7 @@ export function saveInstance(store: AppStore, body: unknown, instanceId?: string
     return path;
   });
   const [homePath, shadowHomePath] = homePaths;
+  checkProviderIsolation(baseAgentId, { ...config, homePath: homePath ?? profileDir, shadowHomePath }, profileDir, instances.filter(item => item.id !== id).map(item => item.profileDir));
   const instance: ProviderInstanceConfig = { id, baseAgentId, name, profileDir, homePath, shadowHomePath,
     usageAccess: config.usageAccess, accentColor: config.accentColor,
     binaryPath: config.binaryPath, args: config.launchArgs, env: config.envVars, antigravityAuthMethod: config.authMethod,

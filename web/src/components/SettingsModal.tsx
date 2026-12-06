@@ -24,7 +24,9 @@ import {
 import type {
   ExtendedSettings, LegacySettingsSectionId, SettingsPatch, SettingsSectionId,
 } from "../lib/settings-compat.ts";
-import { ThreadPreferences, ArchiveSettings } from "./ThreadPreferences.tsx";
+import { SETTINGS_V2_DEFAULTS } from "../../../shared/settings-defaults.ts";
+import type { AuthView } from "./ProviderSettings.tsx";
+import { ArchiveSettings } from "./ThreadPreferences.tsx";
 import { ToolsSettings } from "./ToolsSettings.tsx";
 import { APPEARANCE_DEFAULTS } from "../lib/themes.ts";
 import { providerKindForAgentId } from "./settings/AddProviderWizardV2.tsx";
@@ -87,6 +89,7 @@ export interface SettingsModalProps {
   initialTab?: SettingsSectionId | LegacyTab;
   /** Opens Leverandører with this agent selected. */
   initialAgentId?: string;
+  initialAuthSession?: AuthView;
   /** Starts with this search, for example from the command palette. */
   initialQuery?: string;
   initialSetting?: string;
@@ -130,7 +133,7 @@ function isTextEntry(target: EventTarget | null) {
 }
 
 function SettingsContent({
-  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialQuery = "", initialSetting,
+  settings: rawSettings, agents, gitHosts = GIT_HOST_CATALOG, projects, threads, appVersion, initialTab, initialAgentId, initialAuthSession, initialQuery = "", initialSetting,
   onClose, onUpdateSettings, onProbeAgent, onAutoDetect, onOpenProjectSettings, onCreateProject, onUpdateProject, onDeleteProject,
   providerInstances, onRunCleanup, onSaveSecret, onDeleteSecret, onRunScheduledTask, onDataChanged,
   renderAgentIcon, renderGitHostIcon,
@@ -340,7 +343,7 @@ function SettingsContent({
           projects={projects} threads={threads} onDataChanged={onDataChanged} />
       );
       case "providers": return (
-        <ProvidersSettingsV2 key={focusAgentId ?? ""} settings={settings} agents={agents} busy={busy} initialInstanceId={focusAgentId}
+        <ProvidersSettingsV2 key={focusAgentId ?? ""} settings={settings} agents={agents} busy={busy} initialInstanceId={focusAgentId} initialAuthSession={initialAuthSession}
           instances={instanceDrafts} builtinMeta={builtinProviderMeta(agents, settings.agentConfigs)}
           save={save} run={run} onProbeAgent={onProbeAgent} onAutoDetect={onAutoDetect}
           onCreateInstance={providerInstances ? (draft) => createInstance(draft) : undefined}
@@ -353,7 +356,6 @@ function SettingsContent({
         <div className="t3-settings-stack">
           <ThreadsSettingsV2 settings={settings} agents={agents} projects={projects} busy={busy} save={save}
             renderAgentIcon={renderAgentIcon} onOpenProjectSettings={onOpenProjectSettings} />
-          <ThreadPreferences settings={settings} busy={busy} save={save} />
         </div>
       );
       case "projects": return (
@@ -468,11 +470,11 @@ function SettingsContent({
         </div>
         {confirmReset && <ModalFrame title="Tilbakestill innstillinger?" onClose={() => setConfirmReset(false)} widthClass="max-w-md">
           <div className="grid gap-3 p-5">
-            <p>Gjenopprett standardvalg for appen, utseende, chat, Git og tastatursnarveier.</p>
+            <p>Gjenopprett standardvalg for appen, utseende, chat, Git og tastatursnarveier. Egendefinerte temaer og planlagte oppgaver fjernes.</p>
             <div className="t3-panel-actions">
               <button className={buttonClass} onClick={() => setConfirmReset(false)}>Avbryt</button>
               <button className={primaryButtonClass} disabled={busy} onClick={() => void save({
-                ...PREFERENCE_DEFAULTS, ...APPEARANCE_DEFAULTS, composerStyle: "roomy", sidebarGroupByProject: false,
+                ...PREFERENCE_DEFAULTS, ...APPEARANCE_DEFAULTS, ...SETTINGS_V2_DEFAULTS, composerStyle: "roomy", sidebarGroupByProject: true,
                 sidebarSeparateWorking: true, sidebarAutoSettleDays: 0, showTokenCounts: false,
                 threadTitleInstructions: "", idleCompactionMinutes: 0, diffLayout: "stacked", diffWordWrap: false,
                 diffHideTestFiles: false, keybindings: {}, snoozePresets: [60, 240, 1440],

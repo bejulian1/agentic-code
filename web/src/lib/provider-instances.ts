@@ -53,6 +53,7 @@ export function draftToCreateInstance(draft: ProviderInstanceDraft, brand: strin
     ...(config.binaryPath?.trim() && !(antigravity && config.managedRuntime) && { binaryPath: config.binaryPath.trim() }),
     ...(config.launchArgs?.length && { args: [...config.launchArgs] }),
     ...(config.envVars && Object.keys(config.envVars).length && { env: { ...config.envVars } }),
+    ...(antigravity && config.antigravityApiKey && { antigravityApiKey: config.antigravityApiKey }),
     ...(antigravity && config.authMethod && { antigravityAuthMethod: config.authMethod }),
     ...(antigravity && config.gcpProject?.trim() && { gcpProject: config.gcpProject.trim() }),
     ...(antigravity && config.gcpLocation?.trim() && { gcpLocation: config.gcpLocation.trim() }),
@@ -73,8 +74,10 @@ export function patchToUpdateInstance(patch: ProviderInstancePatch, current?: Pi
     // Public settings never carry an instance's env (the server keeps it as secrets), so env is only sent when the
     // user edited it; sending it otherwise would replace the stored credentials.
     Object.assign(update, {
-      ...(!config.managedRuntime && config.binaryPath?.trim() && { binaryPath: config.binaryPath.trim() }),
-      args: config.launchArgs ?? [],
+      ...(config.binaryPath !== undefined && { binaryPath: config.binaryPath.trim() }),
+      ...(config.launchArgs !== undefined && { args: config.launchArgs }),
+      ...(config.antigravityApiKey !== undefined && { antigravityApiKey: config.antigravityApiKey }),
+      ...(config.envPatch && { envPatch: config.envPatch }),
       ...(config.envVars !== undefined && { env: config.envVars }),
       ...(config.authMethod && { antigravityAuthMethod: config.authMethod }),
       ...(config.gcpProject !== undefined && { gcpProject: config.gcpProject.trim() }),
@@ -94,7 +97,7 @@ export function wireInstanceToDraft(
   const antigravity = kind === "antigravity";
   // The private profile is the isolation root; codex keeps CODEX_HOME there and the others their home directory.
   const homePath = instance.homePath ?? (kind === "codex" ? undefined : instance.profileDir);
-  const shadowHomePath = instance.shadowHomePath ?? (kind === "codex" ? instance.profileDir : undefined);
+  const shadowHomePath = instance.shadowHomePath ?? (kind === "codex" || antigravity ? instance.profileDir : undefined);
   return {
     instanceId: instance.id,
     kind,
@@ -104,6 +107,7 @@ export function wireInstanceToDraft(
     enabled: enabledAgents.includes(instance.id),
     usageAccess: instance.usageAccess ?? false,
     config: {
+      profileDir: instance.profileDir,
       ...(instance.binaryPath && { binaryPath: instance.binaryPath }),
       ...(homePath && { homePath }),
       ...(shadowHomePath && { shadowHomePath }),
@@ -117,6 +121,22 @@ export function wireInstanceToDraft(
     },
     isolation: { harness: "official", credentials: "instance", sharedWith: null },
   };
+}
+
+const MASKED = "••••••••";
+
+export function maskedInstanceEnv(id: string, metadata: object | undefined, antigravity: boolean) {
+  const prefix = `env.instance.${id}.`;
+  return Object.fromEntries(Object.keys(metadata ?? {}).filter(key => key.startsWith(prefix))
+    .map(key => key.slice(prefix.length)).filter(key => !antigravity || key !== "ANTIGRAVITY_API_KEY").map(key => [key, MASKED]));
+}
+
+export function instanceEnvChanges(original: Record<string, string>, edited: Record<string, string>): Record<string, string | null> {
+  for (const [key, value] of Object.entries(edited)) {
+    if (!Object.hasOwn(original, key) && value === MASKED) throw new Error("Oppgi verdien for den nye miljøvariabelen.");
+  }
+  return Object.fromEntries([...new Set([...Object.keys(original), ...Object.keys(edited)])]
+    .filter(key => original[key] !== edited[key]).map(key => [key, edited[key] ?? null]));
 }
 
 /** Accent colour and usage access for built-in providers, which PR #4 keeps in `agentConfigs`. */

@@ -93,7 +93,7 @@ export function primaryCtaFor(kind: ProviderKind | null): string {
   return kind ? providerKindMeta(kind).cta : "Neste";
 }
 
-export const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+export const INSTANCE_ID_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/;
 export const INSTANCE_ID_MAX_LENGTH = 64;
 
 /** An error message, or null when the ID is valid and free. */
@@ -102,7 +102,7 @@ export function validateInstanceId(id: string, taken: Iterable<string> = []): st
   if (!value) return "Skriv inn en instans-ID.";
   if (value.length > INSTANCE_ID_MAX_LENGTH) return `Instans-ID-en kan ha høyst ${INSTANCE_ID_MAX_LENGTH} tegn.`;
   if (!INSTANCE_ID_PATTERN.test(value)) return "Bruk bare bokstaver, sifre, «-» eller «_».";
-  for (const existing of taken) if (existing.toLowerCase() === value.toLowerCase()) return "Denne instans-ID-en er allerede i bruk.";
+  for (const existing of taken) if (comparableId(existing) === comparableId(value)) return "Denne instans-ID-en er allerede i bruk.";
   return null;
 }
 
@@ -112,8 +112,12 @@ export function instanceIdBase(name: string): string {
 }
 
 /** The base itself while it is free, otherwise base_2, base_3 … — so a second Codex becomes codex_2. */
+function comparableId(id: string) {
+  return id.toLowerCase().replace(/^inst:[a-z0-9-]+:/, "").replace(/_+$/, "");
+}
+
 export function suggestInstanceId(base: string, taken: Iterable<string> = []): string {
-  const used = new Set([...taken].map((id) => id.toLowerCase()));
+  const used = new Set([...taken].map(comparableId));
   const clean = instanceIdBase(base);
   if (!used.has(clean)) return clean;
   let index = 2;
@@ -148,6 +152,9 @@ export interface ProviderInstanceConfig extends Pick<AgentRuntimeConfig,
   "binaryPath" | "homePath" | "shadowHomePath" | "launchArgs" | "envVars" | "authMethod" | "gcpProject" | "gcpLocation"> {
   /** Antigravity only: use the managed runtime (true) or the binary path below. */
   managedRuntime?: boolean;
+  profileDir?: string;
+  antigravityApiKey?: string | null;
+  envPatch?: Record<string, string | null>;
 }
 
 /** The record the wizard asks the server to create through POST /api/agents/instances. */
@@ -211,18 +218,25 @@ function stripEmpty(config: ProviderInstanceConfig): ProviderInstanceConfig {
 }
 
 /** Credential roots that belong to one official provider and must never be read by another. */
-const CREDENTIAL_OWNERS: readonly (readonly [ProviderKind, RegExp])[] = [
+const CREDENTIAL_OWNERS: readonly (readonly [ProviderKind | "server", RegExp])[] = [
+  ["server", /(?:^|\/)\.t3(?:\/|$)/],
+  ["pi", /(?:^|\/)\.pi(?:[-_/]|$)/],
+  ["opencode", /(?:^|\/)\.opencode(?:[-_/]|$)/],
+  ["cursor", /(?:^|\/)\.cursor(?:[-_/]|$)/],
+  ["copilot", /(?:^|\/)\.copilot(?:[-_/]|$)/],
   ["codex", /^~?\/?\.codex(?:[-_/]|$)|\/\.codex(?:[-_/]|$)/],
   ["claude", /^~?\/?\.claude(?:[-_/.]|$)|\/\.claude(?:[-_/.]|$)/],
   ["antigravity", /^~?\/?\.antigravity(?:[-_/]|$)|\/\.antigravity(?:[-_/]|$)/],
 ];
-const OWNED_ENV: Readonly<Record<string, ProviderKind>> = {
+const OWNED_ENV: Readonly<Record<string, ProviderKind | "server">> = {
+  HOME: "server", USERPROFILE: "server", DBUS_SESSION_BUS_ADDRESS: "server", PI_CODING_AGENT_DIR: "pi",
   CODEX_HOME: "codex", CLAUDE_CONFIG_DIR: "claude", AGY_ACP_ENABLE_OAUTH: "antigravity", AGY_ACP_CCPA_PROJECT: "antigravity",
 };
 
 function credentialDir(draft: Pick<ProviderInstanceDraft, "kind" | "config">): string | undefined {
   const isolation = providerKindMeta(draft.kind).isolation;
-  return isolation ? draft.config[isolation.field]?.trim() || undefined : undefined;
+  const path = draft.config.profileDir ?? (isolation && draft.config[isolation.field]);
+  return path?.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase() || undefined;
 }
 
 /**
@@ -233,29 +247,32 @@ function credentialDir(draft: Pick<ProviderInstanceDraft, "kind" | "config">): s
 export function isolationViolations(
   draft: Pick<ProviderInstanceDraft, "kind" | "config" | "instanceId">,
   others: readonly Pick<ProviderInstanceDraft, "kind" | "config" | "instanceId">[] = [],
+  builtin = false,
 ): string[] {
   const problems: string[] = [];
-  const paths = [draft.config.homePath, draft.config.shadowHomePath, draft.config.binaryPath]
-    .map((path) => path?.trim()).filter((path): path is string => !!path);
+  const env = draft.config.envVars ?? {};
+  const paths = [draft.config.binaryPath, ...(!draft.config.profileDir ? [draft.config.homePath, draft.config.shadowHomePath] : []),
+    ...Object.entries(env).filter(([key]) => ["CODEX_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"].includes(key.toUpperCase())).map(([, value]) => value)]
+    .map((path) => path?.trim().replaceAll("\\", "/").toLowerCase()).filter((path): path is string => !!path);
   for (const [owner, pattern] of CREDENTIAL_OWNERS) {
     if (owner === draft.kind) continue;
     if (paths.some((path) => pattern.test(path))) {
-      problems.push(`Mappen tilhører ${providerKindMeta(owner).label}. Hver leverandør bruker bare sin egen innlogging.`);
+      problems.push(`Mappen tilhører ${owner === "server" ? "serveren" : providerKindMeta(owner).label}. Hver leverandør bruker bare sin egen innlogging.`);
     }
   }
   for (const key of Object.keys(draft.config.envVars ?? {})) {
-    const owner = OWNED_ENV[key];
-    if (owner && owner !== draft.kind) problems.push(`${key} tilhører ${providerKindMeta(owner).label} og kan ikke settes her.`);
+    const name = key.toUpperCase();
+    const owner = name.startsWith("XDG_") ? "server" : OWNED_ENV[name];
+    if (owner && (owner !== draft.kind || draft.config.profileDir)) problems.push(`${key} tilhører ${owner === "server" ? "serveren" : providerKindMeta(owner).label} og kan ikke settes her.`);
   }
   const isolation = providerKindMeta(draft.kind).isolation;
   const dir = credentialDir(draft);
-  if (isolation && !dir) problems.push(`Velg en egen mappe for ${isolation.label}, slik at instansen får sin egen innlogging.`);
-  if (draft.kind === "codex" && dir && dir.replace(/\/+$/, "") === (draft.config.homePath ?? "~/.codex").replace(/\/+$/, "")) {
+  if (!builtin && isolation && !draft.config.profileDir && !dir) problems.push(`Velg en egen mappe for ${isolation.label}, slik at instansen får sin egen innlogging.`);
+  if (!builtin && !draft.config.profileDir && draft.kind === "codex" && dir && dir === (draft.config.homePath ?? "~/.codex").replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase()) {
     problems.push("Skyggemappen må være forskjellig fra CODEX_HOME, ellers deler kontoene auth.json.");
   }
   if (dir) {
-    const clash = others.find((other) => other.instanceId !== draft.instanceId && other.kind === draft.kind
-      && credentialDir(other)?.replace(/\/+$/, "") === dir.replace(/\/+$/, ""));
+    const clash = others.find((other) => other.instanceId !== draft.instanceId && credentialDir(other) === dir);
     if (clash) problems.push(`Mappen brukes allerede av ${clash.instanceId}. Velg en egen mappe.`);
   }
   return problems;
@@ -281,6 +298,7 @@ export function filterRegistryAgents(agents: readonly AcpRegistryAgent[], query:
 export function validateAcpCommand(command: string): string | null {
   const value = command.trim();
   if (!value) return "Skriv inn kommandoen som starter agenten.";
+  if (/(?:^|[\\/])gemini(?:\.(?:cmd|exe))?$/i.test(value)) return "Velg en støttet ACP-kommando.";
   if (/\s/.test(value)) return "Skriv inn én kommando uten mellomrom. Argumenter hører hjemme i feltet under.";
   return null;
 }
@@ -315,10 +333,9 @@ export interface AddProviderWizardV2Props {
 interface Identity { label: string; instanceId: string; accentColor?: string; idEdited: boolean }
 interface ConfigDraft {
   binaryPath: string;
-  homePath: string;
-  shadowHomePath: string;
   args: string;
   envVars: Record<string, string> | null;
+  antigravityApiKey: string;
   authMethod: AntigravityAuthMethod;
   gcpProject: string;
   gcpLocation: string;
@@ -326,12 +343,11 @@ interface ConfigDraft {
   command: string;
 }
 
-function emptyConfig(kind: ProviderKind, instanceId: string, registry?: AcpRegistryAgent): ConfigDraft {
-  const defaults = isolationDefaults(kind, instanceId);
+function emptyConfig(registry?: AcpRegistryAgent): ConfigDraft {
   return {
-    binaryPath: "", homePath: defaults.homePath ?? "", shadowHomePath: defaults.shadowHomePath ?? "",
+    binaryPath: "",
     args: registry ? formatLaunchArgs(registry.args) : "", envVars: {}, authMethod: "google-account",
-    gcpProject: "", gcpLocation: "", managedRuntime: true, command: registry?.command ?? "",
+    antigravityApiKey: "", gcpProject: "", gcpLocation: "", managedRuntime: true, command: registry?.command ?? "",
   };
 }
 
@@ -362,6 +378,7 @@ function WizardBody({
   const taken = useMemo(() => {
     const ids = new Set(existingInstances.map(({ instanceId }) => instanceId));
     for (const agent of agents) {
+      ids.add(agent.id);
       const agentKind = providerKindForAgentId(agent.id);
       if (agentKind) ids.add(providerKindMeta(agentKind).idBase);
     }
@@ -376,7 +393,7 @@ function WizardBody({
   const baseName = registryEntry?.name ?? meta?.label ?? "";
   const suggested = suggestInstanceId(kind === "acp-registry" || kind === "acp-local" ? instanceIdBase(baseName || "acp") : meta?.idBase ?? "agent", taken);
   const [identity, setIdentity] = useState<Identity>({ label: baseName, instanceId: suggested, idEdited: false });
-  const [config, setConfig] = useState<ConfigDraft>(() => emptyConfig(kind ?? "codex", suggested));
+  const [config, setConfig] = useState<ConfigDraft>(() => emptyConfig());
   const idError = validateInstanceId(identity.instanceId, taken);
 
   useEffect(() => {
@@ -392,20 +409,11 @@ function WizardBody({
     const base = next === "acp-registry" || next === "acp-local" ? instanceIdBase(registry?.name ?? "acp") : providerKindMeta(next).idBase;
     const instanceId = suggestInstanceId(base, taken);
     setIdentity({ label: next === "acp-local" ? "" : label, instanceId, idEdited: false });
-    setConfig(emptyConfig(next, instanceId, registry));
+    setConfig(emptyConfig(registry));
   }
 
   function setInstanceId(instanceId: string) {
     setIdentity((current) => ({ ...current, instanceId, idEdited: true }));
-    if (!kind) return;
-    // Keep the private credential directory in step with the ID until the user edits it.
-    const previous = isolationDefaults(kind, identity.instanceId);
-    const next = isolationDefaults(kind, instanceId);
-    setConfig((current) => ({
-      ...current,
-      homePath: current.homePath === (previous.homePath ?? "") ? next.homePath ?? "" : current.homePath,
-      shadowHomePath: current.shadowHomePath === (previous.shadowHomePath ?? "") ? next.shadowHomePath ?? "" : current.shadowHomePath,
-    }));
   }
 
   function draft(): ProviderInstanceDraft | null {
@@ -415,11 +423,10 @@ function WizardBody({
       kind, instanceId: identity.instanceId, label: identity.label || baseName, accentColor: identity.accentColor,
       config: {
         binaryPath: isCommand || (kind === "antigravity" && config.managedRuntime) ? undefined : config.binaryPath,
-        homePath: config.homePath, shadowHomePath: config.shadowHomePath,
         launchArgs: isCommand ? undefined : parseLaunchArgs(config.args),
         envVars: config.envVars ?? undefined,
         ...(kind === "antigravity" && {
-          authMethod: config.authMethod, managedRuntime: config.managedRuntime,
+          antigravityApiKey: config.antigravityApiKey, authMethod: config.authMethod, managedRuntime: config.managedRuntime,
           ...((config.authMethod === "gemini-enterprise" || config.authMethod === "vertex-ai") && {
             gcpProject: config.gcpProject, gcpLocation: config.gcpLocation,
           }),
@@ -442,7 +449,6 @@ function WizardBody({
     setError("");
     try {
       await onCreate(value, { startLogin });
-      onClose();
     } catch (failure) {
       setError(actionError(failure));
     } finally {
@@ -597,7 +603,7 @@ function WizardBody({
 
           {step === 2 && kind && (
             <ConfigStep kind={kind} agent={meta ? agents.find(({ id: agentId }) => agentId === meta.agentId) : undefined}
-              config={config} setConfig={setConfig} instanceId={identity.instanceId} id={id} />
+              config={config} setConfig={setConfig} id={id} />
           )}
 
           {step === 2 && (violations.length > 0 || commandError) && (
@@ -686,12 +692,11 @@ export function AccentDotPicker({ value, onChange, disabled, label = "Aksentfarg
   );
 }
 
-function ConfigStep({ kind, agent, config, setConfig, instanceId, id }: {
+function ConfigStep({ kind, agent, config, setConfig, id }: {
   kind: ProviderKind;
   agent?: AgentStatus;
   config: ConfigDraft;
   setConfig: (update: (current: ConfigDraft) => ConfigDraft) => void;
-  instanceId: string;
   id: string;
 }) {
   const meta = providerKindMeta(kind);
@@ -743,22 +748,17 @@ function ConfigStep({ kind, agent, config, setConfig, instanceId, id }: {
               {field("gcpLocation", "GCP-region", "Regionen modellen kjører i.", "europe-west1")}
             </>
           )}
-          {field("shadowHomePath", "Profilmappe", "Egen Antigravity-profil. Holder innloggingen atskilt fra andre instanser.", `~/.antigravity-t3/${instanceId}`)}
           {(config.authMethod === "gemini-api-key" || config.authMethod === "vertex-ai") && (
-            <p className="t3-muted py-2">API-nøkkelen legger du inn under leverandøren etter at instansen er lagt til.</p>
+            <WizardRow label="API-nøkkel" htmlFor={`${id}-key`} detail="Lagres bare for denne instansen.">
+              <input type="password" id={`${id}-key`} className={inputClass} autoComplete="new-password"
+                value={config.antigravityApiKey} onChange={(event) => setConfig(current => ({ ...current, antigravityApiKey: event.target.value }))} />
+            </WizardRow>
           )}
         </>
       ) : (
         field("binaryPath", "Binærsti", `Sti til ${meta.label}-binæren denne instansen bruker.`, binary || "kommando")
       )}
-      {kind === "codex" && (
-        <>
-          {field("homePath", "CODEX_HOME-sti", "Egen Codex-hjemmemappe og konfigurasjonsmappe.", "~/.codex")}
-          {field("shadowHomePath", "Skyggemappe", "Kontospesifikk Codex-mappe. Holder auth.json atskilt, men deler tilstand fra CODEX_HOME.", `~/.codex-t3/${instanceId}`)}
-        </>
-      )}
-      {kind === "claude" && field("homePath", "CLAUDE_CONFIG_DIR", "Egen Claude-konfigurasjonsmappe med atskilt innlogging.", `~/.claude-t3/${instanceId}`)}
-      {kind === "pi" && field("homePath", "PI_CODING_AGENT_DIR", "Pis egen agentmappe. Pi bruker bare sine egne innlogginger.", `~/.pi-t3/${instanceId}`)}
+      <p className="t3-muted py-2">Serveren oppretter en egen profilmappe for denne instansen.</p>
       {field("args", "Startargumenter",
         kind === "codex" ? "Ekstra CLI-argumenter som sendes til codex app-server når en økt starter."
           : `Ekstra argumenter som sendes til ${meta.label} når en økt starter.`,
