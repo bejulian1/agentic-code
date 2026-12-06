@@ -148,7 +148,7 @@ export function ThreadsSettingsV2({
           </span>
         </Row>
         <Row label="Arbeidsområde" htmlFor={`${id}-workspace`}
-          detail="Hvor nye tråder starter. Prosjekter og deres t3.json kan overstyre det."
+          detail="Hvor nye tråder starter. Prosjekter kan overstyre det i prosjektinnstillingene."
           reset={threads.defaultWorkspaceMode !== THREADS_SETTINGS_DEFAULTS.defaultWorkspaceMode
             ? () => void save({ defaultWorkspaceMode: THREADS_SETTINGS_DEFAULTS.defaultWorkspaceMode }) : undefined} busy={busy}>
           <select id={`${id}-workspace`} className={`${selectClass} w-[min(12rem,100%)]`} value={threads.defaultWorkspaceMode}

@@ -34,7 +34,7 @@ test("openExternal allows web and editor links only", () => {
   ]) {
     assert.equal(policy.safeExternalUrl(input), null, String(input).slice(0, 60));
   }
-  assert.deepEqual([...policy.EXTERNAL_PROTOCOLS], ["https:", "http:", "vscode:", "cursor:", "zed:"]);
+  assert.deepEqual([...policy.EXTERNAL_PROTOCOLS], ["https:", "http:", "vscode:", "cursor:", "zed:", "mailto:"]);
   assert.equal(policy.webUrl("vscode://file/x"), null, "navigation checks stay web-only");
   assert.equal(policy.webUrl("http://127.0.0.1:4321/")?.origin, "http://127.0.0.1:4321");
 });
@@ -75,14 +75,15 @@ test("the main process keeps the window sandboxed and routes every external link
   assert.match(main, /ipcMain\.handle\("shell:openExternal", async \(event, url\) => \{\s*assertAppFrame\(event\);\s*const target = safeExternalUrl\(url\);/);
   assert.match(main, /"shell:openExternal"\];/, "the handler is removed with the window");
   const opens = [...main.matchAll(/shell\.openExternal\(([^)]*)\)/g)].map((match) => match[1]);
-  assert.deepEqual(opens, ["target", "target"], "openExternal only ever receives an allowlisted URL");
+  assert.deepEqual(opens, ["target", "target", "target"], "openExternal only ever receives an allowlisted URL");
 });
 
 test("window bounds persist in the data directory and the server shuts down gracefully", () => {
   const main = source("main.cjs");
   assert.match(main, /process\.env\.AGENTIC_CODE_DATA_DIR \|\| join\(homedir\(\), "\.local", "share", "agentic-code"\)/);
   assert.match(main, /join\(dataDir, "window-state\.json"\)/);
-  assert.match(main, /sanitizeWindowState\(raw, screen\.getAllDisplays\(\)\.map\(\(display\) => display\.workArea\)\)/);
+  assert.match(main, /const primary = screen\.getPrimaryDisplay\(\)\.workArea;/);
+  assert.match(main, /sanitizeWindowState\(raw, \[primary, \.\.\.others\]\)/, "the primary display is the fallback target");
   assert.match(main, /renameSync\(temporary, windowStateFile\)/, "written atomically");
   assert.match(main, /win\.on\("close", \(\) => \{/);
   assert.match(main, /if \(saved\.isMaximized\) win\.maximize\(\)/);

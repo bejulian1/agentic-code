@@ -29,6 +29,11 @@ import { canTravel, emptyHistory, travel, visit } from "./lib/navigation.ts";
 import { detectProjectIcon } from "./lib/project-icon.ts";
 import type { SlashCommandIdV2 } from "./lib/follow-up.ts";
 import { useCompletionNotifier } from "./lib/notify.ts";
+import { COMPOSER_SUBMIT_EVENT } from "./lib/composer-commands.ts";
+import { installUnloadGuard } from "./lib/dirty-files.ts";
+import { openExternal } from "./lib/external-link.ts";
+import { autoOpenPanelsAfterTurn } from "./lib/pr-detail.ts";
+import { adoptTerminalScope, terminalScopeKey } from "./lib/terminal-sessions.ts";
 import { useRightPanel, type SurfaceKind } from "./state/right-panel.ts";
 import { useAppStore } from "./state/store.tsx";
 
@@ -36,7 +41,7 @@ import type { AuthView } from "./components/ProviderSettings.tsx";
 
 type Overlay = { kind: "palette" | "add" }
   | { kind: "settings"; section?: SettingsSectionId; agentId?: string; session?: AuthView }
-  | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" }
+  | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" | "folder" }
   | { kind: "setup"; agentId?: string };
 
 const renderAgentIcon: RenderAgentIcon = (brand, size) => <AgentBrandIcon brand={brand} size={size} />;
@@ -70,6 +75,11 @@ export function App() {
   const previousKey = useRef(panelKey);
   const adopt = thread && previousKey.current === `draft/${thread.projectId}` && Date.now() - thread.createdAt < 30_000 ? previousKey.current : null;
   const panel = useRightPanel(panelKey, adopt);
+  // The draft's shells move with its tabs (idempotent; in render so the thread's terminal views see them at once).
+  if (adopt && thread) {
+    adoptTerminalScope(terminalScopeKey(thread.projectId), terminalScopeKey(thread.projectId, thread.id),
+      (id) => store.client.adoptTerminal(id, thread.id));
+  }
   useEffect(() => { previousKey.current = panelKey; }, [panelKey]);
   const panelOpen = !!project && panel.state.open;
   const activeKind = panel.state.surfaces.find((surface) => surface.id === panel.state.activeId)?.kind ?? null;
@@ -97,6 +107,29 @@ export function App() {
     return () => { document.title = original; };
   }, [settings.screenReaderWindowTitle, thread?.id, thread?.title, thread?.running, thread?.awaitingApproval, thread?.lastStatus]);
   const legacyKeybindings = legacyOverridesV2(settings.keybindings);
+  // «Åpne paneler automatisk» (Diffs → Pull requests): when a turn in the open thread finishes with ≥3 changed
+  // files the diff opens, and with a linked PR the details card does. Diff stats refresh just after the turn.
+  const turnWatch = useRef<{ id: string | null; running: boolean }>({ id: null, running: false });
+  const latestTurn = useRef({ stats: store.diffStats, thread });
+  latestTurn.current = { stats: store.diffStats, thread };
+  useEffect(() => {
+    const previous = turnWatch.current;
+    turnWatch.current = { id: thread?.id ?? null, running: !!thread?.running };
+    if (!settings.prAutoOpenPanels || !thread || previous.id !== thread.id || !previous.running || thread.running) return;
+    const id = thread.id;
+    const timer = setTimeout(() => {
+      const current = latestTurn.current;
+      if (current.thread?.id !== id) return;
+      const plan = autoOpenPanelsAfterTurn({
+        enabled: true, filesChanged: current.stats[id]?.files ?? 0, linkedPr: !!current.thread.linkedReview,
+      });
+      if (plan.diff) panel.open({ kind: "diff" });
+      if (plan.details) setDetailsOpen(true);
+    }, 1600);
+    return () => clearTimeout(timer);
+  }, [thread?.id, thread?.running, settings.prAutoOpenPanels]);
+  // Unsaved file edits live in memory; the browser asks before a reload or close would drop them.
+  useEffect(() => installUnloadGuard(), []);
 
   // Settings V2 appearance and diff colours apply live to <html>: contrast, glass, font sizes, narrow chat, HTML
   // preview width, effort display, the active custom theme and the diff colour scheme.
@@ -215,7 +248,7 @@ export function App() {
   }
 
   /** Keybindings V2 commands that the legacy command list does not have. Returns false when nothing happened. */
-  function runCommandV2(action: string): boolean {
+  function runCommandV2(action: string, event?: KeyboardEvent): boolean {
     const jump = threadJumpIndex(action);
     if (jump) {
       const target = jumpTargets()[jump - 1];
@@ -234,7 +267,8 @@ export function App() {
         const target = thread?.worktreePath ?? project?.path;
         const link = target ? editorLink(target, resolvePreferences(settings).defaultEditor) : undefined;
         if (!link) return false;
-        window.location.href = link;
+        // Through the desktop bridge in Electron (the navigation guard would swallow a deep link), else the OS.
+        openExternal(link, undefined, reportError);
         return true;
       }
       case "pr-copy-number": {
@@ -258,15 +292,17 @@ export function App() {
         return true;
       }
       case "composer-steer-inverse": {
-        if (!store.running || !thread || !store.draftText.trim()) return false;
-        const inverse = (settings.followUpBehavior ?? "steer") === "queue" ? "steer" : "queue";
-        void store.send(undefined, false, inverse).catch(reportError);
+        // The composer owns ⌘/Ctrl+Enter itself (attachments, `/commands`, «Enter sender melding», the approval
+        // lock); a rebound chord is handed to it as an inverted submit instead of sending from here.
+        if (!event || event.key === "Enter" || !store.running || !thread) return false;
+        window.dispatchEvent(new CustomEvent(COMPOSER_SUBMIT_EVENT, { detail: { invert: true } }));
         return true;
       }
       default: return false;
     }
   }
 
+  const settling = useRef<string | null>(null);
   function runCommand(action: CommandId) {
     switch (action) {
       case "palette": return show({ kind: "palette" });
@@ -280,8 +316,10 @@ export function App() {
       case "find-thread": if (thread) { setUsage(false); setReviews(null); setFindRequest(value => value + 1); } return;
       case "pin-thread": if (thread) void store.updateThread(thread.id, { pinned: !thread.pinned }).catch(reportError); return;
       case "settle-thread":
-        if (thread && !thread.archived && !store.running) {
-          void store.updateThread(thread.id, { archived: true, unread: false }).then(() => {
+        // One settle per thread at a time: Ctrl+Shift+S (or «Arkiver tråd» on the same chord) never archives twice.
+        if (thread && !thread.archived && !store.running && settling.current !== thread.id) {
+          settling.current = thread.id;
+          void store.updateThread(thread.id, { archived: true, unread: false }).finally(() => { settling.current = null; }).then(() => {
             setToast({ message: "Tråden er arkivert.", undo: () => {
               setToast(null);
               void store.updateThread(thread.id, { archived: false, unread: thread.unread }).catch(reportError);
@@ -331,7 +369,7 @@ export function App() {
       if (command && !blocked && legacy) {
         event.preventDefault();
         runCommand(legacy);
-      } else if (command && !blocked && runCommandV2(command)) {
+      } else if (command && !blocked && runCommandV2(command, event)) {
         event.preventDefault();
       } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !typing && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
         event.preventDefault();
@@ -486,7 +524,8 @@ export function App() {
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
                 onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand}
-                onChangeProjectFolder={() => show({ kind: "add" })} />}
+                // The affected project's settings, with the missing folder explained there (M8).
+                onChangeProjectFolder={project ? () => show({ kind: "project", id: project.id, focus: "folder" }) : undefined} />}
             </div>
           </div>}
           {bottomTerminal && project && !usage && !reviews && <BottomTerminalDrawer key={`bottom/${panelKey}`} projectId={project.id}
@@ -566,6 +605,7 @@ export function App() {
         setOverlay({ kind: "settings", section: "providers", agentId: created.id, session });
       }} />}
     {settingsProject && <ProjectSettingsModal project={settingsProject} agents={agents} appDefaultAgentId={settings.defaultAgentId}
+      focus={overlay?.kind === "project" ? overlay.focus : undefined} onAddProjectFromFolder={() => show({ kind: "add" })}
       renderAgentIcon={renderAgentIcon} onClose={closeOverlay} onUpdateProject={patch => store.updateProject(settingsProject.id, patch)}
       onDeleteProject={async () => { await store.deleteProject(settingsProject.id); notify("Prosjektet er fjernet"); }} />}
     {overlay?.kind === "review" && targetThread && <LinkReviewModal customGitHosts={settings.customGitHosts}

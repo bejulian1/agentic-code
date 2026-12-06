@@ -197,7 +197,11 @@ function trimBareUrl(url: string) {
   return url.slice(0, end);
 }
 
-function InlineCode({ value }: { value: string }) {
+/**
+ * Inline code; a file path becomes a «open file» button. Inside a link label (`linkable` false) it stays plain code,
+ * so the page never nests a <button> inside an <a> (or inside another file button).
+ */
+function InlineCode({ value, linkable = true }: { value: string; linkable?: boolean }) {
   const path = looksLikeFilePath(value);
   const code = (
     <code className={path ? "md-code-inline md-code-path" : "md-code-inline"}>
@@ -206,7 +210,7 @@ function InlineCode({ value }: { value: string }) {
     </code>
   );
   const reference = path ? parseFileLineReference(value) : null;
-  return reference ? <FileReference reference={reference} code>{code}</FileReference> : code;
+  return reference && linkable ? <FileReference reference={reference} code>{code}</FileReference> : code;
 }
 
 /** Inline Markdown: code, maths, links, emphasis. Plain text stays text; HTML is never interpreted. */
@@ -223,7 +227,7 @@ export function renderInline(text: string, depth = 0, links = true, math = true)
     let node: ReactNode;
     if (groups.code !== undefined) {
       const body = groups.code;
-      node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} />;
+      node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} linkable={links} />;
     } else if (groups.escaped !== undefined) node = groups.escaped;
     else if (!math && (groups.displayMath ?? groups.parenMath ?? groups.math) !== undefined) node = match[0];
     else if (groups.displayMath !== undefined) node = <MathFormula key={at} tex={groups.displayMath.trim()} display />;

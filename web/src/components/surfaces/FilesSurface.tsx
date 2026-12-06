@@ -5,6 +5,7 @@ import {
 import type { WorkspaceEntry, WorkspaceFile } from "../../../../shared/protocol.ts";
 import type { Token } from "../../lib/highlight.ts";
 import { editorLink, editorShellCommand, EDITOR_OPTIONS, type EditorId } from "../../lib/settings-compat.ts";
+import { externalLinkClick } from "../../lib/external-link.ts";
 import { useAppStore } from "../../state/store.tsx";
 import { EditorBrandIcon } from "../BrandIcons.tsx";
 import { FileTypeIcon } from "../FileTypeIcon.tsx";
@@ -218,9 +219,11 @@ async function readForEditor(client: ReturnType<typeof useAppStore>["client"], p
  * (syntax colours, line numbers, Mod+S, dirty marker, conflict reload/overwrite). Markdown files can switch to a
  * rendered preview. `line` (from a `file.ts:42` link) scrolls to and marks that line.
  */
-export function FilePreviewSurface({ projectId, threadId, path, root, onAttach, notify, line, endLine }: {
+export function FilePreviewSurface({ projectId, threadId, path, root, onAttach, notify, line, endLine, draftKey }: {
   projectId: string; threadId?: string; path: string; root: string; onAttach?: (path: string) => void; notify: (message: string) => void;
   line?: number; endLine?: number;
+  /** Unsaved-edits registry key (`lib/dirty-files.ts`), so a draft survives thread switches and the panel closing. */
+  draftKey?: string;
 }) {
   const { client, preferences, updateSettings, reportError, writeProjectFile } = useAppStore();
   const [document, setDocument] = useState<WorkspaceFile | null>(null);
@@ -230,6 +233,9 @@ export function FilePreviewSurface({ projectId, threadId, path, root, onAttach, 
   const [mode, setMode] = useState<"preview" | "source">(markdown && !line ? "preview" : "source");
   const [editorMenu, setEditorMenu] = useState(false);
   const [dirty, setDirty] = useState(false);
+  // The editor's live draft, read when the Markdown preview is shown (a ref: typing must not re-render the preview).
+  const draftText = useRef<string | null>(null);
+  const trackDraft = useCallback((text: string) => { draftText.current = text; }, []);
   const editor = preferences.defaultEditor;
   const absolute = joinPath(root, path);
   const link = editorLink(absolute, editor);
@@ -270,16 +276,30 @@ export function FilePreviewSurface({ projectId, threadId, path, root, onAttach, 
   } else if (!document) body = <p className="t3-surface-empty" role="status">Laster filen…</p>;
   else if (document.kind === "binary") body = <div className="t3-surface-empty"><FileWarning size={18} aria-hidden="true" /> Binærfil – kan ikke forhåndsvises.</div>;
   else if (document.kind === "image") body = <div className="t3-surface-empty"><FileWarning size={18} aria-hidden="true" /> Bildefil · {(document.size / 1024).toFixed(1)} kB</div>;
-  else if (markdown && mode === "preview") body = <div className="t3-file-markdown"><Markdown text={document.text ?? ""} /></div>;
-  else body = <FileEditorPane file={document} highlightLine={line} highlightEndLine={endLine} onSave={save} onReload={reload} onDirtyChange={setDirty} />;
+  else {
+    // The editor stays mounted (only hidden) under the Markdown preview, so switching views never drops a draft;
+    // the preview renders the draft, not the saved file.
+    const previewing = markdown && mode === "preview";
+    body = <>
+      {previewing && <div className="t3-file-markdown"><Markdown text={draftText.current ?? document.text ?? ""} /></div>}
+      <div className="t3-file-editor-host" hidden={previewing}>
+        <FileEditorPane file={document} highlightLine={line} highlightEndLine={endLine} onSave={save} onReload={reload}
+          onDirtyChange={setDirty} onDraftChange={trackDraft} draftKey={draftKey} />
+      </div>
+    </>;
+  }
 
   return (
     <section className="t3-file-preview" aria-label={`Fil ${path}`}>
       <header className="t3-surface-toolbar">
-        <nav aria-label="Sti" className="t3-breadcrumbs">
-          {segments.map((segment, index) => <span key={index} className={index === segments.length - 1 ? "text-foreground" : ""}>
-            {index > 0 && <ChevronRight size={11} aria-hidden="true" />}{segment}
-          </span>)}
+        <nav aria-label="Sti" className="t3-breadcrumbs flex items-center gap-1 whitespace-nowrap truncate" title={path}>
+          {segments.map((segment, index) => {
+            const last = index === segments.length - 1;
+            return <span key={index} className={`inline-flex items-center gap-1 whitespace-nowrap ${last ? "min-w-0 truncate text-foreground" : "shrink-0"}`}>
+              {index > 0 && <ChevronRight size={11} aria-hidden="true" className="shrink-0" />}
+              <span className={last ? "truncate" : undefined}>{segment}</span>
+            </span>;
+          })}
           {dirty && <span className="t3-fe-dirty" role="img" aria-label="Ulagrede endringer" title="Ulagrede endringer" />}
         </nav>
         {markdown && <div role="group" aria-label="Visning" className="t3-segmented">
@@ -294,7 +314,7 @@ export function FilePreviewSurface({ projectId, threadId, path, root, onAttach, 
       <div className="t3-file-actions">
         <button type="button" className="t3-chip-button" onClick={() => void copy(line ? `${path}:${line}` : path, "Relativ sti er kopiert")}><Copy size={13} aria-hidden="true" /> Kopier relativ sti</button>
         <span className="t3-split-button">
-          {link ? <a className="t3-chip-button" href={link}><EditorBrandIcon editor={editor} size={13} /> Åpne i editor</a>
+          {link ? <a className="t3-chip-button" href={link} onClick={externalLinkClick}><EditorBrandIcon editor={editor} size={13} /> Åpne i editor</a>
             : <button type="button" className="t3-chip-button" onClick={() => void copy(editorShellCommand(absolute, editor), "Editorkommandoen er kopiert")}>
               <EditorBrandIcon editor={editor} size={13} /> Kopier editorkommando</button>}
           <button type="button" className="t3-chip-button" aria-label="Velg editor" aria-expanded={editorMenu} onClick={() => setEditorMenu(!editorMenu)}>

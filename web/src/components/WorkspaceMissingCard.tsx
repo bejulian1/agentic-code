@@ -38,7 +38,7 @@ export function useWorkspaceProbe(client: Pick<ReturnType<typeof createApi>, "li
 
 /**
  * T3's warm amber «Arbeidsmappen mangler» card above the composer: the thread's folder no longer exists on disk.
- * Offers to pick a new project folder, to continue without the project, or to check again.
+ * Offers the affected project's settings (where the missing folder is explained), to hide the card, or to check again.
  */
 export function WorkspaceMissingCard({ path, checking = false, onChangeFolder, onContinue, onRecheck }: {
   path: string; checking?: boolean; onChangeFolder?: () => void; onContinue: () => void; onRecheck: () => void;
@@ -48,7 +48,8 @@ export function WorkspaceMissingCard({ path, checking = false, onChangeFolder, o
     <p className="t3-missing-path" title={path}>{path}</p>
     <div className="t3-missing-actions">
       {onChangeFolder && <button type="button" className="t3-missing-btn" data-variant="primary" onClick={onChangeFolder}>Endre prosjektmappe</button>}
-      <button type="button" className="t3-missing-btn" onClick={onContinue}>Fortsett uten prosjekt</button>
+      {/* Honest: this only hides the card for this folder in this session; nothing is detached or changed. */}
+      <button type="button" className="t3-missing-btn" onClick={onContinue} title="Skjul kortet for denne mappen til neste gang appen starter">Skjul varsel</button>
       <button type="button" className="t3-missing-btn" data-variant="quiet" onClick={onRecheck} disabled={checking}>
         {checking && <LoaderCircle size={12} aria-hidden="true" className="motion-safe:animate-spin" />}Sjekk på nytt
       </button>

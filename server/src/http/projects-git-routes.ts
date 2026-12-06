@@ -11,6 +11,7 @@ import {
 } from "../git.ts";
 import { workspaceFor } from "./workspace.ts";
 import { AppError } from "../store-types.ts";
+import { isValidProjectIcon } from "../../../shared/project-icon.ts";
 
 interface ProjectsGitContext {
   projectBusy?: (projectId: string) => boolean;
@@ -125,7 +126,8 @@ function projectPatch(fields: Record<string, unknown>): UpdateProject {
       throw new InvalidProjectInput(`${key} må være tekst eller null.`);
     }
   }
-  if (fields.icon !== undefined && fields.icon !== null && (typeof fields.icon !== "string" || !/^[a-z0-9-]{1,64}$/.test(fields.icon))) {
+  // Stack IDs, `lucide:<name>`, `emoji:<emoji>` or `mono` (shared/project-icon.ts); the column stays plain text.
+  if (fields.icon !== undefined && !isValidProjectIcon(fields.icon)) {
     throw new InvalidProjectInput("Ugyldig prosjektikon.");
   }
   for (const key of ["pinned", "archived"]) {

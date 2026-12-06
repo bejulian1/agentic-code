@@ -4,7 +4,7 @@ import type { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import "./xterm-view.css";
 import {
-  buildXtermTheme, clipboardChord, isDarkColor, safeTerminalLink, terminalFontFamily, terminalFontSize, toHexColor, XTERM_TOKENS,
+  buildXtermTheme, clipboardChord, safeTerminalLink, themeIsDark, terminalFontFamily, terminalFontSize, toHexColor, XTERM_TOKENS,
   type ThemeVars,
 } from "../../lib/xterm-theme.ts";
 
@@ -85,8 +85,7 @@ function readTheme(resolver: ReturnType<typeof createColorResolver>): { theme: I
     const value = resolver.resolveColor(token);
     if (value) vars[token] = value;
   }
-  const background = vars["term-bg"] ?? vars.bg ?? vars.surface;
-  const dark = background ? isDarkColor(background) : matchMedia("(prefers-color-scheme: dark)").matches;
+  const dark = themeIsDark(vars, matchMedia("(prefers-color-scheme: dark)").matches);
   return { theme: buildXtermTheme(vars, dark), font: resolver.readFont() };
 }
 

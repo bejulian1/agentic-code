@@ -7,6 +7,8 @@ import { ProjectIcon } from "./ProjectIcon.tsx";
 import { actionError } from "./SettingsPrimitives.tsx";
 import { formatAge } from "./Sidebar.tsx";
 import { issuePrompt } from "../lib/pr-merge-wiring.ts";
+import { openExternal } from "../lib/external-link.ts";
+import { prClickTarget } from "../lib/pr-detail.ts";
 
 export { issuePrompt };
 
@@ -40,7 +42,8 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
   onNotify?: (message: string) => void;
   embedded?: boolean;
 }) {
-  const { client, project: activeProject, projects, threads, startDraftWith, thread } = useAppStore();
+  const { client, project: activeProject, projects, threads, startDraftWith, thread, settings } = useAppStore();
+  const openInApp = settings.prOpenInApp !== false;
   const [chosenId, setChosenId] = useState<string | null>(null);
   const project = reviewsProject(projects, chosenId, activeProject?.id);
   const choices = projects.filter((entry) => !entry.archived || entry.id === project?.id);
@@ -106,7 +109,10 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
         </button>
         <Suspense fallback={<p className="t3-surface-empty" role="status">Laster …</p>}>
         {mode === "prs"
-          ? <PrDetailLoader key={key + openedNumber} projectId={project.id} threadId={threadId} number={openedNumber} onOpenFile={onOpenFile}
+          ? <PrDetailLoader key={key + openedNumber} projectId={project.id} threadId={threadId} number={openedNumber}
+            // Changed files open in the Files surface only for the workspace that is open; another project's PR
+            // lists its files without a link that would show the wrong project's file.
+            onOpenFile={project.id === activeProject?.id ? onOpenFile : undefined}
             onClose={() => setOpened(null)} onMerged={(message) => { onNotify?.(message); setRevision((value) => value + 1); }} />
           : <IssueDetailLoader key={key + openedNumber} projectId={project.id} threadId={threadId} number={openedNumber}
             onClose={() => setOpened(null)} onStartedThread={() => onNotify?.("Saken er lagt i en ny tråd. Send når du vil.")} />}
@@ -136,8 +142,12 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
           return <li key={item.url} className="t3-review-row">
             <Icon size={15} aria-hidden="true" className={mode === "issues" ? "text-success" : item.isDraft ? "text-muted" : "text-success"} />
             <div className="min-w-0 flex-1">
-              <button type="button" className="t3-review-title" onClick={() => setOpened({ key, number: item.number })}
-                title={mode === "prs" ? `Åpne pull request #${item.number}` : `Åpne sak #${item.number}`}>
+              <button type="button" className="t3-review-title" onClick={() => {
+                // «Åpne PR-er i appen» off: a PR goes to the Git host instead of the in-app detail.
+                if (mode === "prs" && prClickTarget(openInApp, item.url) === "external") openExternal(item.url);
+                else setOpened({ key, number: item.number });
+              }}
+                title={mode === "prs" ? openInApp ? `Åpne pull request #${item.number}` : `Åpne #${item.number} på GitHub` : `Åpne sak #${item.number}`}>
                 <span className="truncate">{item.title}</span><span className="shrink-0 text-faint tabular-nums">#{item.number}</span>
               </button>
               <p className="t3-review-meta">

@@ -122,7 +122,8 @@ test("the cluster renders stacked marks, counts, the waiting line and a Stopp bu
   const waiting = render(SubagentWaitingLine, { items, now: 26_000, onStop: () => {} });
   assert.match(waiting, /Venter på 4 subagenter/);
   assert.match(waiting, /Oppgave a, Oppgave b, Oppgave c, Oppgave d/);
-  assert.match(waiting, />Stopp</);
+  assert.match(waiting, />Stopp underagenter</);
+  assert.match(waiting, /aria-label="Stopp de 4 underagentene som kjører"/);
   assert.equal(render(SubagentWaitingLine, { items: items.map((item) => ({ ...item, status: "done" as const })), now: 1 }), "");
 });
 
@@ -143,7 +144,7 @@ test("the timeline mounts the minimap in the main view and honours the subagent 
   assert.match(timeline, /\{!source && <TimelineMinimap entries=\{minimap\} scroller=\{scroller\} \/>\}/);
   assert.match(timeline, /filterToolCalls\(turn\.visible, toolVisibility\)/);
   assert.match(timeline, /subagentOpenTarget\(settings\.subagentOpenTarget, event\)/);
-  assert.match(timeline, /store\.client\.stopThread\(threadId\)/);
+  assert.match(timeline, /Promise\.allSettled\(running\.map\(\(id\) => store\.client\.stopThread\(id\)\)\)/, "«Stopp underagenter» stops the children");
   assert.match(timeline, /onAuxClick=/);
   const css = source("../src/components/timeline-minimap.css");
   assert.match(css, /prefers-reduced-motion: no-preference/);

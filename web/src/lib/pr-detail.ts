@@ -107,16 +107,26 @@ export function mergeAvailability(detail: Pick<GitHubPullRequestDetail, "state" 
 export interface RequestFailure { status?: number; code?: string; message?: string }
 
 /**
- * A calm message for a failed merge. 409 means GitHub refused it, most often because the head moved past the
- * reviewed commit (`--match-head-commit`); the user should refresh and look again rather than retry blindly.
+ * A calm message for a failed merge, by the server's code: `stale_head` (the head moved past the reviewed commit,
+ * `--match-head-commit`) asks for a refresh; `merge_blocked` explains GitHub's reason; anything else says what gh said.
  */
 export function describeMergeError(error: unknown): { message: string; stale: boolean } {
   const failure = (error && typeof error === "object" ? error : {}) as RequestFailure;
-  if (failure.status === 409 || failure.code === "gh_failed" || failure.code === "stale_head") {
+  const detail = failure.message && !/^GitHub CLI kunne ikke fullføre handlingen\.?$/.test(failure.message) ? failure.message : "";
+  if (failure.code === "stale_head") {
     return {
       stale: true,
-      message: "GitHub avviste flettingen. Pull requesten kan ha fått nye commits etter at du så gjennom den – oppdater og se over endringene før du prøver igjen.",
+      message: "Pull requesten har fått nye commits etter at du så gjennom den. Oppdater og se over endringene før du prøver igjen.",
     };
+  }
+  if (failure.code === "merge_blocked") {
+    return { stale: false, message: `GitHub blokkerte flettingen${detail ? `: ${detail.replace(/\.$/, "")}.` : "."} Sjekk regler, gjennomganger og sjekker for grenen.` };
+  }
+  if (failure.code === "gh_auth" || failure.status === 401) {
+    return { stale: false, message: "GitHub CLI er ikke logget inn. Kjør «gh auth login» og prøv igjen." };
+  }
+  if (failure.code === "gh_failed" || failure.status === 409) {
+    return { stale: false, message: detail || "GitHub avviste flettingen. Oppdater og prøv igjen." };
   }
   if (failure.status === 501 || failure.code === "gh_unavailable") return { stale: false, message: "Fant ikke GitHub CLI (gh) på maskinen." };
   return { stale: false, message: failure.message || "Flettingen mislyktes." };
@@ -125,4 +135,17 @@ export function describeMergeError(error: unknown): { message: string; stale: bo
 /** Shortens a 40-char SHA for display. */
 export function shortSha(oid: string) {
   return isFullSha(oid) ? oid.slice(0, 7) : oid;
+}
+
+/**
+ * «Åpne paneler automatisk» after a turn: the diff when the turn left at least three changed files, the details
+ * card (with its PR section) when the thread has a linked pull request. Off unless the setting is on.
+ */
+export function autoOpenPanelsAfterTurn(input: { enabled: boolean; filesChanged: number; linkedPr: boolean }) {
+  return { diff: input.enabled && input.filesChanged >= 3, details: input.enabled && input.linkedPr };
+}
+
+/** Where a PR click goes: the in-app detail (`prOpenInApp`, default on), or the Git host page outside the app. */
+export function prClickTarget(openInApp: boolean | undefined, url: string | undefined): "app" | "external" {
+  return openInApp === false && url && /^https?:\/\//i.test(url) ? "external" : "app";
 }

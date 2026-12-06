@@ -85,6 +85,22 @@ export function TitleRenameField({ title, onDone }: { title: string; onDone: (ti
     }} />;
 }
 
+type Box = { left: number; top: number; right: number; bottom: number };
+
+/**
+ * Where a submenu goes, in viewport coordinates: right of its trigger row, flipped to the left when it would leave
+ * the window, and clamped so it always stays fully visible (never under the edge or a scrollbar).
+ */
+export function submenuPosition(anchor: Box, size: { width: number; height: number }, viewport: { width: number; height: number }, gap = 4, margin = 8) {
+  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, Math.max(min, max)));
+  let left = anchor.right + gap;
+  if (left + size.width > viewport.width - margin) left = anchor.left - gap - size.width;
+  return {
+    left: Math.round(clamp(left, margin, viewport.width - margin - size.width)),
+    top: Math.round(clamp(anchor.top - 4, margin, viewport.height - margin - size.height)),
+  };
+}
+
 /**
  * The clickable thread title in the top bar with T3's dropdown: groups separated by hairlines, «Slumre ▸» and
  * «Kopier ▸» submenus (hover, → or Enter opens; ← or Escape closes), full arrow-key navigation.
@@ -94,7 +110,11 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
 }) {
   const [open, setOpen] = useState(false);
   const [submenu, setSubmenu] = useState<string | null>(null);
+  // The submenu lives outside the scrolling list (so `overflow` never clips it) and is placed from its trigger row.
+  const [subPlace, setSubPlace] = useState<{ left: number; top: number } | null>(null);
   const root = useRef<HTMLDivElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  const subList = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menuId = useId();
 
@@ -106,7 +126,7 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
   }, [open]);
 
   useLayoutEffect(() => {
-    if (open) root.current?.querySelector<HTMLButtonElement>('.t3-title-menu > [role="group"] [role="menuitem"]:not(:disabled)')?.focus();
+    if (open) root.current?.querySelector<HTMLButtonElement>('.t3-title-menu-scroll > [role="group"] [role="menuitem"]:not(:disabled)')?.focus();
   }, [open]);
 
   function close(restore = true) {
@@ -124,7 +144,7 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
   function keys(event: ReactKeyboardEvent<HTMLDivElement>) {
     const list = (event.target as HTMLElement).closest('[role="menu"]');
     if (!list) return;
-    const items = [...list.querySelectorAll<HTMLButtonElement>(':scope > [role="group"] > div > [role="menuitem"]:not(:disabled), :scope > [role="menuitem"]:not(:disabled)')];
+    const items = [...list.querySelectorAll<HTMLButtonElement>(':scope > .t3-title-menu-scroll > [role="group"] > div > [role="menuitem"]:not(:disabled), :scope > [role="menuitem"]:not(:disabled)')];
     const index = items.indexOf(document.activeElement as HTMLButtonElement);
     const move = (next: number) => { event.preventDefault(); items.at(next % items.length)?.focus(); };
     const nested = list.getAttribute("data-submenu");
@@ -145,8 +165,26 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
   }
 
   useLayoutEffect(() => {
-    if (submenu) root.current?.querySelector<HTMLButtonElement>(`[data-submenu="${submenu}"] [role="menuitem"]:not(:disabled)`)?.focus();
+    if (!submenu) { setSubPlace(null); return; }
+    const place = () => {
+      const anchor = root.current?.querySelector<HTMLElement>(`[data-id="${submenu}"]`);
+      const list = subList.current;
+      const frame = menu.current;
+      if (!anchor || !list || !frame) return;
+      const at = submenuPosition(anchor.getBoundingClientRect(), { width: list.offsetWidth, height: list.offsetHeight },
+        { width: window.innerWidth, height: window.innerHeight });
+      // Absolute inside the menu frame (also its containing block when glass adds a backdrop filter).
+      const box = frame.getBoundingClientRect();
+      setSubPlace({ left: at.left - box.left - frame.clientLeft, top: at.top - box.top - frame.clientTop });
+    };
+    place();
+    root.current?.querySelector<HTMLButtonElement>(`[data-submenu="${submenu}"] [role="menuitem"]:not(:disabled)`)?.focus();
+    const scroller = menu.current?.querySelector(".t3-title-menu-scroll");
+    scroller?.addEventListener("scroll", place);
+    window.addEventListener("resize", place);
+    return () => { scroller?.removeEventListener("scroll", place); window.removeEventListener("resize", place); };
   }, [submenu]);
+  const openSub = groups.flat().find((entry) => entry.id === submenu && entry.submenu);
 
   const item = (entry: TitleMenuEntry, key: string, nested = false) => <button key={key} type="button" role="menuitem" data-id={entry.id}
     disabled={entry.disabled} aria-haspopup={entry.submenu ? "menu" : undefined} aria-expanded={entry.submenu ? submenu === entry.id : undefined}
@@ -165,15 +203,16 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
       <span aria-current="page" className="min-w-0 truncate">{title}</span>
       <ChevronDown size={12} aria-hidden="true" className="t3-title-chevron" />
     </button>
-    {open && <div id={menuId} role="menu" aria-label="Trådvalg" className="t3-title-menu" data-overflow="">
-      {groups.filter((group) => group.length).map((group, index) => <div key={index} role="group">
-        {group.map((entry) => <div key={entry.id} className="relative">
-          {item(entry, entry.id)}
-          {entry.submenu && submenu === entry.id && <div role="menu" aria-label={entry.label} data-submenu={entry.id} className="t3-title-menu t3-title-submenu">
-            {entry.submenu.map((child, at) => item(child, `${child.id}-${at}`, true))}
-          </div>}
+    {open && <div ref={menu} id={menuId} role="menu" aria-label="Trådvalg" className="t3-title-menu" data-overflow="">
+      <div className="t3-title-menu-scroll">
+        {groups.filter((group) => group.length).map((group, index) => <div key={index} role="group">
+          {group.map((entry) => <div key={entry.id} className="relative">{item(entry, entry.id)}</div>)}
         </div>)}
-      </div>)}
+      </div>
+      {openSub?.submenu && <div ref={subList} role="menu" aria-label={openSub.label} data-submenu={openSub.id} className="t3-title-menu t3-title-submenu"
+        style={subPlace ? { left: subPlace.left, top: subPlace.top } : { visibility: "hidden" }}>
+        {openSub.submenu.map((child, at) => item(child, `${child.id}-${at}`, true))}
+      </div>}
     </div>}
   </div>;
 }

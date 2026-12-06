@@ -247,8 +247,7 @@ function TwoLineRow({ thread, project, agent, selected, status, hideProject, dif
   };
   const top = rowItems(layout, "top").map(item);
   const bottom = rowItems(layout, "bottom").map(item);
-  // A goal-mode thread always shows its badge, and subagents sit next to the diff (bottom when the diff is off).
-  const goalShown = layout.goal !== "off";
+  // Subagents sit next to the diff (bottom when the diff is off). «Mål: Av» hides the goal badge, like every item.
   const subLine = layout.diff === "top" ? "top" : "bottom";
   const unreadDot = thread.unread && !working && <span role="img" aria-label="Ulest" className="size-1.5 shrink-0 rounded-full bg-accent" />;
   return <>
@@ -267,7 +266,6 @@ function TwoLineRow({ thread, project, agent, selected, status, hideProject, dif
       <span className="min-w-0 flex-1 truncate" title={thread.worktreePath ?? undefined}>{machine}</span>
       <span className="t3-row-badges">
         {subLine === "bottom" && <SubagentCount count={subagents} />}
-        {!goalShown && <GoalBadge thread={thread} />}
         {bottom}
       </span>
     </span>
@@ -310,6 +308,10 @@ export function ThreadCard({
   diff, subagents, rowLayout, twoLine = false, machine = "denne maskinen", hoverProps,
 }: ThreadCardProps) {
   const review = thread.linkedReview;
+  // Classic rows keep their three-line structure; «Sidepanelrad» decides which items show (Av hides them).
+  const layout = rowLayout ?? DEFAULT_SIDEBAR_ROW;
+  const show = (id: SidebarRowItemId) => layout[id] !== "off";
+  const showProject = !hideProject && show("project");
   const WorkspaceIcon = thread.worktreePath ? FolderGit2 : GitBranch;
   const title = thread.title || "Ny tråd";
   const emphasis = thread.unread || selected ? "font-semibold text-foreground" : "font-medium text-foreground/90";
@@ -330,18 +332,18 @@ export function ThreadCard({
         {twoLine ? <TwoLineRow thread={thread} project={project} agent={agent} selected={selected} status={status} hideProject={hideProject}
           diff={diff} subagents={subagents} layout={rowLayout ?? DEFAULT_SIDEBAR_ROW} machine={machine} /> : <>
         <span className="flex min-w-0 items-center gap-1.5">
-          {!hideProject && <>
+          {showProject && <>
             <ProjectIcon project={project} size={14} />
             <span className="min-w-0 flex-1 truncate text-[0.71875rem] text-muted">{project?.name ?? "Uten prosjekt"}</span>
           </>}
-          {hideProject && <>
+          {!showProject && <>
             {unreadDot}
             <span className={`min-w-0 flex-1 truncate text-[0.84375rem] leading-5 ${emphasis}`}>{title}</span>
           </>}
           {thread.pinned && <span className="sr-only">Festet. </span>}
-          <StatusLabel status={status} />
+          {(status.kind === "working" || status.kind === "waiting" || show("elapsed")) && <StatusLabel status={status} />}
         </span>
-        {!hideProject && (
+        {showProject && (
           <span className={`mt-0.5 flex min-w-0 items-center gap-1.5 text-[0.84375rem] leading-5 ${emphasis}`}>
             {unreadDot}
             <span className="truncate">{title}</span>
@@ -354,12 +356,13 @@ export function ThreadCard({
               {thread.branch ?? "Arbeidstre"}
             </span>
           </> : <span className="min-w-0 truncate">Gjeldende mappe</span>}
-          <ReviewBadge review={review} />
+          {show("pr") && <ReviewBadge review={review} />}
+          {show("tags") && thread.tags.length > 0 && <span className="truncate text-faint">{thread.tags.slice(0, 2).map((tag) => `#${tag}`).join(" ")}</span>}
           <span className="t3-row-badges ml-auto">
             <SubagentCount count={subagents} />
-            <DiffDeltaBadge diff={diff} />
-            <GoalBadge thread={thread} />
-            {agent && <AgentBrandIcon brand={agent.brand} size={12} label={agent.name} />}
+            {show("diff") && <DiffDeltaBadge diff={diff} />}
+            {show("goal") && <GoalBadge thread={thread} />}
+            {agent && show("agent") && <AgentBrandIcon brand={agent.brand} size={12} label={agent.name} />}
           </span>
         </span>
         </>}

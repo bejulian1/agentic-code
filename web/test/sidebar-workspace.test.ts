@@ -59,7 +59,7 @@ test("row layout follows «Sidepanelrad» with safe defaults", () => {
   assert.equal(layout.goal, "top");
   assert.equal(layout.agent, DEFAULT_SIDEBAR_ROW.agent);
   assert.deepEqual(rowItems(layout, "top"), ["elapsed", "agent", "goal"]);
-  assert.deepEqual(rowItems(DEFAULT_SIDEBAR_ROW, "bottom"), ["project", "pr"]);
+  assert.deepEqual(rowItems(DEFAULT_SIDEBAR_ROW, "bottom"), ["project", "pr", "goal"]);
   const counts = childCounts([thread("a"), thread("b", { parentThreadId: "a" }), thread("c", { parentThreadId: "a" })]);
   assert.equal(counts.get("a"), 2);
   assert.equal(counts.get("b"), undefined);

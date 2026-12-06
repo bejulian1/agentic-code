@@ -5,7 +5,7 @@
 }
 .t3-minimap-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; overflow: hidden; max-height: inherit; }
 .t3-minimap-row {
-  display: flex; align-items: center; width: 1.6rem; height: 7px; padding: 0; border: 0; background: transparent; cursor: pointer;
+  display: flex; align-items: center; width: 1.6rem; height: var(--minimap-row, 7px); padding: 0; border: 0; background: transparent; cursor: pointer;
   border-radius: 2px;
 }
 .t3-minimap-row:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }

@@ -5,6 +5,7 @@ import { highlight, languageLabel, normalizeLanguage } from "../../lib/highlight
 import {
   applyIndent, countLines, detectLineEnding, isFileConflict, lineStartOffset, tokenLines,
 } from "../../lib/file-editor.ts";
+import { getFileDraft, setFileDraft } from "../../lib/dirty-files.ts";
 import "./file-editor-pane.css";
 
 export {
@@ -30,6 +31,13 @@ export interface FileEditorPaneProps {
   onReload: () => Promise<WorkspaceFile | void> | void;
   onLineClick?: (line: number) => void;
   onDirtyChange?: (dirty: boolean) => void;
+  /** The current draft on every edit (the Markdown preview renders it instead of the saved text). */
+  onDraftChange?: (text: string) => void;
+  /**
+   * Key in the unsaved-edits registry (`lib/dirty-files.ts`). With it, a dirty draft outlives this component (a
+   * thread switch, closing the panel) and comes back when the file is opened again.
+   */
+  draftKey?: string;
 }
 
 const PREVIEW_LINE_LIMIT = 4000;
@@ -49,15 +57,20 @@ function editability(file: WorkspaceFile, readOnly: boolean) {
  */
 export function FileEditorPane({
   file, highlightLine, highlightEndLine, initialMode = "preview", readOnly = false, onSave, onReload, onLineClick, onDirtyChange,
+  onDraftChange, draftKey,
 }: FileEditorPaneProps) {
   const id = useId();
   const lineEnding = useMemo(() => detectLineEnding(file.text ?? ""), [file.text]);
   const loadedText = useMemo(() => (file.text ?? "").replace(/\r\n/g, "\n"), [file.text]);
   const blocked = editability(file, readOnly);
-  const [mode, setMode] = useState<FileEditorMode>(blocked ? "preview" : initialMode);
+  // An unsaved draft from an earlier mount of this file comes back. If the file changed on disk meanwhile, the
+  // draft keeps the version it was based on, so saving reports the conflict instead of overwriting the new file.
+  const [restored] = useState(() => !blocked && draftKey ? getFileDraft(draftKey) : undefined);
+  const [mode, setMode] = useState<FileEditorMode>(blocked ? "preview" : restored ? "edit" : initialMode);
   const [base, setBase] = useState(loadedText);
-  const [draft, setDraft] = useState(loadedText);
-  const [version, setVersion] = useState({ mtimeMs: file.mtimeMs, size: file.size });
+  const [draft, setDraft] = useState(restored?.draft ?? loadedText);
+  const [version, setVersion] = useState(restored && restored.base !== loadedText
+    ? { mtimeMs: restored.mtimeMs, size: restored.size } : { mtimeMs: file.mtimeMs, size: file.size });
   const [saving, setSaving] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [conflict, setConflict] = useState(false);
@@ -76,7 +89,11 @@ export function FileEditorPane({
   // refresh of the same content, but an explicit reload always discards them.
   const discardOnLoad = useRef(false);
   const previousBase = useRef(loadedText);
+  const loadedFile = useRef({ file, readOnly });
   useEffect(() => {
+    // The initial state above already reflects this file (and a restored draft); only later loads replace it.
+    if (loadedFile.current.file === file && loadedFile.current.readOnly === readOnly) return;
+    loadedFile.current = { file, readOnly };
     setVersion({ mtimeMs: file.mtimeMs, size: file.size });
     setBase(loadedText);
     // Capture the refs now: the updater runs during the next render, after they are reset below.
@@ -90,6 +107,12 @@ export function FileEditorPane({
   }, [file, loadedText, readOnly]);
 
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
+  useEffect(() => { onDraftChange?.(draft); }, [draft, onDraftChange]);
+  // Write-through to the registry; a clean draft (saved, reverted, reloaded) is forgotten. No cleanup on unmount:
+  // that is exactly when the draft must survive.
+  useEffect(() => {
+    if (draftKey && !blocked) setFileDraft(draftKey, dirty ? { draft, base, mtimeMs: version.mtimeMs, size: version.size } : null);
+  }, [draftKey, blocked, dirty, draft, base, version]);
   useEffect(() => {
     if (!saved) return;
     const timer = setTimeout(() => setSaved(false), SAVED_FLASH_MS);
@@ -174,7 +197,7 @@ export function FileEditorPane({
   };
 
   const paneKeys = (event: ReactKeyboardEvent<HTMLDivElement>) => {
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "s") {
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "s") {
       event.preventDefault();
       event.stopPropagation();
       void save();

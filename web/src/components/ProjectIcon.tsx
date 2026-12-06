@@ -1,5 +1,7 @@
 import type { Project } from "../../../shared/protocol.ts";
 
+import { parseProjectIcon } from "../../../shared/project-icon.ts";
+import { lucideProjectIcon } from "../lib/project-icon-catalog.ts";
 import { hasSiteOrStackIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
 
 /** Up to two letters taken from the words (or the start) of a project name. */
@@ -23,9 +25,20 @@ export function ProjectIcon({ project, name, size = 16, className = "" }: {
   size?: number;
   className?: string;
 }) {
+  const chosen = parseProjectIcon(project?.icon);
   // Monochrome marks (Rust, Vercel, Next.js …) draw in currentColor, so pin it to the foreground on every theme.
-  if (project?.icon && hasSiteOrStackIcon(project.icon)) return <SiteOrStackIcon name={project.icon} size={size} className={`shrink-0 text-foreground ${className}`} />;
+  if (chosen.kind === "stack" && hasSiteOrStackIcon(chosen.name)) return <SiteOrStackIcon name={chosen.name} size={size} className={`shrink-0 text-foreground ${className}`} />;
   const label = project?.name ?? name ?? "";
+  if (chosen.kind === "lucide") {
+    const Glyph = lucideProjectIcon(chosen.name)?.icon;
+    // A Lucide icon in the project colour (or the name's stable hue), like T3's tinted icon picker.
+    if (Glyph) return <Glyph aria-hidden="true" data-project-icon="lucide" size={size} strokeWidth={size <= 16 ? 2 : 1.75}
+      style={{ color: project?.color || `hsl(${projectHue(label)} 62% 52%)` }} className={`shrink-0 ${className}`} />;
+  }
+  if (chosen.kind === "emoji") {
+    return <span aria-hidden="true" data-project-icon="emoji" style={{ width: size, height: size, fontSize: Math.round(size * 0.86) }}
+      className={`inline-grid shrink-0 place-items-center leading-none select-none ${className}`}>{chosen.value}</span>;
+  }
   if (!label) {
     return <span aria-hidden="true" style={{ width: size, height: size }}
       className={`inline-block shrink-0 rounded-[4px] border border-dashed border-border-strong ${className}`} />;

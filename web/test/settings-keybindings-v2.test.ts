@@ -15,14 +15,14 @@ const row = (key: string, overrides = {}) => resolveRowsV2(overrides).find(entry
 test("catalog matches the T3 groups, defaults and When contexts", () => {
   assert.deepEqual(KEYBINDING_GROUPS_V2, ["Navigasjon", "Tråder", "Flater og komponist"]);
   const expected: Record<string, [string, string]> = {
-    palette: ["Mod+K", "!terminalFocus"], "editor-open-favorite": ["Mod+O", WHEN_ALWAYS], "file-picker": ["Mod+P", "!terminalFocus"],
+    palette: ["Mod+K", "!terminalFocus"], "editor-open-favorite": ["Mod+O", "!terminalFocus"], "file-picker": ["Mod+P", "!terminalFocus"],
     "nav-back": ["Mod+[", "!terminalFocus"], "nav-forward": ["Mod+]", "!terminalFocus"], "project-search": ["Mod+Shift+F", "!terminalFocus"],
     "right-panel-close": ["Mod+W", "!terminalFocus"], "right-panel-new": ["Mod+T", "rightPanelOpen && !terminalFocus"],
-    sidebar: ["Mod+B", "!terminalFocus"], settings: ["Mod+,", WHEN_ALWAYS],
+    sidebar: ["Mod+B", "!terminalFocus"], settings: ["Mod+,", "!terminalFocus"],
     "find-thread": ["Mod+F", "!terminalFocus && !previewFocus"], "new-thread": ["Mod+N", "!terminalFocus"],
     "new-local-thread": ["Mod+Shift+N", "!terminalFocus"], "pr-copy-number": ["Mod+Shift+K", "!terminalFocus"],
     "pr-copy-link": ["Mod+Shift+C", "!terminalFocus"], "queue-edit-last": ["Alt+ArrowUp", "composerFocus"],
-    "thread-jump-1": ["Mod+1", "!modelPickerOpen && isDesktop"], "thread-jump-9": ["Mod+9", "!modelPickerOpen && isDesktop"],
+    "thread-jump-1": ["Mod+1", "!modelPickerOpen && isDesktop && !terminalFocus"], "thread-jump-9": ["Mod+9", "!modelPickerOpen && isDesktop && !terminalFocus"],
     "pin-thread": ["Mod+Shift+P", "!terminalFocus"], "archive-thread": ["", "!terminalFocus"],
     diff: ["Mod+Shift+D", "!terminalFocus"], files: ["Mod+Shift+E", "!terminalFocus"], terminal: ["Mod+Shift+J", WHEN_ALWAYS],
     "composer-steer-inverse": ["Mod+Enter", "composerFocus"],

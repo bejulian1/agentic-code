@@ -1,10 +1,12 @@
-const { app, BrowserWindow, BrowserView, WebContentsView, dialog, ipcMain, screen, session, shell } = require("electron");
+const { app, BrowserWindow, BrowserView, Menu, WebContentsView, dialog, ipcMain, screen, session, shell } = require("electron");
 const { spawn } = require("node:child_process");
 const { mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
 const { homedir } = require("node:os");
 const { createInterface } = require("node:readline");
 const { join } = require("node:path");
-const { MIN_WINDOW_SIZE, safeExternalUrl, sanitizeWindowState, serializeWindowState, webUrl } = require("./desktop-policy.cjs");
+const {
+  MIN_WINDOW_SIZE, allowAppPermission, appMenuTemplate, safeExternalUrl, sanitizeWindowState, serializeWindowState, webUrl,
+} = require("./desktop-policy.cjs");
 
 const serverEntry = join(__dirname, "..", "..", "server", "src", "index.ts");
 const serverProgram = `
@@ -34,7 +36,11 @@ const windowStateFile = join(dataDir, "window-state.json");
 function loadWindowState() {
   let raw = null;
   try { raw = JSON.parse(readFileSync(windowStateFile, "utf8")); } catch { /* First start or unreadable: use defaults. */ }
-  return sanitizeWindowState(raw, screen.getAllDisplays().map((display) => display.workArea));
+  // The primary display first: a window without a reachable saved position opens (and is clamped) there.
+  const primary = screen.getPrimaryDisplay().workArea;
+  const others = screen.getAllDisplays().map((display) => display.workArea)
+    .filter((area) => area.x !== primary.x || area.y !== primary.y || area.width !== primary.width || area.height !== primary.height);
+  return sanitizeWindowState(raw, [primary, ...others]);
 }
 
 /** @param {import("electron").BrowserWindow} win */
@@ -118,12 +124,18 @@ async function waitForHealth(origin) {
   if (!shuttingDown) throw new Error("The local Agentic Code server did not pass its health check.");
 }
 
-/** @param {import("electron").WebContents} contents @param {(url: string) => boolean} mayNavigate */
-function guardNavigation(contents, mayNavigate) {
+/**
+ * @param {import("electron").WebContents} contents @param {(url: string) => boolean} mayNavigate
+ * @param {(url: string) => void} [handOff] receives refused navigations (an editor deep link, a mailto: or an
+ *   outside web page clicked in the app), which then open in the system handler through the allowlist.
+ */
+function guardNavigation(contents, mayNavigate, handOff) {
   /** @param {import("electron").NavigationEvent} event @param {string} [legacyUrl] */
   const check = (event, legacyUrl) => {
     const url = event.url ?? legacyUrl;
-    if (!url || !mayNavigate(url)) event.preventDefault();
+    if (url && mayNavigate(url)) return;
+    event.preventDefault();
+    if (url && handOff) handOff(url);
   };
   contents.on("will-navigate", check);
   contents.on("will-redirect", check);
@@ -169,7 +181,15 @@ async function openWindow(origin) {
     if (target && webUrl(target)?.origin !== origin) void shell.openExternal(target).catch(console.error);
     return { action: "deny" };
   });
-  guardNavigation(win.webContents, (url) => webUrl(url)?.origin === origin);
+  guardNavigation(win.webContents, (url) => webUrl(url)?.origin === origin, (url) => {
+    const target = safeExternalUrl(url);
+    if (target && webUrl(target)?.origin !== origin) void shell.openExternal(target).catch(console.error);
+  });
+  // The app itself asks for nothing beyond the clipboard, notifications and fullscreen; everything else is denied.
+  const appSession = win.webContents.session;
+  appSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(allowAppPermission(permission, details?.requestingUrl ?? contents.getURL(), origin)));
+  appSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowAppPermission(permission, requestingOrigin, origin));
 
   /** @type {{ view: import("electron").WebContentsView | import("electron").BrowserView; detach: () => void } | null} */
   let preview = null;
@@ -263,7 +283,11 @@ function ensureWindow() {
   }).finally(() => { opening = null; });
 }
 
-app.whenReady().then(ensureWindow);
+app.whenReady().then(() => {
+  // A minimal menu: editing, zoom and window roles. Reload and DevTools only with AGENTIC_CODE_DEVTOOLS=1.
+  Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform, devTools: process.env.AGENTIC_CODE_DEVTOOLS === "1" })));
+  ensureWindow();
+});
 app.on("activate", ensureWindow);
 // The local server belongs to the window: closing the last window quits and stops it on every platform.
 app.on("window-all-closed", () => app.quit());

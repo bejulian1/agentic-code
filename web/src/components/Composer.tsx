@@ -10,7 +10,7 @@ import {
   unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
 import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
-import { followUpSend, isInvertedSend, planComposerCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
+import { COMPOSER_SUBMIT_EVENT, composerEnterAction, followUpSend, planComposerCommand, planSubmittedCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
 import { QueueSteerBar } from "./QueueSteerBar.tsx";
 import { useWorkspaceProbe, WorkspaceMissingCard } from "./WorkspaceMissingCard.tsx";
 import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
@@ -568,10 +568,21 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     }
   }
 
+  // «Styr/kø motsatt» rebound to a chord other than ⌘/Ctrl+Enter arrives from the app shortcut handler; it goes
+  // through submit() like the keyboard path so attachments, `/commands` and the approval lock still apply.
+  const submitRef = useRef<(invert: boolean) => void>(() => {});
+  submitRef.current = (invert) => { if (!pendingApproval) submit(invert && followUp); };
+  useEffect(() => {
+    const onSubmit = (event: Event) => submitRef.current(!!(event as CustomEvent<{ invert?: boolean }>).detail?.invert);
+    window.addEventListener(COMPOSER_SUBMIT_EVENT, onSubmit);
+    return () => window.removeEventListener(COMPOSER_SUBMIT_EVENT, onSubmit);
+  }, []);
+
   function submit(invert = false) {
     editor.current?.focus({ preventScroll: true });
     if (!project) { setNeedsProject(true); return; }
-    const plan = !ready.length && planComposerCommand(draftText, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode });
+    // `/plan`, `/model`, `/diff` … also run with attachments queued; commands that send their own text do not.
+    const plan = planSubmittedCommand(draftText, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode }, ready.length > 0);
     if (plan && !submitting) { runCommand(plan); return; }
     if (!canSend) return;
     // While the agent works the message steers the turn or waits in the queue («Oppfølging»; the modifier flips it).
@@ -671,7 +682,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }
 
   function handleEditorKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    // A workspace shortcut (for example «Styr/kø motsatt») already handled this key.
+    // A workspace shortcut already handled this key («Styr/kø motsatt» on Enter is left to this handler).
     if (event.defaultPrevented) return;
     if (suggestOpen && !event.nativeEvent.isComposing) {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDismissed(triggerOpen.start); return; }
@@ -687,17 +698,15 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
     }
     if (event.nativeEvent.isComposing || event.altKey) return;
-    const modifier = event.metaKey || event.ctrlKey;
-    // While a turn runs, the modifier flips «Styr nå» ↔ «Legg i kø» for this one message.
-    const invert = followUp && isInvertedSend(event, enterToSend, MAC);
-    if (event.shiftKey && !(event.key === "Enter" && modifier && invert)) return;
-    // Ctrl/⌘+Enter always sends. Plain Enter sends only when «Enter sender melding» is on.
-    if (event.key === "Enter" && modifier && !pendingApproval) {
+    // The composer owns every send (also the inverted follow-up, ⌘/Ctrl+Enter), so attachments, `/commands`,
+    // «Enter sender melding» and the approval lock apply the same way. The modifier flips «Styr nå» ↔ «Legg i kø».
+    const action = composerEnterAction(event, { enterToSend, mac: MAC, followUp, pendingApproval: !!pendingApproval });
+    if (action) {
       event.preventDefault();
-      if (!event.repeat) submit(invert);
+      if (!event.repeat) submit(action.invert);
       return;
     }
-    if (modifier) return;
+    if (event.shiftKey || event.metaKey || event.ctrlKey) return;
     if (pendingApproval) {
       if (draftText.trim() || (event.key !== "Enter" && event.key !== "Escape")) return;
       event.preventDefault();
@@ -706,9 +715,6 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
       return;
     }
-    if (event.key !== "Enter" || !enterToSend) return;
-    event.preventDefault();
-    if (!event.repeat) submit();
   }
 
   const modelLabel = model?.name ?? modelId ?? agent?.name ?? "Velg modell";
@@ -773,7 +779,12 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       </div>}
       {thread && <QueueSteerBar items={queue} running={running} invertHint={invertKeys}
         onSteer={(id) => steerQueuedTurn(thread.id, id)} onRemove={(id) => removeQueuedTurn(thread.id, id)}
-        onEdit={(id, text) => editQueuedTurn(thread.id, id, text)} />}
+        onEdit={(id, text) => editQueuedTurn(thread.id, id, text)}
+        onEditOrphaned={(text) => {
+          // The message went out before the edit was saved: keep the edited text in the composer instead of losing it.
+          setDraftText(draftText.trim() ? `${draftText.replace(/\s+$/, "")}\n\n${text}` : text);
+          setCommandHint("Meldingen ble sendt før endringen ble lagret. Den redigerte teksten ligger nå i utkastet.");
+        }} />}
       <form className={`flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)] ${dragging ? "t3-drop-target" : ""}`}
         onSubmit={(event) => { event.preventDefault(); submit(); }}
         onDragOver={(event) => { if (event.dataTransfer.types.includes("Files") && !locked) { event.preventDefault(); setDragging(true); } }}

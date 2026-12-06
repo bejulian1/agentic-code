@@ -75,9 +75,15 @@ test("merge method defaults and calm stale-head errors", () => {
   assert.equal(resolveDefaultMergeMethod("squash", "rebase"), "squash");
   assert.equal(resolveDefaultMergeMethod("last-selected", "rebase"), "rebase");
   assert.equal(resolveDefaultMergeMethod(undefined, "nonsense"), "merge");
-  const stale = describeMergeError({ status: 409, code: "gh_failed", message: "GitHub CLI kunne ikke fullføre handlingen." });
+  const stale = describeMergeError({ status: 409, code: "stale_head", message: "Head branch was modified." });
   assert.equal(stale.stale, true);
   assert.match(stale.message, /nye commits/);
+  const blocked = describeMergeError({ status: 409, code: "merge_blocked", message: "At least 1 approving review is required." });
+  assert.equal(blocked.stale, false);
+  assert.match(blocked.message, /blokkerte flettingen: At least 1 approving review is required\. Sjekk/);
+  const generic = describeMergeError({ status: 409, code: "gh_failed", message: "GitHub CLI kunne ikke fullføre handlingen." });
+  assert.equal(generic.stale, false, "a generic gh failure is no longer reported as a stale head");
+  assert.match(generic.message, /avviste flettingen/);
   assert.equal(describeMergeError({ status: 501, code: "gh_unavailable" }).stale, false);
   assert.equal(describeMergeError(new Error("boom")).message, "boom");
   assert.equal(describeMergeError(null).message, "Flettingen mislyktes.");

@@ -8,7 +8,7 @@ export const SETTINGS_V2_DEFAULTS = {
   htmlPreviewWidth: "match-chat",
   narrowChat: false,
   threadDetails: ["workspace", "editor", "scripts", "branch", "linked-pr", "commit-push", "changes", "lineage", "previous-agents", "tags"],
-  sidebarThreadRow: { project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "off", tags: "off" },
+  sidebarThreadRow: { project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "bottom", tags: "off" },
   effortDisplay: "word",
   uiFontSizePx: 16,
   monoFontSizePx: 13,

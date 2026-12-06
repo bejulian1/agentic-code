@@ -80,11 +80,14 @@ export function SubagentWaitingLine({ items, now, isRunning = (item) => item.sta
     <span aria-hidden="true" className="t3-cluster-ring" />
     <span className="t3-cluster-waiting-label">{summary.waiting}</span>
     <span className="t3-cluster-waiting-titles" title={summary.titles.join(", ")}>{summary.titles.join(", ")}</span>
-    {onStop && <button type="button" className="t3-cluster-stop" disabled={stopping} onClick={() => {
+    {onStop && <button type="button" className="t3-cluster-stop" disabled={stopping}
+      aria-label={summary.running === 1 ? "Stopp underagenten som kjører" : `Stopp de ${summary.running} underagentene som kjører`}
+      title="Stopper underagentene som kjører. Hovedturen fortsetter." onClick={() => {
       setStopping(true);
       void Promise.resolve().then(onStop).finally(() => setStopping(false));
     }}>
-      {stopping && <LoaderCircle size={12} aria-hidden="true" className="motion-safe:animate-spin" />}Stopp
+      {stopping && <LoaderCircle size={12} aria-hidden="true" className="motion-safe:animate-spin" />}
+      {summary.running === 1 ? "Stopp underagent" : "Stopp underagenter"}
     </button>}
   </div>;
 }

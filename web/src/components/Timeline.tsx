@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowRight, Bot, Brain, Check, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FileDiff, GitBranch, GitFork, ListChecks, LoaderCircle,
+  ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FileDiff, GitBranch, GitFork, ListChecks, LoaderCircle,
   PanelRight, Paperclip, RotateCcw, ShieldAlert, Terminal, X,
 } from "lucide-react";
 import type { AgentStatus, ApprovalResponse, Thread, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
@@ -13,7 +13,10 @@ import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { api } from "../lib/api.ts";
 import { formatTimestamp } from "../lib/themes.ts";
 import { HtmlTimelinePreview, Markdown, MarkdownSettings, renderInline } from "./RichMarkdown.tsx";
-import { clusterSubagents, filterToolCalls, minimapEntries, subagentOpenTarget, type SubagentItem } from "../lib/timeline-minimap.ts";
+import { showScrollToEnd, summarizeSteps } from "../lib/timeline-steps.ts";
+import {
+  clusterSubagents, filterToolCalls, minimapEntries, sameMinimapEntries, subagentOpenTarget, type MinimapEntry, type SubagentItem,
+} from "../lib/timeline-minimap.ts";
 import { SubagentCluster, SubagentWaitingLine } from "./SubagentCluster.tsx";
 import { TimelineMinimap } from "./TimelineMinimap.tsx";
 
@@ -72,13 +75,14 @@ function StepGroup({ steps, reveal }: { steps: Step[]; reveal?: string | null })
   const failed = steps.some((step) => step.type === "tool" && step.status === "error");
   const revealed = !!reveal && steps.some((step) => step.id === reveal);
   const Icon = thinking ? Brain : Terminal;
+  // T3's compact line: brain + «Tenkte», or «Kjørte 1 kommando, leste 2 filer», «Oppgaver 2/6 …», then ›.
+  const summary = summarizeSteps(steps);
   return (
-    <details open={active || revealed || undefined} className="group">
-      <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+    <details open={active || revealed || undefined} className="group t3-step-group">
+      <summary className="t3-step-summary flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden"
+        title={thinking ? "Tankegang" : steps.map((step) => step.type === "tool" ? step.name : "").filter(Boolean).join(", ")}>
         <Icon size={13} className="shrink-0" aria-hidden="true" />
-        <span className="min-w-0 truncate">
-          {thinking ? "Tankegang" : steps.length === 1 && steps[0].type === "tool" ? steps[0].name : `${steps.length} verktøytrinn`}
-        </span>
+        <span className="min-w-0 truncate whitespace-nowrap">{summary}</span>
         {active && <LoaderCircle size={12} aria-label="Pågår" className="shrink-0 motion-safe:animate-spin" />}
         {failed && <CircleAlert size={12} aria-label="Et trinn feilet" className="shrink-0 text-danger" />}
         <ChevronRight size={12} className="shrink-0 opacity-70 group-open:rotate-90" aria-hidden="true" />
@@ -434,10 +438,28 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   const scroller = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  // «⌄ Rull til bunnen»: shown once the reader is more than 160 px above the end (also when new output arrives).
+  const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const measureEnd = () => { const box = scroller.current; if (box) setAwayFromEnd(showScrollToEnd(box)); };
+  function scrollToEnd() {
+    const box = scroller.current;
+    if (!box) return;
+    follow.current = true;
+    const smooth = typeof matchMedia !== "function" || !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    box.scrollTo({ top: box.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    setAwayFromEnd(false);
+  }
   const previousThread = useRef<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const liveSubagents = timeline.some((item) => item.type === "subagent" && item.status === "running");
-  const minimap = useMemo(() => source ? [] : minimapEntries(timeline), [source, timeline]);
+  // Previews are cached per answer and an unchanged list keeps its identity, so streaming ticks stay cheap.
+  const minimapRef = useRef<MinimapEntry[]>([]);
+  const minimap = useMemo(() => {
+    const next = source ? [] : minimapEntries(timeline);
+    if (sameMinimapEntries(minimapRef.current, next)) return minimapRef.current;
+    minimapRef.current = next;
+    return next;
+  }, [source, timeline]);
   const toolVisibility = settings.toolCallVisibility ?? "all";
 
   const [find, setFind] = useState<{ open: boolean; query: string; index: number; focus: number }>({ open: false, query: "", index: 0, focus: 0 });
@@ -506,6 +528,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
     }
     // While find is open the view stays where the user is reading.
     if (follow.current && !find.open && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+    measureEnd();
   }, [threadId, timeline, find.open]);
 
   useEffect(() => {
@@ -559,9 +582,12 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       onOpenSubagent={onOpenSubagent} onOpenThread={onOpenThread} onOpen={onOpenSubagent || onOpenThread ? openSubagent : undefined} />;
   }
 
-  async function stopSubagents() {
-    if (!threadId) return;
-    try { await store.client.stopThread(threadId); } catch (failure) { reportError(failure); }
+  /** «Stopp» on the waiting line stops the running subagents themselves (their child threads), not the parent turn. */
+  async function stopSubagents(items: readonly SubagentItem[]) {
+    const running = items.filter(subagentLive).map((item) => item.childThreadId);
+    const results = await Promise.allSettled(running.map((id) => store.client.stopThread(id)));
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) reportError((failed as PromiseRejectedResult).reason);
   }
 
   function renderRow(row: DisplayRow, muted = false, finalAnswer: string | null = null): ReactNode {
@@ -657,6 +683,8 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       onScroll={(event) => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
         follow.current = scrollHeight - scrollTop - clientHeight <= 80;
+        const away = showScrollToEnd({ scrollHeight, scrollTop, clientHeight });
+        if (away !== awayFromEnd) setAwayFromEnd(away);
       }}>
       <MarkdownSettings math={preferences.renderMath}>
       <div className="w-[100cqw] max-w-full">
@@ -695,7 +723,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
             return <div key={turnId ?? `loose-${items[0].id}-${index}`} className="space-y-4">
               {nodes}
               {cluster && <SubagentWaitingLine items={cluster} now={now} isRunning={subagentLive}
-                onStop={threadId ? stopSubagents : undefined} />}
+                onStop={threadId ? () => stopSubagents(cluster) : undefined} />}
               {diffs.length > 0 && <DiffSummary diffs={diffs} onOpenDiff={onOpenDiff} />}
             </div>;
           })}
@@ -703,6 +731,10 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       </div>
       </MarkdownSettings>
     </div>
+    {awayFromEnd && timeline.length > 0 && <button type="button" className="t3-scroll-end" onClick={scrollToEnd}
+      aria-label="Rull til bunnen av tidslinjen" title="Rull til bunnen">
+      <ChevronDown size={14} aria-hidden="true" />Rull til bunnen
+    </button>}
     {rewinding && threadId && <RewindDialog item={rewinding} onClose={() => setRewinding(null)}
       hasCheckpoint={!!rewinding.turnId && checkpoints?.threadId === threadId && checkpoints.turns.has(rewinding.turnId)}
       onConfirm={async (restoreCheckpoint) => {

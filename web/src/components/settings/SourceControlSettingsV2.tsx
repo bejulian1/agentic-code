@@ -452,12 +452,15 @@ export function SourceControlSettingsV2({
           </select>
         </SettingRow>
         <SettingRow label="Standard editor" htmlFor={`${id}-editor`} detail="Brukes av «Åpne i editor» i arbeidsområdet.">
-          <EditorBrandIcon editor={editor} />
-          <select id={`${id}-editor`} className={selectClass} value={editor} disabled={busy}
-            onChange={(event) => void save("defaultEditor", { defaultEditor: event.target.value as EditorId })}>
-            {EDITOR_OPTIONS.filter(([value]) => EDITOR_CHOICES.includes(value) || value === editor)
-              .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
+          {/* The editor's mark sits inline, left of the picker, on one row. */}
+          <span className="flex items-center gap-2">
+            <EditorBrandIcon editor={editor} size={16} />
+            <select id={`${id}-editor`} className={selectClass} value={editor} disabled={busy}
+              onChange={(event) => void save("defaultEditor", { defaultEditor: event.target.value as EditorId })}>
+              {EDITOR_OPTIONS.filter(([value]) => EDITOR_CHOICES.includes(value) || value === editor)
+                .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </span>
         </SettingRow>
       </Section>
 

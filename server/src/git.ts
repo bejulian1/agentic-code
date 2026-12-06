@@ -397,6 +397,32 @@ export function githubRepoArgument(remoteWebUrl: string, repo: string): string |
   return host === "github.com" || host === "www.github.com" ? repo : `${host}/${repo}`;
 }
 
+/** One readable stderr line: no ANSI, no control characters, no tokens in URLs, at most 240 characters. */
+export function sanitizeGhLine(stderr: string) {
+  const text = stderr.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+  const line = text.split(/\r?\n/).map((entry) => entry.replace(/^(?:GraphQL|X|!)\s*:?\s*/i, "").trim()).find(Boolean) ?? "";
+  return line.replace(/(https?:\/\/)[^\s/@]+@/gi, "$1").replace(/\b(gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g, "***")
+    .replace(/\s+/g, " ").slice(0, 240);
+}
+
+/**
+ * Why `gh pr merge --match-head-commit` failed, as a distinct code: the head moved past the reviewed commit
+ * (`stale_head`), GitHub's rules or a conflict block it (`merge_blocked`), or something else (`gh_failed`).
+ */
+export function classifyMergeFailure(stderr: string): AppError {
+  const line = sanitizeGhLine(stderr);
+  if (/head (?:branch|commit|sha|ref)?[^.\n]*(?:was modified|modified|changed|did not match|does not match|mismatch)|match-head-commit|expected head/i.test(stderr)) {
+    return new AppError(409, "stale_head", line || "Pull requesten har fått nye commits.");
+  }
+  if (/auth login|not logged in|HTTP 401|bad credentials|requires authentication/i.test(stderr)) {
+    return new AppError(401, "gh_auth", "GitHub CLI er ikke logget inn for denne verten. Kjør «gh auth login» og prøv igjen.");
+  }
+  if (/not mergeable|merge conflict|conflicts?\b|is blocked|blocked by|base branch policy|required status check|approving review|reviews? (?:is |are )?required|protected branch|is (?:still )?a draft|merge queue|not allowed|out of date/i.test(stderr)) {
+    return new AppError(409, "merge_blocked", line || "GitHub blokkerte flettingen.");
+  }
+  return new AppError(409, "gh_failed", line ? `GitHub CLI kunne ikke fullføre flettingen: ${line}` : "GitHub CLI kunne ikke fullføre handlingen.");
+}
+
 /** A short, safe summary of why gh failed: authentication problems get their own reason. */
 export function describeGhFailure(stderr: string): { reason: "gh_auth" | "gh_failed"; message: string } {
   const text = stderr.replace(/\x1b\[[0-9;]*m/g, "").trim();
@@ -473,7 +499,7 @@ export class GitHubRepository {
       ...(token && { [host.hostId === "github" ? "GH_TOKEN" : "GH_ENTERPRISE_TOKEN"]: token }) };
   }
 
-  private async command(args: string[]) {
+  private async command(args: string[], failure?: (stderr: string) => AppError) {
     try {
       const { stdout } = await execFileAsync("gh", [...args, "-R", this.repo], {
         cwd: this.cwd, env: this.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
@@ -481,6 +507,7 @@ export class GitHubRepository {
       return stdout;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new AppError(501, "gh_unavailable", "Fant ikke GitHub CLI.");
+      if (failure) throw failure(String((error as { stderr?: unknown }).stderr ?? ""));
       throw new AppError(409, "gh_failed", "GitHub CLI kunne ikke fullføre handlingen.");
     }
   }
@@ -520,9 +547,13 @@ export class GitHubRepository {
   }
 
   async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean, expectedHeadOid: string) {
-    await this.command(["pr", "merge", number, "--" + method, "--match-head-commit", expectedHeadOid, ...(deleteBranch ? ["--delete-branch"] : [])]);
-    // A repository merge queue may accept the request before the PR actually merges.
-    return { merged: await this.isMerged(number), number: Number(number), method };
+    await this.command(["pr", "merge", number, "--" + method, "--match-head-commit", expectedHeadOid, ...(deleteBranch ? ["--delete-branch"] : [])],
+      classifyMergeFailure);
+    // A repository merge queue may accept the request before the PR actually merges. The follow-up lookup is only
+    // informative: the merge already went through, so a failing `gh pr view` must not turn it into an error.
+    let merged = false;
+    try { merged = await this.isMerged(number); } catch { /* Reported as queued; the next refresh shows the state. */ }
+    return { merged, number: Number(number), method };
   }
 
   async rerun(number: string) {

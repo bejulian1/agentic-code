@@ -9,10 +9,13 @@ declare module "electron" {
     loadURL(url: string): Promise<void>;
     setWindowOpenHandler(handler: (details: { url: string }) => { action: "deny" }): void;
     on(event: "will-navigate" | "will-redirect", listener: (event: NavigationEvent, url?: string) => void): void;
+    getURL(): string;
+    session: Session;
   }
   export interface Session {
-    setPermissionRequestHandler(handler: (contents: WebContents, permission: string, callback: (granted: boolean) => void) => void): void;
-    setPermissionCheckHandler(handler: () => boolean): void;
+    setPermissionRequestHandler(handler: (contents: WebContents, permission: string, callback: (granted: boolean) => void,
+      details?: { requestingUrl?: string }) => void): void;
+    setPermissionCheckHandler(handler: (contents: WebContents | null, permission: string, requestingOrigin: string) => boolean): void;
     webRequest: { onBeforeRequest(handler: (details: { url: string }, callback: (result: { cancel: boolean }) => void) => void): void };
   }
   export interface IpcMainInvokeEvent {
@@ -78,5 +81,9 @@ declare module "electron" {
   export const contextBridge: { exposeInMainWorld(key: string, api: object): void };
   export const session: { fromPartition(partition: string): Session };
   export const shell: { openExternal(url: string): Promise<void> };
-  export const screen: { getAllDisplays(): { workArea: Bounds }[] };
+  export const screen: { getAllDisplays(): { workArea: Bounds }[]; getPrimaryDisplay(): { workArea: Bounds } };
+  export const Menu: {
+    buildFromTemplate(template: ReadonlyArray<object>): unknown;
+    setApplicationMenu(menu: unknown): void;
+  };
 }

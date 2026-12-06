@@ -4,6 +4,7 @@
  * `thread/<id>` for saved threads and `draft/<projectId>` for drafts.
  */
 import { useCallback, useState } from "react";
+import { moveFileDrafts } from "../lib/dirty-files.ts";
 
 export type SurfaceKind = "workspace" | "diff" | "files" | "file" | "terminal" | "thread" | "reviews";
 
@@ -188,6 +189,7 @@ export type PanelController = ReturnType<typeof useRightPanel>;
 export function loadPanel(key: string, adopt?: string | null): PanelState {
   if (adopt && adopt !== key && !hasPanel(key)) {
     const inherited = readPanel(adopt);
+    moveFileDrafts(adopt, key);
     writePanel(key, inherited);
     return inherited;
   }

@@ -5,6 +5,7 @@ import {
 } from "lucide-react";
 import type { GitCommit, GitWorktree, Project, ProjectActionRunResult, Thread } from "../../../../shared/protocol.ts";
 import { editorLink, editorShellCommand, openInEditorLabel } from "../../lib/settings-compat.ts";
+import { externalLinkClick } from "../../lib/external-link.ts";
 import { useAppStore } from "../../state/store.tsx";
 import { BranchPicker } from "../BranchToolbar.tsx";
 import { EditorBrandIcon, GitHostBrandIcon } from "../BrandIcons.tsx";
@@ -131,7 +132,7 @@ export function WorkspaceSurface({ project, thread, focus, notify, onOpenDiff, o
           </button>
         </div>
         <div className="t3-split-button t3-ws-editor">
-          {link ? <a href={link} className="t3-chip-button"><EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</a>
+          {link ? <a href={link} onClick={externalLinkClick} className="t3-chip-button"><EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</a>
             : <button type="button" className="t3-chip-button" onClick={() => void copy(editorShellCommand(path, editor), "Kommandoen er kopiert")}>
               <EditorBrandIcon editor={editor} size={14} /> {editor === "terminal" ? "Kopier cd-kommando" : `Kopier ${openInEditorLabel(editor).replace(/^Åpne i /, "")}-kommando`}
             </button>}

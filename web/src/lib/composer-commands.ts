@@ -82,3 +82,46 @@ export function isInvertedSend(event: { ctrlKey: boolean; metaKey: boolean; shif
   const modifier = mac ? event.metaKey : event.ctrlKey;
   return enterToSend ? modifier && !event.shiftKey : modifier && event.shiftKey;
 }
+
+/** Plans that send a turn with text the command builds; with attachments the draft is sent as a message instead. */
+const SENDING_PLANS = new Set<ComposerCommandPlan["kind"]>(["goal-set", "steer", "compact"]);
+
+/**
+ * The command plan for a submitted draft when attachments are queued too: commands that only act locally
+ * (`/plan`, `/model`, `/diff`, `/clear`, hints …) still run and keep the attachments, while commands that send
+ * their own text fall back to an ordinary message so the attachments are never dropped.
+ */
+export function planSubmittedCommand(text: string, state: ComposerCommandState, hasAttachments: boolean): ComposerCommandPlan | null {
+  const plan = planComposerCommand(text, state);
+  if (!plan) return null;
+  if (hasAttachments && SENDING_PLANS.has(plan.kind)) return null;
+  return plan;
+}
+
+export interface ComposerKeyState {
+  enterToSend: boolean;
+  mac: boolean;
+  /** A turn runs in this thread, so a message is a follow-up (steer or queue). */
+  followUp: boolean;
+  pendingApproval: boolean;
+}
+
+/**
+ * What an Enter keydown in the composer does. The composer owns every send — plain Enter, Ctrl/⌘+Enter and the
+ * inverted follow-up — so attachments, `/commands`, «Enter sender melding» and the approval lock all apply the
+ * same way. `null` leaves the key alone (a newline, or the approval keys handled separately).
+ */
+export function composerEnterAction(
+  event: { key: string; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean; altKey: boolean },
+  state: ComposerKeyState,
+): { invert: boolean } | null {
+  if (event.key !== "Enter" || event.altKey || state.pendingApproval) return null;
+  const modifier = event.metaKey || event.ctrlKey;
+  const invert = state.followUp && isInvertedSend(event, state.enterToSend, state.mac);
+  if (modifier) return event.shiftKey && !invert ? null : { invert };
+  if (event.shiftKey || !state.enterToSend) return null;
+  return { invert: false };
+}
+
+/** Window event the app dispatches for «Styr/kø motsatt» on a non-Enter chord; the composer submits inverted. */
+export const COMPOSER_SUBMIT_EVENT = "agentic:composer-submit";

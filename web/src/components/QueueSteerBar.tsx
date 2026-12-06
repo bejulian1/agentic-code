@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { CornerDownRight, ListOrdered, Paperclip, Pencil, X } from "lucide-react";
 import type { QueuedTurnItem } from "../../../shared/protocol.ts";
 import { orderedQueue, queuePreview } from "../lib/follow-up.ts";
@@ -22,13 +22,20 @@ export interface QueueSteerBarProps {
   onEdit?: (id: string, text: string) => void | Promise<unknown>;
   /** Shortcut hint for flipping the delivery of one message, e.g. «Ctrl+Enter». */
   invertHint?: string;
+  /**
+   * The message was dispatched (or removed elsewhere) while its edit was still open: the unsaved text is handed back
+   * here, so the composer can keep it instead of it silently disappearing with the row.
+   */
+  onEditOrphaned?: (text: string) => void;
   className?: string;
 }
 
-function QueueRow({ item, position, running, busy, onSteer, onRemove, onEdit, onBusy }: {
+function QueueRow({ item, position, running, busy, onSteer, onRemove, onEdit, onBusy, onDraft }: {
   item: QueuedTurnItem; position: number; running: boolean; busy: boolean;
   onSteer: QueueSteerBarProps["onSteer"]; onRemove: QueueSteerBarProps["onRemove"]; onEdit?: QueueSteerBarProps["onEdit"];
   onBusy: (id: string, task: () => void | Promise<unknown>) => Promise<boolean>;
+  /** The open edit's unsaved text (null when not editing or unchanged). */
+  onDraft: (id: string, text: string | null) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(item.text);
@@ -43,6 +50,9 @@ function QueueRow({ item, position, running, busy, onSteer, onRemove, onEdit, on
     field.focus();
     field.setSelectionRange(field.value.length, field.value.length);
   }, [editing]);
+
+  useEffect(() => { onDraft(item.id, editing && draft.trim() && draft.trim() !== item.text.trim() ? draft : null); },
+    [editing, draft, item.id, item.text, onDraft]);
 
   const trimmed = draft.trim();
   const save = async () => {
@@ -89,8 +99,25 @@ function QueueRow({ item, position, running, busy, onSteer, onRemove, onEdit, on
  * The strip above the composer that lists follow-ups queued while the agent works. Each can be steered into the
  * running turn right away, edited in place or removed. Renders nothing when the queue is empty.
  */
-export function QueueSteerBar({ items, running = false, onSteer, onRemove, onEdit, invertHint = "Ctrl+Enter", className }: QueueSteerBarProps) {
+export function QueueSteerBar({ items, running = false, onSteer, onRemove, onEdit, invertHint = "Ctrl+Enter", className, onEditOrphaned }: QueueSteerBarProps) {
   const [busy, setBusy] = useState<ReadonlySet<string>>(() => new Set());
+  // Unsaved edits by item. An item that leaves the queue mid-edit (dispatched, steered, removed elsewhere) hands its
+  // text back through `onEditOrphaned` instead of losing it with the row.
+  const drafts = useRef(new Map<string, string>());
+  const onDraft = useCallback((id: string, text: string | null) => {
+    if (text === null) drafts.current.delete(id); else drafts.current.set(id, text);
+  }, []);
+  const orphaned = useRef(onEditOrphaned);
+  orphaned.current = onEditOrphaned;
+  const ids = items.map((item) => item.id).join("\n");
+  useEffect(() => {
+    const present = new Set(ids ? ids.split("\n") : []);
+    for (const [id, text] of [...drafts.current]) {
+      if (present.has(id)) continue;
+      drafts.current.delete(id);
+      orphaned.current?.(text);
+    }
+  }, [ids]);
   const [error, setError] = useState("");
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
@@ -120,7 +147,7 @@ export function QueueSteerBar({ items, running = false, onSteer, onRemove, onEdi
     </header>
     <ol className="t3-queue-list">
       {queue.map(({ item, position }) => <QueueRow key={item.id} item={item} position={position} running={running}
-        busy={busy.has(item.id)} onSteer={onSteer} onRemove={onRemove} onEdit={onEdit} onBusy={run} />)}
+        busy={busy.has(item.id)} onSteer={onSteer} onRemove={onRemove} onEdit={onEdit} onBusy={run} onDraft={onDraft} />)}
     </ol>
     {error && <p className="t3-queue-error" role="alert">{error}</p>}
   </section>;

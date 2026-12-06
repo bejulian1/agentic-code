@@ -191,5 +191,5 @@ test("a missing workspace folder shows the amber recovery card with its three ac
   assert.match(html, /role="alert"/);
   assert.match(html, /Arbeidsmappen mangler/);
   assert.match(html, /\/run\/media\/julian\/Prosjekter\/SDF/);
-  for (const label of ["Endre prosjektmappe", "Fortsett uten prosjekt", "Sjekk på nytt"]) assert.ok(html.includes(label), label);
+  for (const label of ["Endre prosjektmappe", "Skjul varsel", "Sjekk på nytt"]) assert.ok(html.includes(label), label);
 });

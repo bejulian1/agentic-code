@@ -108,6 +108,16 @@ export function luminance(value: string) {
   return 0.2126 * r + 0.7152 * g + 0.0722 * b;
 }
 
+/**
+ * Whether the terminal sits on a dark theme: the terminal's own background first, then the app's `--background`
+ * (Tailwind/shadcn themes and custom themes set only that), then `--bg` and `--surface`; the OS setting decides
+ * only when none resolves.
+ */
+export function themeIsDark(vars: Partial<Record<XtermToken, string>>, systemDark: boolean) {
+  const background = vars["term-bg"] ?? vars.background ?? vars.bg ?? vars.surface;
+  return background ? isDarkColor(background) : systemDark;
+}
+
 /** Whether a resolved background colour reads as a dark theme. */
 export function isDarkColor(value: string) {
   return luminance(value) < 0.2;

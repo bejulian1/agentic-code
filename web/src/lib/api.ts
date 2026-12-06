@@ -209,6 +209,8 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
       request<{ applied: boolean; cols: number; rows: number; resized: boolean }>(`/terminal/sessions/${segment(id)}/resize`, "POST", { cols, rows }),
     interruptTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}/interrupt`, "POST"),
     removeTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}`, "DELETE"),
+    /** Moves a draft's shell to the thread the draft became (same project, not yet owned by a thread). */
+    adoptTerminal: (id: string, threadId: string) => request<TerminalSession>(`/terminal/sessions/${segment(id)}/adopt`, "POST", { threadId }),
     listBranches: (id: string, threadId?: string) => request<GitBranches>(git(id, "branches", threadId)),
     checkoutBranch: (id: string, input: GitCheckoutRequest, threadId?: string) => request<void>(git(id, "checkout", threadId), "POST", input),
     discardGitChanges: (id: string, input: GitDiscardRequest, threadId?: string) => request<void>(git(id, "discard", threadId), "POST", input),

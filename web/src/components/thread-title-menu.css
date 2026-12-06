@@ -8,12 +8,14 @@
 .t3-title-chevron { flex: none; color: var(--faint); opacity: 0; transition: opacity 120ms ease; }
 .t3-title-trigger:hover .t3-title-chevron, .t3-title-trigger:focus-visible .t3-title-chevron, .t3-title-trigger[aria-expanded="true"] .t3-title-chevron { opacity: 1; }
 .t3-title-menu {
-  position: absolute; z-index: 40; top: calc(100% + 0.35rem); left: -0.4rem; width: 14.5rem; max-height: calc(100dvh - 4rem); overflow-y: auto;
+  position: absolute; z-index: 40; top: calc(100% + 0.35rem); left: -0.4rem; width: 14.5rem; overflow: visible;
   padding: 0.25rem; border: 1px solid var(--border-strong); border-radius: 0.7rem; background: var(--surface);
   box-shadow: var(--elev-popover, 0 12px 32px rgb(0 0 0 / 0.28)); font-size: 0.8125rem;
 }
-.t3-title-menu > [role="group"] + [role="group"] { margin-top: 0.25rem; padding-top: 0.25rem; border-top: 1px solid var(--border); }
-.t3-title-submenu { top: -0.3rem; left: calc(100% + 0.3rem); width: 13rem; overflow: visible; }
+/* Only the list scrolls; the frame stays overflow-visible so «Slumre ▸» and «Kopier ▸» are never clipped. */
+.t3-title-menu-scroll { max-height: calc(100dvh - 4.5rem); overflow-y: auto; overscroll-behavior: contain; }
+.t3-title-menu-scroll > [role="group"] + [role="group"] { margin-top: 0.25rem; padding-top: 0.25rem; border-top: 1px solid var(--border); }
+.t3-title-submenu { top: 0; left: calc(100% + 0.3rem); width: 13rem; max-height: calc(100dvh - 1rem); overflow-y: auto; }
 .t3-title-item {
   display: flex; width: 100%; align-items: center; gap: 0.5rem; padding: 0.35rem 0.6rem; border-radius: 0.4rem;
   text-align: left; color: var(--text);
@@ -27,4 +29,3 @@
   background: var(--surface); font: inherit; font-weight: 500; color: var(--text); outline: none;
 }
 .t3-title-rename:focus { border-color: var(--ring); }
-@media (max-width: 640px) { .t3-title-submenu { left: 0.75rem; top: calc(100% - 0.2rem); } }

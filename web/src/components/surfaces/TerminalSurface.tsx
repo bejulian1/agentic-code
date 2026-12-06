@@ -1,8 +1,12 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Eraser, FolderClosed, Play, Plus, RotateCw, Square, SquareTerminal, X } from "lucide-react";
 import type { ProjectAction, TerminalSession } from "../../../../shared/protocol.ts";
 import { openEventStream } from "../../lib/api.ts";
 import { afterClearMarker, nextOutputTail, parseAnsi, type AnsiSegment, type AnsiStyle } from "../../lib/ansi.ts";
+import {
+  claimTerminalAutoStart, claimTerminalResize, loadTerminalScope, readTerminalScope, ownsTerminalResize, releaseTerminalResize, SOCKET_STATUS_LABEL,
+  terminalInputQueue, terminalScopeKey, updateTerminalSessions, useTerminalScope, type SocketStatus,
+} from "../../lib/terminal-sessions.ts";
 import { useAppStore } from "../../state/store.tsx";
 import { actionError } from "../SettingsPrimitives.tsx";
 import { XtermView, type XtermViewHandle } from "./XtermView.tsx";
@@ -80,53 +84,70 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
   onClose?: () => void;
 }) {
   const { client } = useAppStore();
-  const [sessions, setSessions] = useState<TerminalSession[]>([]);
+  const scope = terminalScopeKey(projectId, threadId);
+  // Sessions are shared with the other view of this scope (right panel ↔ bottom drawer), see lib/terminal-sessions.
+  const shared = useTerminalScope(scope);
+  const sessions = shared.sessions;
+  const loaded = shared.loaded;
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
-  const [loaded, setLoaded] = useState(false);
   const [scripts, setScripts] = useState(false);
+  const [socket, setSocket] = useState<SocketStatus>("connecting");
   const view = useRef<XtermViewHandle>(null);
   const stream = useRef<TerminalStream | null>(null);
+  const queue = useRef<ReturnType<typeof terminalInputQueue> | null>(null);
   const size = useRef<{ cols: number; rows: number } | null>(null);
+  const viewId = useId();
   // Raw output tails per session, for the «Tøm utdata» marker that hides cleared output from later replays.
   const tails = useRef(new Map<string, string>());
-  const autoStarted = useRef(false);
-  const scope = `${projectId}/${threadId ?? ""}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const session = sessions.find((entry) => entry.id === selected) ?? null;
+  const sessionRef = useRef(session);
+  sessionRef.current = session;
   const transport = useMemo(() => terminalTransport(null, {
     input: (id, data) => client.terminalInput(id, data),
     resize: (id, cols, rows) => client.resizeTerminal(id, cols, rows),
   }), [client]);
 
   useEffect(() => {
-    let alive = true;
-    setLoaded(false);
-    setSessions([]);
-    setSelected(null);
     setError("");
-    autoStarted.current = false;
-    void client.listTerminals(threadId).then((list) => {
-      if (!alive) return;
-      const mine = list.filter((entry) => entry.projectId === projectId && entry.threadId === (threadId ?? null));
-      setSessions(mine);
-      setSelected((current) => current && mine.some((entry) => entry.id === current) ? current : mine.find((entry) => !entry.exited)?.id ?? mine[0]?.id ?? null);
-    }).catch((failure) => { if (alive) setError(actionError(failure)); })
-      .finally(() => { if (alive) setLoaded(true); });
-    return () => { alive = false; };
-  }, [client, projectId, threadId]);
+    void loadTerminalScope(scope, () => client.listTerminals(threadId)
+      .then((list) => list.filter((entry) => entry.projectId === projectId && entry.threadId === (threadId ?? null))),
+      // A failed load is retried when a view mounts again.
+      !!readTerminalScope(scope).error);
+  }, [client, scope, projectId, threadId]);
+
+  // Keep a valid selection as the shared list changes (a tab closed in the other view, a new shell).
+  useEffect(() => {
+    setSelected((current) => current && sessions.some((entry) => entry.id === current) ? current
+      : sessions.find((entry) => !entry.exited)?.id ?? sessions[0]?.id ?? null);
+  }, [sessions]);
+
+  // The view the user works in decides the PTY size; the other view of the scope stops sending resizes.
+  const claimResize = useCallback(() => {
+    claimTerminalResize(scopeRef.current, viewId);
+    const id = sessionRef.current?.id;
+    if (id && size.current && !sessionRef.current?.exited) void live().resize(id, size.current.cols, size.current.rows).catch(() => {});
+  }, [viewId]);
+  useEffect(() => { if (active) claimResize(); }, [active, claimResize, selected]);
+  useEffect(() => () => releaseTerminalResize(scope, viewId), [scope, viewId]);
 
   // One event stream per selected session. Subscribing replays the server's buffered tail, which repaints the
   // freshly mounted xterm (it is keyed by session) without the part the user cleared.
   useEffect(() => {
     if (!selected) return;
     const id = selected;
+    const owner = scope;
+    let status: SocketStatus = "connecting";
     const events = openEventStream({
-      onStatus: (status) => {
+      onStatus: (next) => {
+        status = next;
+        setSocket(next);
         // The PTY may have missed a resize while the socket was down.
-        if (status === "connected" && size.current) events.resizeTerminal(id, size.current.cols, size.current.rows);
+        if (next === "connected" && size.current && ownsTerminalResize(owner, viewId)) events.resizeTerminal(id, size.current.cols, size.current.rows);
+        inputs.pump();
       },
       onEvent: (event) => {
         if (event.type === "terminal.output" && event.sessionId === id) {
@@ -136,25 +157,35 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
             view.current?.write(afterClearMarker(event.data, clearedMarkers.get(id)));
           } else view.current?.write(event.data);
         } else if (event.type === "terminal.exit" && event.sessionId === id) {
-          setSessions((current) => current.map((entry) => entry.id === id ? { ...entry, exited: true, exitCode: event.exitCode, signal: event.signal } : entry));
+          updateTerminalSessions(owner, (current) => current.map((entry) => entry.id === id
+            ? { ...entry, exited: true, exitCode: event.exitCode, signal: event.signal } : entry));
         }
       },
     });
+    // Keystrokes keep their order: buffered while the socket connects, then WS, else one REST chain.
+    const inputs = terminalInputQueue({
+      status: () => status,
+      send: (data) => events.sendTerminalInput(id, data),
+      rest: (data) => client.terminalInput(id, data),
+      onError: (failure) => { if (!sessionRef.current?.exited) setError(actionError(failure)); },
+    });
     events.setTerminal(id);
     stream.current = events;
+    queue.current = inputs;
     return () => {
       if (stream.current === events) stream.current = null;
+      if (queue.current === inputs) queue.current = null;
       events.close();
     };
-  }, [selected]);
+  }, [selected, client, scope, viewId]);
 
-  // Launching the Terminal surface opens a shell right away, like T3; only once per thread so closing the last
-  // session leaves the «Åpne terminal» state instead of respawning.
+  // Launching the Terminal surface opens a shell right away, like T3; only once per scope (shared with the other
+  // view), so closing the last session leaves the «Åpne terminal» state instead of respawning.
   useEffect(() => {
-    if (!loaded || !active || autoStarted.current || sessions.length || error) return;
-    autoStarted.current = true;
+    if (!loaded || !active || sessions.length || error || shared.error) return;
+    if (!claimTerminalAutoStart(scope)) return;
     void run(() => create());
-  }, [loaded, active, sessions.length, error]);
+  }, [loaded, active, sessions.length, error, shared.error, scope]);
 
   async function run(action: () => Promise<unknown>) {
     setPending(true);
@@ -168,8 +199,8 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
   async function create(initial?: string) {
     const requested = scopeRef.current;
     const created = await client.createTerminal({ projectId, ...(threadId && { threadId }), ...(initial && { command: initial }) });
+    updateTerminalSessions(requested, (current) => current.some((entry) => entry.id === created.id) ? current : [...current, created]);
     if (scopeRef.current !== requested) return null;
-    setSessions((current) => current.some((entry) => entry.id === created.id) ? current : [...current, created]);
     setSelected(created.id);
     return created;
   }
@@ -181,20 +212,24 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
 
   async function send(text: string, target = session) {
     const shell = target && !target.exited ? target : await create();
-    if (shell) await (shell.id === selected ? live() : transport).input(shell.id, text);
+    if (!shell) return;
+    if (shell.id === selected && queue.current) queue.current.push(text);
+    else await transport.input(shell.id, text);
   }
 
   const onInput = useCallback((data: string) => {
-    const id = selected;
-    if (!id) return;
-    void live().input(id, data).catch((failure) => setError(actionError(failure)));
-  }, [selected, client]);
+    // An exited shell takes no input; the status line under it offers «Start på nytt» instead of an error per key.
+    if (!sessionRef.current || sessionRef.current.exited) return;
+    queue.current?.push(data);
+  }, []);
 
   const onResize = useCallback((cols: number, rows: number) => {
     size.current = { cols, rows };
-    const id = selected;
-    if (id) void live().resize(id, cols, rows).catch(() => { /* The next fit retries. */ });
-  }, [selected, client]);
+    const id = sessionRef.current?.id;
+    if (id && !sessionRef.current?.exited && ownsTerminalResize(scopeRef.current, viewId)) {
+      void live().resize(id, cols, rows).catch(() => { /* The next fit retries. */ });
+    }
+  }, [viewId, client]);
 
   function clear(id: string) {
     clearedMarkers.set(id, tails.current.get(id) ?? "");
@@ -205,11 +240,7 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
 
   async function close(entry: TerminalSession) {
     if (!entry.exited) await client.removeTerminal(entry.id).catch(() => {});
-    setSessions((current) => {
-      const rest = current.filter((item) => item.id !== entry.id);
-      if (selected === entry.id) setSelected(rest.at(-1)?.id ?? null);
-      return rest;
-    });
+    updateTerminalSessions(scope, (current) => current.filter((item) => item.id !== entry.id));
     tails.current.delete(entry.id);
     if (clearedMarkers.delete(entry.id)) saveClearedMarkers();
   }
@@ -217,7 +248,7 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
   const cwdName = session?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
 
   return (
-    <section className="t3-terminal-surface" aria-label="Terminal" data-shortcut-scope="" data-variant={variant}>
+    <section className="t3-terminal-surface" aria-label="Terminal" data-shortcut-scope="" data-variant={variant} onFocusCapture={claimResize}>
       <header className="t3-surface-toolbar">
         <div role="tablist" aria-label="Terminaløkter" className="t3-term-tabs">
           {sessions.map((entry, index) => <span key={entry.id} className="t3-term-tab" data-active={entry.id === selected || undefined}>
@@ -234,6 +265,10 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
           </button>
         </div>
         <span className="flex-1" />
+        {session && !session.exited && <span className="t3-term-socket" data-status={socket} role="status"
+          title={`Terminalforbindelse: ${SOCKET_STATUS_LABEL[socket]}`}>
+          <span aria-hidden="true" className="t3-term-socket-dot" /><span className="sr-only">{SOCKET_STATUS_LABEL[socket]}</span>
+        </span>}
         {session && <span className="t3-cwd-badge" title={session.cwd}><FolderClosed size={12} aria-hidden="true" />{cwdName}</span>}
         {actions.length > 0 && <span className="relative">
           <button type="button" className="t3-chip-button" aria-expanded={scripts} aria-haspopup="menu" onClick={() => setScripts(!scripts)}>
@@ -257,7 +292,7 @@ export function TerminalSurface({ projectId, threadId, actions, active, variant 
         {onClose && <button type="button" className="t3-tool" title="Skjul bunnterminalen" aria-label="Skjul bunnterminalen" onClick={onClose}>
           <X size={14} aria-hidden="true" /></button>}
       </header>
-      {error && <p role="alert" className="t3-surface-error">{error}</p>}
+      {(error || shared.error) && <p role="alert" className="t3-surface-error">{error || shared.error}</p>}
       {!session ? <div className="t3-surface-empty">
         {loaded ? <>
           <SquareTerminal size={20} aria-hidden="true" />

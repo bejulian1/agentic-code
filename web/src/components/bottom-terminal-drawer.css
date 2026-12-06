@@ -22,3 +22,11 @@
 .t3-bottom-terminal-handle:hover::after, .t3-bottom-terminal-handle:focus-visible::after { opacity: 1; }
 .t3-bottom-terminal-handle:focus-visible { outline: 2px solid var(--ring); outline-offset: -3px; }
 html[data-resizing="row"], html[data-resizing="row"] * { cursor: row-resize !important; user-select: none; }
+
+/* WebSocket status of the selected terminal: a calm dot, green when live, amber while connecting, red when down. */
+.t3-term-socket { display: inline-flex; align-items: center; padding: 0 0.25rem; }
+.t3-term-socket-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--success, #22c55e); }
+.t3-term-socket[data-status="connecting"] .t3-term-socket-dot { background: var(--warning, #f59e0b); animation: t3-term-pulse 1.2s ease-in-out infinite; }
+.t3-term-socket[data-status="disconnected"] .t3-term-socket-dot { background: var(--danger, #ef4444); }
+@keyframes t3-term-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .t3-term-socket-dot { animation: none !important; } }

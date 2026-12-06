@@ -132,7 +132,7 @@ test("saves are guarded by mtime and size, with a reload-or-overwrite banner on 
   assert.match(pane, /Last inn på nytt/);
   assert.match(pane, /Overskriv likevel/);
   assert.match(pane, /void save\(true\)/, "overwrite skips the concurrency check deliberately");
-  assert.match(pane, /\(event\.metaKey \|\| event\.ctrlKey\) && !event\.altKey && event\.key\.toLowerCase\(\) === "s"/, "Mod+S saves");
+  assert.match(pane, /\(event\.metaKey \|\| event\.ctrlKey\) && !event\.altKey && !event\.shiftKey && event\.key\.toLowerCase\(\) === "s"/, "Mod+S saves");
   assert.match(pane, /document\.execCommand\?\.\("insertText"/, "Tab keeps the browser undo stack");
   assert.match(pane, /role="img" aria-label="Ulagrede endringer"/);
   // An explicit reload must discard edits: the flag is read before the deferred state updater runs.

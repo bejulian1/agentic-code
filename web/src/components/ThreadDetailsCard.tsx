@@ -9,6 +9,9 @@ import { otherPullRequests, showMoreLabel, visibleDetailRows } from "../lib/pr-m
 import { parsePatch, totals } from "../lib/diff.ts";
 import { formatElapsed } from "../lib/navigation.ts";
 import { editorLink, editorShellCommand, openInEditorLabel } from "../lib/settings-compat.ts";
+import { externalLinkClick, openExternal } from "../lib/external-link.ts";
+import { prClickTarget } from "../lib/pr-detail.ts";
+import { subagentOpenTarget } from "../lib/timeline-minimap.ts";
 import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon, EditorBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
 import { BranchPicker } from "./BranchToolbar.tsx";
@@ -145,6 +148,7 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
     void run("tags", () => updateThread(thread.id, { tags: [...thread.tags, tag] }));
   }
 
+  const mainView = settings.subagentOpenTarget === "main-view";
   const childRow = (child: SubagentSummary) => {
     const childThread = threads.find((entry) => entry.id === child.childThreadId);
     const childAgent = agents.find((entry) => entry.id === child.agentId);
@@ -152,8 +156,11 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
     const meta = child.awaitingApproval ? "Venter" : running ? formatElapsed(now - (childThread?.createdAt ?? now))
       : child.status === "error" ? "Feilet" : child.status === "stopped" ? "Stoppet" : "Ferdig";
     return <li key={child.childThreadId}>
-      <button type="button" className="t3-details-row t3-lineage-row" onClick={() => onOpenSubagent(child.childThreadId, child.title)}
-        title={`Åpne ${child.title} i sidepanelet`}>
+      <button type="button" className="t3-details-row t3-lineage-row" title={`Åpne ${child.title} ${mainView ? "i hovedvisningen" : "i sidepanelet"}`}
+        // «Åpne underagent i» (Chat): side panel or main view; Ctrl/⌘-click and middle-click always open the full thread.
+        onClick={(event) => subagentOpenTarget(settings.subagentOpenTarget, event) === "main-view"
+          ? onOpenThread(child.childThreadId) : onOpenSubagent(child.childThreadId, child.title)}
+        onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onOpenThread(child.childThreadId); } }}>
         <span className="relative inline-flex">{childAgent ? <AgentBrandIcon brand={childAgent.brand} size={14} /> : <Bot size={14} aria-hidden="true" />}
           {running && <span aria-hidden="true" className="t3-live-dot t3-live-dot-sm" />}</span>
         <span className="t3-details-label">{child.title}</span>
@@ -164,34 +171,37 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
   };
 
   /** One T3 pull request row: icon, two-line title, number and a «Slå sammen» button that opens the in-app merge. */
-  const prRow = (number: number, title: string, draft = false, linked = false) => <li key={number}>
+  // «Åpne PR-er i appen» off: a PR click goes to the Git host instead of the in-app merge sheet.
+  const openPr = (number: number, url?: string) => prClickTarget(settings.prOpenInApp, url) === "external" && url ? openExternal(url) : setPrDetail(number);
+  const prRow = (number: number, title: string, draft = false, linked = false, url?: string) => <li key={number}>
     <div className="t3-details-pr-row" data-draft={draft || undefined}>
       {draft ? <GitPullRequestDraft size={14} aria-hidden="true" /> : <GitPullRequest size={14} aria-hidden="true" />}
-      <button type="button" className="t3-details-pr-main text-left" onClick={() => setPrDetail(number)} title={`Åpne #${number} i appen`}>
+      <button type="button" className="t3-details-pr-main text-left" onClick={() => openPr(number, url)}
+        title={prClickTarget(settings.prOpenInApp, url) === "external" ? `Åpne #${number} på GitHub` : `Åpne #${number} i appen`}>
         <span className="t3-details-pr-name">{title}</span>
         <span className="t3-details-pr-number">#{number}{linked ? " · koblet" : ""}</span>
       </button>
       <span className="flex items-center gap-0.5">
         {linked && <button type="button" className="t3-tool size-6" aria-label="Fjern koblingen til pull requesten" title="Fjern kobling" disabled={!!pending}
           onClick={() => void run("unlink", () => linkReview(thread.id, null), "Tilknytningen er fjernet")}><Unlink size={12} aria-hidden="true" /></button>}
-        <button type="button" className="t3-details-merge" onClick={() => setPrDetail(number)}
+        <button type="button" className="t3-details-merge" onClick={() => openPr(number, url)}
           title="Se sjekker og slå sammen i appen" aria-label={`Slå sammen #${number}`}>
           <GitMerge size={12} aria-hidden="true" className="mr-1 inline" />Slå sammen
         </button>
       </span>
     </div>
   </li>;
-  const stack: { number: number; title: string; draft: boolean; linked: boolean }[] = [
+  const stack: { number: number; title: string; draft: boolean; linked: boolean; url?: string }[] = [
     ...(review && isGitHubReview(review) ? [{
-      number: review.number, linked: true, draft: !!prList?.items.find((item) => item.number === review.number)?.isDraft,
+      number: review.number, linked: true, url: review.url, draft: !!prList?.items.find((item) => item.number === review.number)?.isDraft,
       title: prList?.items.find((item) => item.number === review.number)?.title ?? `${review.label} #${review.number} · ${review.repo}`,
     }] : []),
-    ...others.map((item: GitHubItem) => ({ number: item.number, title: item.title, draft: !!item.isDraft, linked: false })),
+    ...others.map((item: GitHubItem) => ({ number: item.number, title: item.title, draft: !!item.isDraft, linked: false, url: item.url })),
   ];
   const hiddenPrs = Math.max(0, stack.length - 1);
   const prStack = stack.length > 0 && <div className="t3-details-prs">
     <ul className="grid gap-0.5" aria-label="Pull requests">
-      {(morePrs ? stack : stack.slice(0, 1)).map((entry) => prRow(entry.number, entry.title, entry.draft, entry.linked))}
+      {(morePrs ? stack : stack.slice(0, 1)).map((entry) => prRow(entry.number, entry.title, entry.draft, entry.linked, entry.url))}
     </ul>
     {hiddenPrs > 0 && <button type="button" className="t3-details-row t3-details-more" aria-expanded={morePrs} onClick={() => setMorePrs(!morePrs)}>
       <ChevronDown size={13} aria-hidden="true" /><span className="t3-details-label">{morePrs ? "Vis færre" : showMoreLabel(hiddenPrs)}</span>
@@ -221,7 +231,7 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
           <span className="t3-details-meta">{thread.worktreePath ? "Arbeidstre" : "Lokal"}</span>
         </button>}
         {rows.has("editor") && <div className="t3-split-button w-full">
-          {link ? <a href={link} className="t3-chip-button flex-1 justify-start"><EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</a>
+          {link ? <a href={link} onClick={externalLinkClick} className="t3-chip-button flex-1 justify-start"><EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</a>
             : <button type="button" className="t3-chip-button flex-1 justify-start" onClick={() => void copy(editorShellCommand(path, editor), "Kommandoen er kopiert")}>
               <EditorBrandIcon editor={editor} size={14} /> {openInEditorLabel(editor)}</button>}
           <button type="button" className="t3-chip-button" aria-label="Velg editor" aria-haspopup="menu" aria-expanded={editorMenu} onClick={() => setEditorMenu(!editorMenu)}>

@@ -87,7 +87,8 @@ test("detail load errors explain an outdated server", () => {
 test("Reviews opens PR and issue details in place and the details card merges in the app", () => {
   const reviews = source("../src/components/ReviewsView.tsx");
   assert.match(reviews, /Tilbake til listen/);
-  assert.match(reviews, /<PrDetailLoader[^>]*onOpenFile=\{onOpenFile\}/);
+  assert.match(reviews, /<PrDetailLoader[^>]*onOpenFile=\{project\.id === activeProject\?\.id \? onOpenFile : undefined\}/,
+    "files only open from a PR in the active project");
   assert.match(reviews, /<IssueDetailLoader/);
   assert.match(reviews, /setOpened\(\{ key, number: item\.number \}\)/);
   assert.match(reviews, /result\?\.key === key/);

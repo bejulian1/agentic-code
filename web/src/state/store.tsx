@@ -16,6 +16,7 @@ import { applyAppearance } from "../lib/themes.ts";
 import { useDefaultPlanMode } from "../lib/device-prefs.ts";
 import { resolvePreferences, worktreeBranchName, type ExtendedSettings, type SettingsPatch } from "../lib/settings-compat.ts";
 import { moveProjectDraft, readActiveProject, readActiveThread, readDrafts, writeActiveProject, writeActiveThread, writeDrafts } from "./workspace-session.ts";
+import { forgetFileDrafts } from "../lib/dirty-files.ts";
 
 const defaultSettings: ExtendedSettings = {
   theme: "system", composerStyle: "roomy", defaultAgentId: "acp:codex",
@@ -601,6 +602,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
 
   async function deleteThread(id: string) {
     await client.deleteThread(id);
+    forgetFileDrafts(`thread/${id}`);
     applyEvent({ type: "thread.deleted", threadId: id });
   }
 

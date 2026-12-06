@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
 import {
-  activeMinimapIndex, fisheyeWidths, MINIMAP_MIN_TURNS, MINIMAP_MIN_VIEWPORT, type MinimapEntry,
+  activeMinimapIndex, fisheyeWidths, MINIMAP_MIN_TURNS, MINIMAP_MIN_VIEWPORT, MINIMAP_ROW, minimapLayout, type MinimapEntry,
 } from "../lib/timeline-minimap.ts";
 import "./timeline-minimap.css";
 
@@ -9,8 +9,6 @@ export {
 } from "../lib/timeline-minimap.ts";
 
 const WIDE_QUERY = `(min-width: ${MINIMAP_MIN_VIEWPORT}px)`;
-/** Height of one dash row in px; keep in sync with `.t3-minimap-row`. */
-const ROW = 7;
 
 function subscribeWide(onChange: () => void) {
   if (typeof matchMedia !== "function") return () => {};
@@ -41,12 +39,16 @@ export interface TimelineMinimapProps {
  * swells the nearby dashes in a fisheye wave and shows the prompt (bold) with the start of the answer; a click
  * scrolls smoothly to that message. Hidden below four prompts and on narrow viewports.
  */
-export function TimelineMinimap({ entries, scroller, force = false }: TimelineMinimapProps) {
+export function TimelineMinimap({ entries: all, scroller, force = false }: TimelineMinimapProps) {
   const wide = useWideViewport();
   const [active, setActive] = useState(-1);
   const [hovered, setHovered] = useState<number | null>(null);
+  const [available, setAvailable] = useState(0);
   const nav = useRef<HTMLElement>(null);
-  const shown = (force || wide) && entries.length >= MINIMAP_MIN_TURNS;
+  const shown = (force || wide) && all.length >= MINIMAP_MIN_TURNS;
+  // Rows shrink as prompts pile up; past what fits, the oldest drop off so the newest are never clipped.
+  const layout = minimapLayout(all.length, available);
+  const entries = layout.start ? all.slice(layout.start) : all;
   const ids = entries.map((entry) => entry.id).join("\n");
 
   useEffect(() => {
@@ -55,9 +57,15 @@ export function TimelineMinimap({ entries, scroller, force = false }: TimelineMi
     let frame = 0;
     const measure = () => {
       frame = 0;
+      // The container query hides the rail in a narrow chat column: no layout reads for an invisible rail.
+      if (!nav.current || !nav.current.getClientRects().length) return;
       const outer = box.getBoundingClientRect();
+      setAvailable(Math.max(0, outer.height - 48));
+      // One query for all messages instead of one per prompt.
+      const nodes = new Map<string, Element>();
+      for (const node of box.querySelectorAll("[data-message-id]")) nodes.set(node.getAttribute("data-message-id") ?? "", node);
       const tops = ids.split("\n").map((id) => {
-        const node = box.querySelector(`[data-message-id="${CSS.escape(id)}"]`);
+        const node = nodes.get(id);
         return node ? node.getBoundingClientRect().top - outer.top : null;
       });
       setActive(activeMinimapIndex(tops, outer.height));
@@ -67,6 +75,7 @@ export function TimelineMinimap({ entries, scroller, force = false }: TimelineMi
     box.addEventListener("scroll", schedule, { passive: true });
     const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(schedule);
     observer?.observe(box);
+    if (nav.current) observer?.observe(nav.current);
     return () => { cancelAnimationFrame(frame); box.removeEventListener("scroll", schedule); observer?.disconnect(); };
   }, [shown, ids, scroller]);
 
@@ -76,6 +85,7 @@ export function TimelineMinimap({ entries, scroller, force = false }: TimelineMi
 
   const widths = fisheyeWidths(entries.length, hovered);
   const card = hovered !== null ? entries[hovered] : undefined;
+  const row = layout.row;
 
   function go(index: number) {
     const box = scroller.current;
@@ -102,18 +112,19 @@ export function TimelineMinimap({ entries, scroller, force = false }: TimelineMi
   }
 
   return <nav ref={nav} className="t3-minimap" aria-label="Meldingsoversikt" data-hovered={hovered !== null || undefined}
+    style={{ "--minimap-row": `${row}px` } as CSSProperties} data-compact={row < MINIMAP_ROW.max || undefined}
     onMouseLeave={() => setHovered(null)} onKeyDown={keys}
     onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setHovered(null); }}>
     <ol className="t3-minimap-list">
       {entries.map((entry, index) => <li key={entry.id}>
         <button type="button" className="t3-minimap-row" aria-current={index === active ? "location" : undefined}
-          aria-label={`Gå til melding ${index + 1}: ${entry.prompt}`} tabIndex={index === Math.max(0, active) ? 0 : -1}
+          aria-label={`Gå til melding ${index + 1 + layout.start}: ${entry.prompt}`} tabIndex={index === Math.max(0, active) ? 0 : -1}
           onMouseEnter={() => setHovered(index)} onFocus={() => setHovered(index)} onClick={() => go(index)}>
           <span aria-hidden="true" className="t3-minimap-dash" style={{ width: widths[index] } as CSSProperties} />
         </button>
       </li>)}
     </ol>
-    {card && <div className="t3-minimap-card" role="tooltip" aria-hidden="true" style={{ top: (hovered ?? 0) * ROW + ROW / 2 }}>
+    {card && <div className="t3-minimap-card" role="tooltip" aria-hidden="true" style={{ top: (hovered ?? 0) * row + row / 2 }}>
       <p className="t3-minimap-prompt">{card.prompt}</p>
       {card.preview && <p className="t3-minimap-preview">{card.preview}</p>}
     </div>}

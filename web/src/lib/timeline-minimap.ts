@@ -43,25 +43,68 @@ export function plainPreview(markdown: string, max = PREVIEW_MAX) {
   return `${(space > max * 0.6 ? cut.slice(0, space) : cut).trimEnd()}…`;
 }
 
+/**
+ * Preview text per assistant item, so a streaming tick re-runs the Markdown regexes only for the answer that
+ * changed, not for every earlier turn. Bounded; the oldest entries fall out first.
+ */
+export class PreviewCache {
+  private readonly items = new Map<string, { text: string; preview: string }>();
+  private readonly limit: number;
+  constructor(limit = 400) { this.limit = limit; }
+  get(id: string, text: string) {
+    const hit = this.items.get(id);
+    if (hit && hit.text === text) return hit.preview;
+    const preview = plainPreview(text);
+    this.items.delete(id);
+    this.items.set(id, { text, preview });
+    if (this.items.size > this.limit) this.items.delete(this.items.keys().next().value as string);
+    return preview;
+  }
+  get size() { return this.items.size; }
+}
+
+const sharedPreviews = new PreviewCache();
+
 /** One entry per user message, oldest first, with the last assistant answer that followed it before the next prompt. */
-export function minimapEntries(timeline: readonly TimelineItem[]): MinimapEntry[] {
+export function minimapEntries(timeline: readonly TimelineItem[], previews: PreviewCache = sharedPreviews): MinimapEntry[] {
   const entries: MinimapEntry[] = [];
-  let answer = "";
+  let answer: { id: string; text: string } | null = null;
   const flush = () => {
     const last = entries.at(-1);
-    if (last && answer) last.preview = plainPreview(answer);
+    if (last && answer) last.preview = previews.get(answer.id, answer.text);
   };
   for (const item of timeline) {
     if (item.type === "user") {
       flush();
-      answer = "";
+      answer = null;
       entries.push({ id: item.id, prompt: item.text.replace(/\s+/g, " ").trim() || "Vedlegg", preview: "" });
     } else if (item.type === "assistant" && entries.length && item.text.trim()) {
-      answer = item.text;
+      answer = { id: item.id, text: item.text };
     }
   }
   flush();
   return entries;
+}
+
+/** Whether two entry lists render the same (so a streaming tick that changed nothing keeps the old array). */
+export function sameMinimapEntries(a: readonly MinimapEntry[], b: readonly MinimapEntry[]) {
+  return a.length === b.length && a.every((entry, index) => entry.id === b[index].id && entry.prompt === b[index].prompt
+    && entry.preview === b[index].preview);
+}
+
+/** Dash row height bounds in px. */
+export const MINIMAP_ROW = { max: 7, min: 3 } as const;
+
+/**
+ * Fits the rail into the height it has: rows shrink from 7 px towards 3 px as prompts pile up, and when even that
+ * does not fit, the oldest prompts drop off the top so the newest ones are never clipped. `start` is the index of
+ * the first entry shown.
+ */
+export function minimapLayout(count: number, available: number) {
+  const room = Number.isFinite(available) && available > 0 ? available : count * MINIMAP_ROW.max;
+  const row = Math.max(MINIMAP_ROW.min, Math.min(MINIMAP_ROW.max, Math.floor(room / Math.max(1, count))));
+  const fits = Math.max(1, Math.floor(room / row));
+  return { row, start: Math.max(0, count - fits) };
 }
 
 export interface FisheyeOptions {
