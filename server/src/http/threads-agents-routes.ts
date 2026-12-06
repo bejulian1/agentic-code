@@ -16,7 +16,7 @@ export interface ThreadsAgentsContext {
   res: ServerResponse;
   url: URL;
   store: AppStoreLike & { getPublicSettings?: () => ReturnType<AppStoreLike["getSettings"]> };
-  runner: Pick<TurnRunner, "startTurn" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "hasRunningDescendant" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
+  runner: Pick<TurnRunner, "queue" | "editQueued" | "promoteQueued" | "cancelTree" | "deliver" | "cancel" | "resolveApproval" | "regenerateThreadTitle" | "hasRunningDescendant" | "isRunning"> & Partial<Pick<TurnRunner, "isProjectLocked">>;
   mcpBridge: Pick<McpBridge, "assertAuthorized" | "handleMcpCall" | "revokeToken">;
   agents?: Pick<AgentRegistry, "listAgents" | "probeAgent" | "autoDetectAgents">;
   auth?: AuthSessions;
@@ -29,9 +29,9 @@ export interface ThreadsAgentsContext {
   createThread?: (input: NewThread, project: Project) => Thread | Promise<Thread>;
 }
 
-const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil", "tags"]);
+const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "goalMode", "goalSummary", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil", "tags"]);
 const createFields = new Set([...threadFields, "projectId", "workspaceMode", "branch", "parentThreadId"]);
-function threadPatch(record: Record<string, unknown>, customAgents: ReturnType<AppStoreLike["getSettings"]>["customAgents"]): UpdateThread {
+function threadPatch(record: Record<string, unknown>, settings: ReturnType<AppStoreLike["getSettings"]>): UpdateThread {
   const { title, modelId, permissionMode, snoozedUntil } = record;
   if (permissionMode !== undefined && permissionMode !== "ask" && permissionMode !== "auto" && permissionMode !== "full") {
     invalid("Ugyldig tilgangsmodus.");
@@ -39,15 +39,16 @@ function threadPatch(record: Record<string, unknown>, customAgents: ReturnType<A
   if (snoozedUntil !== undefined && snoozedUntil !== null &&
       (typeof snoozedUntil !== "number" || !Number.isSafeInteger(snoozedUntil) || snoozedUntil < 0)) invalid("Ugyldig tidspunkt for utsettelse.");
   const patch: UpdateThread = {
+    ...(record.goalSummary !== undefined && { goalSummary: record.goalSummary === null ? null : string(record.goalSummary, "mål", 8192) }),
     ...(record.tags !== undefined && { tags: strings(record.tags, "trådmerker") }),
     ...(title !== undefined && { title: string(title, "trådtittel", 512).trim() }),
-    ...(record.agentId !== undefined && { agentId: agentId(record.agentId, customAgents) }),
+    ...(record.agentId !== undefined && { agentId: agentId(record.agentId, [...settings.customAgents ?? [], ...settings.providerInstances ?? []]) }),
     ...(modelId !== undefined && { modelId: modelId === null ? null : string(modelId, "modell-ID", 768) }),
     ...(permissionMode !== undefined && { permissionMode }),
     ...(snoozedUntil !== undefined && { snoozedUntil }),
     ...(record.reasoningEffort !== undefined && { reasoningEffort: reasoningEffort(record.reasoningEffort) }),
   };
-  for (const key of ["planMode", "pinned", "archived", "unread"] as const) {
+  for (const key of ["planMode", "goalMode", "pinned", "archived", "unread"] as const) {
     const value = record[key];
     if (value === undefined) continue;
     if (typeof value !== "boolean") invalid(`${key} må være true eller false.`);
@@ -142,7 +143,7 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       const record = fields(await body(), createFields);
       const project = getProject(store, string(record.projectId, "prosjekt-ID"));
       const settings = store.getSettings();
-      const patch = threadPatch(record, settings.customAgents);
+      const patch = threadPatch(record, settings);
       const workspaceMode = record.workspaceMode === undefined ? project.defaultWorkspaceMode : record.workspaceMode;
       if (workspaceMode !== "local" && workspaceMode !== "worktree") invalid("Ugyldig modus for arbeidsområdet.");
       const parentThreadId = record.parentThreadId === undefined ? undefined : string(record.parentThreadId, "ID for den overordnede tråden");
@@ -168,12 +169,27 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       if (result === undefined) res.writeHead(202).end();
       else json(result);
     } else {
-      const resource = /^\/api\/threads\/([^/]+)(?:\/(review|regenerate-title|timeline|turns|cancel|approvals\/([^/]+)))?$/.exec(path);
+      const queue = /^\/api\/threads\/([^/]+)\/queue(?:\/([^/]+)(\/steer)?)?$/.exec(path);
+      if (queue) {
+        const threadId = segment(queue[1]);
+        const id = queue[2] && segment(queue[2]);
+        if (!id && method === "GET") json(runner.queue(threadId));
+        else if (id && queue[3] && method === "POST") json(await runner.promoteQueued(threadId, id), 202);
+        else if (id && !queue[3] && method === "PATCH") {
+          const { text } = fields(await body(), new Set(["text"]));
+          json(runner.editQueued(threadId, id, string(text, "melding", 256_000)));
+        } else if (id && !queue[3] && method === "DELETE") {
+          runner.editQueued(threadId, id);
+          noContent();
+        } else return false;
+        return true;
+      }
+      const resource = /^\/api\/threads\/([^/]+)(?:\/(review|regenerate-title|timeline|turns|cancel|stop|approvals\/([^/]+)))?$/.exec(path);
       if (!resource) return false;
       const [, rawId, action, rawApprovalId] = resource;
       const threadId = segment(rawId);
       if (!action && method === "PATCH") {
-        patchThread(threadId, threadPatch(fields(await body(), threadFields), store.getSettings().customAgents));
+        patchThread(threadId, threadPatch(fields(await body(), threadFields), store.getSettings()));
       } else if (!action && method === "DELETE") {
         const thread = getThread(store, threadId);
         if (runner.isRunning(threadId) || runner.isProjectLocked?.(thread.projectId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");
@@ -194,19 +210,21 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
         getThread(store, threadId);
         json(store.getTimeline(threadId));
       } else if (action === "turns" && method === "POST") {
-        const { requestId, text, reasoningEffort: effort, attachmentIds } = fields(await body(),
-          new Set(["requestId", "text", "reasoningEffort", "attachmentIds"]));
+        const { requestId, text, reasoningEffort: effort, attachmentIds, delivery, agentId: agent, modelId } = fields(await body(),
+          new Set(["requestId", "text", "reasoningEffort", "attachmentIds", "delivery", "agentId", "modelId"]));
         const ids = attachmentIds === undefined ? undefined : strings(attachmentIds, "vedleggs-ID");
         const message = (text === undefined || text === "") && ids?.length ? "" : string(text, "melding", 256_000);
-        const request = { requestId: string(requestId, "forespørsels-ID"), text: message, attachmentIds: ids };
-        if (effort !== undefined) {
-          const level = reasoningEffort(effort);
-          if (getThread(store, threadId).reasoningEffort !== level && !runner.isRunning(threadId)) {
-            const updated = store.updateThread(threadId, { reasoningEffort: level });
-            if (updated) broadcast({ type: "thread.updated", thread: updated });
-          }
-        }
-        json(runner.startTurn(threadId, request), 202);
+        if (delivery !== undefined && delivery !== "send" && delivery !== "queue" && delivery !== "steer") invalid("Ugyldig leveringsmåte.");
+        json(await runner.deliver(threadId, {
+          requestId: string(requestId, "forespørsels-ID"), text: message, attachmentIds: ids, delivery,
+          ...(agent !== undefined && { agentId: agentId(agent, registry.listAgents(store.getSettings().enabledAgents)) }),
+          ...(modelId !== undefined && { modelId: modelId === null ? null : string(modelId, "modell-ID", 768) }),
+          ...(effort !== undefined && { reasoningEffort: reasoningEffort(effort) }),
+        }), 202);
+      } else if (action === "stop" && method === "POST") {
+        getThread(store, threadId);
+        runner.cancelTree(threadId);
+        noContent();
       } else if (action === "cancel" && method === "POST") {
         const { turnId } = fields(await body(), new Set(["turnId"]));
         runner.cancel(threadId, string(turnId, "tur-ID"));

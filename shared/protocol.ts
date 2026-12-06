@@ -69,7 +69,22 @@
  * GET     /threads/:threadId/details                 — → ThreadDetails
  * POST    /threads/:threadId/delegate                DelegateTaskRequest → DelegateTaskResult (201)
  * GET     /threads/:threadId/timeline               — → TimelineItem[] (oldest first)
- * POST    /threads/:threadId/turns                  StartTurnRequest → TurnReceipt (202)
+ * POST    /threads/:threadId/turns                  StartTurnRequest → TurnReceipt | { queued: QueuedTurnItem } (202)
+ * POST    /threads/:threadId/stop                   Pause the queue and interrupt the active turn
+ * GET     /threads/:threadId/queue                  → QueuedTurnItem[]
+ * PATCH   /threads/:threadId/queue/:itemId          { text } → QueuedTurnItem[]
+ * DELETE  /threads/:threadId/queue/:itemId          Remove a pending message
+ * POST    /threads/:threadId/queue/:itemId/steer    → TurnReceipt (202)
+ * GET     /projects/diff-stats                      → SidebarDiffStats
+ * GET     /projects/:projectId/files/content        ?path=…&threadId=… → WorkspaceFile
+ * PUT     /projects/:projectId/files/content        FileWriteRequest → FileWriteResult
+ * GET     /projects/:projectId/git/prs/:number      → GitHubPullRequestDetail
+ * GET     /projects/:projectId/git/issues/:number   → GitHubIssueDetail
+ * POST    /projects/:projectId/git/prs/:number/merge { method?, deleteBranch? } → { merged, number, method }
+ * POST    /projects/:projectId/git/prs/:number/checks/rerun → { ok, rerunIds }
+ * POST    /agents/instances                         Create a built-in provider instance (201)
+ * PATCH   /agents/instances/:id                     Update an instance
+ * DELETE  /agents/instances/:id                     Delete instance credentials and its managed profile
  * POST    /threads/:threadId/cancel                 CancelRequest → void (204)
  * POST    /threads/:threadId/approvals/:approvalId  ApprovalResponse → void (204)
  * GET     /threads/search?q=…                       — → ThreadSearchResult[]
@@ -140,6 +155,8 @@ export interface AgentStatus {
 }
 
 export interface AgentAuthSession {
+  /** Interactive sign-in at the provider’s own CLI. */
+  terminalSessionId?: string;
   sessionId: string;
   agentId: string;
   method: AgentAuthMethod;
@@ -201,7 +218,23 @@ export interface Project {
   updatedAt: number;
 }
 
+export interface QueuedTurnItem {
+  id: string;
+  requestId: string;
+  threadId: string;
+  text: string;
+  attachmentIds?: string[];
+  agentId?: string;
+  modelId?: string | null;
+  reasoningEffort?: ReasoningEffort;
+  mode: "queue" | "steer";
+  createdAt: number;
+}
+
 export interface Thread {
+  goalMode: boolean;
+  goalSummary?: string | null;
+  queuedTurns?: QueuedTurnItem[];
   id: string;
   projectId: string;
   title: string;
@@ -383,7 +416,28 @@ export interface CustomAgentDefinition {
   description?: string;
 }
 
+export interface ProviderInstanceConfig {
+  id: string;
+  baseAgentId: string;
+  name: string;
+  binaryPath?: string;
+  args?: string[];
+  homePath?: string;
+  shadowHomePath?: string;
+  profileDir: string;
+  env?: Record<string, string>;
+  antigravityAuthMethod?: AntigravityAuthMethod;
+  gcpProject?: string;
+  gcpLocation?: string;
+}
+
+export type CreateProviderInstance = Pick<ProviderInstanceConfig, "baseAgentId" | "name"> & Partial<ProviderInstanceConfig>;
+export type UpdateProviderInstance = Partial<Omit<ProviderInstanceConfig, "baseAgentId" | "id" | "profileDir">>;
+
 export interface AppSettings {
+  providerInstances: ProviderInstanceConfig[];
+  defaultProjectWorkspaceMode?: WorkspaceMode;
+  autoDetectProjectIcons?: boolean;
   theme: ThemeMode;
   composerStyle: ComposerStyle;
   defaultAgentId: string;
@@ -455,7 +509,7 @@ export interface ApiError { error: { code: string; message: string } }
 export type UpdateProject = Partial<Omit<Project, "id" | "createdAt" | "updatedAt" | "path">>;
 export type CreateProject = Pick<Project, "path"> & UpdateProject;
 export type UpdateThread = Partial<Pick<Thread,
-  "title" | "agentId" | "modelId" | "permissionMode" | "planMode" | "reasoningEffort" |
+  "title" | "agentId" | "modelId" | "permissionMode" | "planMode" | "goalMode" | "goalSummary" | "reasoningEffort" |
   "pinned" | "archived" | "unread" | "snoozedUntil" | "tags"
 >>;
 export type CreateThread = Pick<Thread, "projectId"> & UpdateThread & {
@@ -473,12 +527,15 @@ export interface GitDiff {
 export interface CommitRequest { message: string }
 export interface CommitResult { sha: string }
 /** reasoningEffort, when given, is saved on the thread before the turn starts. */
-export interface StartTurnRequest { requestId: string; text: string; reasoningEffort?: ReasoningEffort; attachmentIds?: string[] }
+export interface StartTurnRequest { delivery?: "send" | "queue" | "steer"; agentId?: string; modelId?: string | null; requestId: string; text: string; reasoningEffort?: ReasoningEffort; attachmentIds?: string[] }
+export type TurnDeliveryResult = TurnReceipt | { queued: QueuedTurnItem };
 export interface TurnReceipt { turnId: string; threadId: string; requestId: string }
 export interface CancelRequest { turnId: string }
 export interface ApprovalResponse { decision: "allow" | "deny" }
 
 export type WsClientMessage =
+  | { type: "terminal.input"; sessionId: string; data: string }
+  | { type: "terminal.resize"; sessionId: string; cols: number; rows: number }
   | { type: "terminal.subscribe" | "terminal.unsubscribe"; sessionId: string }
   | { type: "subscribe"; threadId: string }
   | { type: "unsubscribe"; threadId: string }
@@ -486,6 +543,8 @@ export type WsClientMessage =
   | ({ type: "approval"; threadId: string; approvalId: string } & ApprovalResponse);
 
 export type WsServerEvent =
+  | { type: "terminal.resized"; sessionId: string; applied: boolean; cols: number; rows: number }
+  | { type: "thread.queue.updated"; threadId: string; queue: QueuedTurnItem[] }
   | { type: "antigravity.runtime"; runtime: AntigravityRuntimeStatus }
   | { type: "terminal.output"; sessionId: string; data: string; replay?: boolean }
   | { type: "terminal.exit"; sessionId: string; exitCode: number | null; signal: string | null }
@@ -586,7 +645,10 @@ export interface WorkspaceEntry {
   size: number;
   mtime: number;
 }
+export interface FileWriteRequest { path: string; content: string; threadId?: string; expectedMtimeMs?: number }
+export interface FileWriteResult { path: string; size: number; mtimeMs: number }
 export interface WorkspaceFile {
+  mtimeMs: number;
   relativePath: string;
   kind: "text" | "binary" | "image";
   size: number;
@@ -600,7 +662,7 @@ export type CreateTerminalSession = ({ projectId: string; threadId?: string } | 
 };
 export interface TerminalSession {
   id: string;
-  projectId: string;
+  projectId: string | null;
   threadId: string | null;
   cwd: string;
   shell: string;
@@ -642,3 +704,20 @@ export interface Diagnostics {
   antigravity: AntigravityRuntimeStatus;
   agents: Pick<AgentStatus, "id" | "enabled" | "installed" | "authenticated" | "ready" | "version" | "error">[];
 }
+
+export interface GitHubComment { author: string | null; body: string; createdAt: string }
+export interface GitHubIssueDetail {
+  number: number; title: string; body: string; state: string; url: string;
+  author: string | null; labels: string[]; comments: GitHubComment[];
+}
+export interface GitHubCheck {
+  name: string; state: string; status: string; conclusion: string; link: string; workflow: string;
+}
+export interface GitHubPullRequestDetail extends Omit<GitHubIssueDetail, "labels"> {
+  isDraft: boolean; headRefName: string; baseRefName: string; mergeable: string;
+  mergeStateStatus: string; reviewDecision: string; additions: number; deletions: number; changedFiles: number;
+  checks: GitHubCheck[]; files: { path: string; additions: number; deletions: number }[];
+}
+export interface WorkspaceDiffStats { additions: number; deletions: number; files: number }
+/** Keys are project IDs for roots and thread IDs for their effective workspaces. */
+export type SidebarDiffStats = Record<string, WorkspaceDiffStats>;

@@ -17,6 +17,7 @@ export interface AgentCommand {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   onOutput?: (line: string) => void;
+  protocol?: "acp" | "pi";
   native?: "codex" | "claude";
   reasoningEfforts?: ReasoningEffort[];
 }
@@ -26,7 +27,7 @@ export function expandHome(path: string, home: string): string {
   return path.startsWith("~/") ? join(home, path.slice(2)) : path;
 }
 
-export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custom?: CustomAgentDefinition): NodeJS.ProcessEnv {
+export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custom?: CustomAgentDefinition, isolated = false): NodeJS.ProcessEnv {
   const env = { ...scrubbedAgentEnvironment(), ...custom?.envVars, ...config.envVars };
   const home = env.HOME || env.USERPROFILE || homedir();
   const configuredHome = config.shadowHomePath || config.homePath;
@@ -34,7 +35,7 @@ export function runtimeEnvironment(id: string, config: AgentRuntimeConfig, custo
     env.CODEX_HOME = expandHome(configuredHome || env.CODEX_HOME || join(home, ".codex"), home);
   } else if (id === "acp:claude-code") {
     if (configuredHome) env.CLAUDE_CONFIG_DIR = expandHome(configuredHome, home);
-    env.ANTHROPIC_API_KEY ??= process.env.ANTHROPIC_API_KEY;
+    if (!isolated) env.ANTHROPIC_API_KEY ??= process.env.ANTHROPIC_API_KEY;
   } else if (id === "pi") {
     env.PI_CODING_AGENT_DIR = expandHome(configuredHome || env.PI_CODING_AGENT_DIR || join(home, ".pi", "agent"), home);
   }

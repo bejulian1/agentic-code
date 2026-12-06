@@ -2,12 +2,12 @@ import { isAbsolute } from "node:path";
 import { normalizeGitHostSshHost, normalizeGitHostWebBase } from "../../../shared/git-hosts.ts";
 import { ANTIGRAVITY_AUTH_METHODS, REASONING_EFFORTS, THEME_PRESETS } from "../../../shared/protocol.ts";
 import type { AgentRuntimeConfig, AppSettings, CustomAgentDefinition, CustomGitHostConfig, ReasoningEffort } from "../../../shared/protocol.ts";
-import { canonicalAgentId, isAgentId } from "../agents.ts";
+import { canonicalAgentId, checkProviderBinary, isAgentId } from "../agents.ts";
 import { AppError, asRecord } from "../store-types.ts";
 
-const booleanFields = ["sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "renderMath", "enterToSend",
+const booleanFields = ["autoDetectProjectIcons", "sidebarGroupByProject", "sidebarSeparateWorking", "autoFoldWork", "renderMath", "enterToSend",
   "notifyOnComplete", "autoSettleOnMerge", "panelAnimations", "diffWordWrap", "diffHideTestFiles", "showTokenCounts", "worktreeAutoPrune"] as const;
-const settingsFields = new Set(["theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
+const settingsFields = new Set(["defaultProjectWorkspaceMode", "theme", "composerStyle", "defaultAgentId", "fallbackAgentId", "favoriteModels", "enabledAgents", "customGitHosts",
   "density", "fontSize", "defaultReasoningEffort", "defaultPermissionMode", "defaultEditor", "worktreePrefix", "agentConfigs", "customAgents",
   "themePreset", "accentColor", "fontFamily", "monoFontFamily", "composerFontFamily", "chatWidth", "timestampFormat", "diffLayout",
   "threadTitleInstructions", "idleCompactionMinutes", "sidebarAutoSettleDays", "sidebarProjectSortOrder",
@@ -33,7 +33,7 @@ export function string(value: unknown, name: string, max = 256): string {
   return value;
 }
 
-export function agentId(value: unknown, custom?: readonly CustomAgentDefinition[]): string {
+export function agentId(value: unknown, custom?: readonly { id: string }[]): string {
   const id = string(value, "agent-ID");
   if (!isAgentId(id, custom)) invalid("Ukjent agent-ID.");
   return canonicalAgentId(id);
@@ -98,7 +98,7 @@ function args(value: unknown): string[] {
   return array(value, "oppstartsargumenter", item => literal(item, 8_192));
 }
 
-function runtimeConfig(value: unknown): AgentRuntimeConfig {
+export function runtimeConfig(value: unknown): AgentRuntimeConfig {
   const { displayName, binaryPath, homePath, shadowHomePath, launchArgs, envVars, envSecretKeys, hiddenModels, modelOrder, authMethod, gcpProject, gcpLocation } = fields(value, configFields);
   const models = (items: unknown) => [...new Set(array(items, "modell-ID-er", item => string(item, "modell-ID", 768)))];
   return {
@@ -120,7 +120,7 @@ function runtimeConfig(value: unknown): AgentRuntimeConfig {
 function customAgent(value: unknown): CustomAgentDefinition {
   const { id: inputId, name, command, args: launchArgs, envVars, description } = fields(value, customAgentFields);
   const id = string(inputId, "agent-ID", 128);
-  if (!/^[a-z0-9][a-z0-9._:-]*$/i.test(id) || isAgentId(id) || Object.hasOwn(Object.prototype, id)) {
+  if (!/^[a-z0-9][a-z0-9._:-]*$/i.test(id) || id.startsWith("inst:") || isAgentId(id) || Object.hasOwn(Object.prototype, id)) {
     invalid("Ugyldig eller reservert ID for egendefinert agent.");
   }
   return {
@@ -169,10 +169,14 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
   }
   const custom = record.customAgents === undefined ? undefined : array(record.customAgents, "egendefinerte agenter", customAgent);
   if (custom && new Set(custom.map(({ id }) => id)).size !== custom.length) invalid("Hver egendefinerte agent må ha en unik ID.");
-  const knownAgent = (value: unknown) => agentId(value, custom ?? current.customAgents);
+  const knownAgent = (value: unknown) => agentId(value, [...custom ?? current.customAgents ?? [], ...current.providerInstances ?? []]);
   const rawConfigs = record.agentConfigs === undefined ? undefined : fields(record.agentConfigs);
   const configs = rawConfigs && Object.fromEntries(Object.entries(rawConfigs)
-    .filter(([id]) => id !== "acp:gemini").map(([id, config]) => [knownAgent(id), runtimeConfig(config)]));
+    .filter(([id]) => id !== "acp:gemini").map(([id, value]) => {
+      const config = runtimeConfig(value);
+      checkProviderBinary(id, config.binaryPath);
+      return [knownAgent(id), config];
+    }));
   // Legacy clients cannot round-trip the replacement provider's configuration.
   const primary = current.agentConfigs?.["acp:antigravity"];
   if (configs && rawConfigs && Object.hasOwn(rawConfigs, "acp:gemini") && !configs["acp:antigravity"] && primary) {
@@ -207,6 +211,7 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     ...(favoriteModels !== undefined && { favoriteModels: [...new Set(array(favoriteModels, "favorittmodeller", favorite).filter((key): key is string => key !== undefined))] }),
     ...(hosts !== undefined && { customGitHosts: hosts }),
     ...booleans,
+    ...(record.defaultProjectWorkspaceMode !== undefined && { defaultProjectWorkspaceMode: choice(record.defaultProjectWorkspaceMode, "arbeidsområde", ["local", "worktree"] as const) }),
     density: choice(record.density, "tetthet", ["compact", "comfortable"]),
     fontSize: choice(record.fontSize, "skriftstørrelse", ["sm", "md", "lg"]),
     defaultPermissionMode: choice(record.defaultPermissionMode, "standard tilgangsmodus", ["ask", "auto", "full"]),

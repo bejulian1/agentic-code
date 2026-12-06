@@ -1,3 +1,5 @@
+import { AppError } from "./store-types.ts";
+import type { GitHubPullRequestDetail, GitHubIssueDetail, SidebarDiffStats, WorkspaceDiffStats } from "../../shared/protocol.ts";
 import { execFile } from "node:child_process";
 import { lstatSync } from "node:fs";
 import { mkdir, realpath, writeFile } from "node:fs/promises";
@@ -434,4 +436,114 @@ export async function listGitHubItems(cwd: string, kind: "prs" | "issues", token
 
 export async function canonicalGitRoot(cwd: string) {
   return realpath(await repoRoot(cwd));
+}
+
+export class GitHubRepository {
+  private readonly cwd: string;
+  private readonly repo: string;
+  private readonly env: NodeJS.ProcessEnv;
+
+  constructor(cwd: string, host: NonNullable<GitStatusSummary["gitHost"]>, token?: string) {
+    if (!["github", "github-enterprise"].includes(host.hostId) || !githubRepoArgument(host.remoteWebUrl, host.repo)) {
+      throw new GitInputError("Arbeidsområdet krever et GitHub-repo.");
+    }
+    this.cwd = cwd;
+    this.repo = new URL(host.remoteWebUrl).host + "/" + host.repo;
+    this.env = { ...process.env, GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0",
+      ...(token && { [host.hostId === "github" ? "GH_TOKEN" : "GH_ENTERPRISE_TOKEN"]: token }) };
+  }
+
+  private async command(args: string[]) {
+    try {
+      const { stdout } = await execFileAsync("gh", [...args, "-R", this.repo], {
+        cwd: this.cwd, env: this.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
+      });
+      return stdout;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new AppError(501, "gh_unavailable", "Fant ikke GitHub CLI.");
+      throw new AppError(409, "gh_failed", "GitHub CLI kunne ikke fullføre handlingen.");
+    }
+  }
+
+  private async data(args: string[], fields: string) {
+    const stdout = await this.command([...args, "--json", fields]);
+    try { return JSON.parse(stdout); }
+    catch { throw new AppError(502, "invalid_gh_response", "Ugyldig svar fra GitHub CLI."); }
+  }
+
+  async detail(kind: "pr" | "issue", number: string): Promise<GitHubPullRequestDetail | GitHubIssueDetail> {
+    const common = "number,title,body,state,url,author,comments";
+    const extra = kind === "issue" ? "labels" : "isDraft,headRefName,baseRefName,mergeable,mergeStateStatus,reviewDecision,additions,deletions,changedFiles,statusCheckRollup,files";
+    const result = await this.data([kind, "view", number], common + "," + extra);
+    const base = { number: result.number, title: result.title, body: result.body, state: result.state, url: result.url,
+      author: result.author?.login ?? null, comments: (result.comments ?? []).map((entry: { author?: { login: string }; body: string; createdAt: string }) =>
+        ({ author: entry.author?.login ?? null, body: entry.body, createdAt: entry.createdAt })) };
+    if (kind === "issue") return { ...base, labels: (result.labels ?? []).map((label: { name: string }) => label.name) };
+    return { ...base, isDraft: result.isDraft, headRefName: result.headRefName, baseRefName: result.baseRefName,
+      mergeable: result.mergeable, mergeStateStatus: result.mergeStateStatus, reviewDecision: result.reviewDecision,
+      additions: result.additions, deletions: result.deletions, changedFiles: result.changedFiles,
+      files: (result.files ?? []).map(({ path, additions, deletions }: GitHubPullRequestDetail["files"][number]) => ({ path, additions, deletions })),
+      checks: (result.statusCheckRollup ?? []).map((check: Record<string, string>) => ({
+        name: check.name || check.context, state: check.state || check.conclusion || check.status,
+        status: check.status || check.state || "", conclusion: check.conclusion || "", link: check.detailsUrl || check.targetUrl || "",
+        workflow: check.workflowName || "",
+      })) };
+  }
+
+  async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean) {
+    await this.command(["pr", "merge", number, "--" + method, ...(deleteBranch ? ["--delete-branch"] : [])]);
+    // A repository merge queue may accept the request before the PR actually merges.
+    const { state } = await this.data(["pr", "view", number], "state");
+    return { merged: state === "MERGED", number: Number(number), method };
+  }
+
+  async rerun(number: string) {
+    const { headRefOid } = await this.data(["pr", "view", number], "headRefOid");
+    if (typeof headRefOid !== "string" || !/^[a-f\d]{40,64}$/i.test(headRefOid)) throw new GitInputError("Ugyldig commit-ID fra GitHub.");
+    const runs = await this.data(["run", "list", "--commit", headRefOid, "--status", "failure", "--limit", "100"], "databaseId,headSha,conclusion");
+    const rerunIds: string[] = [];
+    for (const run of runs) {
+      const id = String(run.databaseId);
+      if (!/^[1-9]\d*$/.test(id) || run.headSha !== headRefOid || run.conclusion !== "failure" || rerunIds.includes(id)) continue;
+      await this.command(["run", "rerun", id, "--failed"]);
+      rerunIds.push(id);
+    }
+    return { ok: true, rerunIds };
+  }
+}
+
+export class SidebarStats {
+  private readonly cache = new Map<string, { expires: number; result: Promise<WorkspaceDiffStats> }>();
+  private active = 0;
+  private readonly waiting: Array<() => void> = [];
+
+  private async measure(cwd: string): Promise<WorkspaceDiffStats> {
+    if (this.active >= 4) await new Promise<void>(resolve => this.waiting.push(resolve));
+    else this.active++;
+    try {
+      const output = await git(cwd, ["diff", "--shortstat", "--no-ext-diff", "HEAD", "--"], { timeout: 3000 })
+        .catch(() => git(cwd, ["diff", "--shortstat", "--cached", "--"], { timeout: 3000 }).catch(() => ""));
+      const count = (pattern: RegExp) => Number(pattern.exec(output)?.[1] ?? 0);
+      return { additions: count(/(\d+) insertion/), deletions: count(/(\d+) deletion/), files: count(/(\d+) file/) };
+    } finally {
+      const next = this.waiting.shift();
+      if (next) next();
+      else this.active--;
+    }
+  }
+
+  async batch(workspaces: Map<string, string>): Promise<SidebarDiffStats> {
+    const now = Date.now();
+    for (const [key, entry] of this.cache) if (entry.expires <= now) this.cache.delete(key);
+    return Object.fromEntries(await Promise.all([...workspaces].map(async ([key, cwd]) => {
+      let entry = this.cache.get(cwd);
+      if (!entry) {
+        const value = { expires: Infinity, result: this.measure(cwd) };
+        void value.result.then(() => { value.expires = Date.now() + 5000; });
+        this.cache.set(cwd, value);
+        entry = value;
+      }
+      return [key, await entry.result];
+    })));
+  }
 }

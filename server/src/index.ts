@@ -43,11 +43,12 @@ function sendError(res: ServerResponse, status: number, code: string, message: s
 }
 
 async function readJson(req: IncomingMessage) {
+  const limit = req.method === "PUT" && /^\/api\/projects\/[^/]+\/files\/content(?:\?|$)/.test(req.url ?? "") ? 13 * 1024 ** 2 : 2 * 1024 ** 2;
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 2 * 1024 * 1024) throw new AppError(413, "body_too_large", "Forespørselen inneholder for mye data.");
+    if (size > limit) throw new AppError(413, "body_too_large", "Forespørselen inneholder for mye data.");
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -156,7 +157,7 @@ export function createAppServer(options: ServerOptions | string = {}) {
     }
     hub.broadcastGlobal(event);
   };
-  const auth = new AuthSessions(agents, () => store.getSettings().enabledAgents, agent => hub.broadcastGlobal({ type: "agent.updated", agent }));
+  const auth = new AuthSessions(agents, () => store.getSettings().enabledAgents, agent => hub.broadcastGlobal({ type: "agent.updated", agent }), terminals);
   const creatingWorktrees = new Map<string, number>();
   async function createThread(input: NewThread, project: Project, base?: string) {
     if (runner.isProjectLocked(project.id)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");

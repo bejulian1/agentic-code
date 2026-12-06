@@ -16,6 +16,14 @@ function parseMessage(value: unknown): WsClientMessage {
   if ((message?.type === "terminal.subscribe" || message?.type === "terminal.unsubscribe") && isIdentifier(message.sessionId)) {
     return { type: message.type, sessionId: message.sessionId };
   }
+  if (message && isIdentifier(message.sessionId)) {
+    if (message.type === "terminal.input" && typeof message.data === "string") {
+      return { type: message.type, sessionId: message.sessionId, data: message.data };
+    }
+    if (message.type === "terminal.resize" && typeof message.cols === "number" && typeof message.rows === "number") {
+      return { type: message.type, sessionId: message.sessionId, cols: message.cols, rows: message.rows };
+    }
+  }
   if (message && isIdentifier(threadId)) {
     switch (message.type) {
       case "subscribe":
@@ -36,6 +44,7 @@ function parseMessage(value: unknown): WsClientMessage {
 function allowedOrigin(req: IncomingMessage): boolean {
   if (!["127.0.0.1", "::1", "::ffff:127.0.0.1"].includes(req.socket.remoteAddress ?? "")) return false;
   const origin = req.headers.origin;
+  if (!/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host ?? "")) return false;
   if (origin === undefined) return true;
   try {
     const url = new URL(origin);
@@ -59,7 +68,7 @@ export class WebSocketHub {
       this.subscriptions.set(socket, subscriptions);
       socket.on("close", () => this.subscriptions.delete(socket));
       socket.on("error", () => socket.terminate());
-      socket.on("message", (raw, binary) => {
+      socket.on("message", async (raw, binary) => {
         let threadId: string | undefined;
         try {
           if (binary) throw new AppError(400, "invalid_message", "Send WebSocket-meldinger som JSON-tekst.");
@@ -72,7 +81,12 @@ export class WebSocketHub {
           const message = parseMessage(value);
           if ("sessionId" in message) {
             if (!terminals) throw new AppError(404, "terminal_not_found", "Fant ikke terminaløkten.");
-            if (message.type === "terminal.subscribe") {
+            if (message.type === "terminal.input") {
+              await terminals.input(message.sessionId, message.data);
+            } else if (message.type === "terminal.resize") {
+              const size = await terminals.resize(message.sessionId, message.cols, message.rows);
+              this.send(socket, { type: "terminal.resized", sessionId: message.sessionId, ...size });
+            } else if (message.type === "terminal.subscribe") {
               const replay = terminals.replay(message.sessionId);
               subscriptions.terminals.add(message.sessionId);
               for (const event of replay) this.send(socket, event);
@@ -84,9 +98,10 @@ export class WebSocketHub {
           threadId = message.threadId;
           switch (message.type) {
             case "subscribe":
-              getThread(store, threadId);
+              const thread = getThread(store, threadId);
               this.send(socket, { type: "timeline.snapshot", threadId, items: store.getTimeline(threadId) });
               subscriptions.threads.add(threadId);
+              this.send(socket, { type: "thread.queue.updated", threadId, queue: thread.queuedTurns ?? [] });
               for (const session of terminals?.list(threadId) ?? []) {
                 for (const event of terminals!.replay(session.id)) this.send(socket, event);
               }

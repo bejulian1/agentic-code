@@ -194,3 +194,12 @@ export function splitAgentsByTier<T extends TierCandidate>(
   }
   return { primary, extra };
 }
+
+/** Accepted executable names for a built-in provider. Account actions for native
+ * providers always use their vendor CLI, including when an ACP adapter runs turns. */
+export function providerExecutables(agent: AgentCatalogEntry, nativeOnly = false) {
+  const native = agent.id === "acp:codex" ? "codex" : agent.id === "acp:claude-code" ? "claude" : undefined;
+  if (native && nativeOnly) return [native];
+  return [agent.command, ...agent.fallbackCommands ?? [], ...(native ? [native] : []),
+    ...(agent.id === "acp:antigravity" ? ["antigravity"] : [])];
+}

@@ -6,7 +6,7 @@ import { constants } from "node:os";
 import type { Project, ProjectAction, ProjectActionRunResult, UpdateProject, WsServerEvent } from "../../../shared/protocol.ts";
 import type { AppStore } from "../db.ts";
 import {
-  GitConflictError, GitInputError, GitWorktreeDirtyError, githubRepoArgument, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
+  GitHubRepository, SidebarStats, GitConflictError, GitInputError, GitWorktreeDirtyError, githubRepoArgument, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
   getGitDiff, getGitStatus, gitLog, listGitBranches, listGitHubItems, removeGitWorktree, stageFiles, syncGit, unstageFiles,
 } from "../git.ts";
 import { workspaceFor } from "./workspace.ts";
@@ -171,15 +171,22 @@ async function body(ctx: ProjectsGitContext): Promise<Record<string, unknown>> {
   }
 }
 
+const sidebarStats = new SidebarStats();
+
 export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promise<boolean> {
   const { req, res, url, store, sendJson, sendError, broadcast } = ctx;
+  if (url.pathname === "/api/projects/diff-stats" && req.method === "GET") {
+    sendJson(res, 200, await sidebarStats.batch(store.workspacePaths()));
+    return true;
+  }
+  const detail = /^\/api\/projects\/([^/]+)\/git\/(prs|issues)\/([^/]+)(?:\/(merge|checks\/rerun))?$/.exec(url.pathname);
   const collection = url.pathname === "/api/projects" && (req.method === "GET" || req.method === "POST");
   const resource = /^\/api\/projects\/([^/]+)(?:\/git\/(status|diff|stage|commit|worktree|branches|checkout|discard|sync|log|prs|issues|pr)|\/actions\/([^/]+)\/run)?$/.exec(url.pathname);
   const rawActionId = resource?.[3];
   const operation = resource?.[2] ?? (rawActionId ? "run" : undefined);
   const method = ["status", "diff", "branches", "log", "prs", "issues"].includes(operation ?? "") ? "GET" : "POST";
   const removingWorktree = operation === "worktree" && req.method === "DELETE";
-  if (!collection && (!resource || (operation ? req.method !== method && !removingWorktree : req.method !== "PATCH" && req.method !== "DELETE"))) {
+  if (!detail && !collection && (!resource || (operation ? req.method !== method && !removingWorktree : req.method !== "PATCH" && req.method !== "DELETE"))) {
     return false;
   }
 
@@ -188,6 +195,42 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
     return true;
   };
   try {
+    if (detail) {
+      const [, rawProject, kind, number, action] = detail;
+      if (req.method !== (action ? "POST" : "GET") || (action && kind !== "prs")) return false;
+      if (!/^[1-9]\d{0,9}$/.test(number)) throw new GitInputError("Ugyldig GitHub-nummer.");
+      const project = store.getProject(decodeURIComponent(rawProject));
+      if (!project) return fail(404, "project_not_found", "Fant ikke prosjektet.");
+      const cwd = workspaceFor(store, project, url.searchParams.get("threadId"));
+      const settings = store.getSettings();
+      const { gitHost } = await getGitStatus(cwd, settings.customGitHosts);
+      if (!gitHost) throw new GitInputError("Arbeidsområdet krever et GitHub-repo.");
+      const host = new URL(gitHost.remoteWebUrl).hostname;
+      const repo = new GitHubRepository(cwd, gitHost, store.secrets.get(`git.${host}.token`));
+      if (!action) sendJson(res, 200, await repo.detail(kind === "prs" ? "pr" : "issue", number));
+      else if (action === "checks/rerun") sendJson(res, 200, await repo.rerun(number));
+      else {
+        const hasBody = req.headers["transfer-encoding"] || Number(req.headers["content-length"]) > 0;
+        const { method = settings.mergeMethod ?? "merge", deleteBranch = false } = hasBody ? await body(ctx) : {};
+        if ((method !== "merge" && method !== "squash" && method !== "rebase") || typeof deleteBranch !== "boolean") {
+          throw new GitInputError("Ugyldige valg for fletting.");
+        }
+        const merge = () => repo.merge(number, method, deleteBranch);
+        const result = await (deleteBranch && ctx.withIdleProject ? ctx.withIdleProject(project.id, merge) : merge());
+        if (result.merged && settings.autoSettleOnMerge) {
+          for (const thread of store.listThreads(project.id)) {
+            const review = thread.linkedReview;
+            if (review?.number === result.number && review.instance === gitHost.instance && review.repo.toLowerCase() === gitHost.repo.toLowerCase()) {
+              const updated = store.updateThread(thread.id, { archived: true });
+              if (updated) broadcast({ type: "thread.updated", thread: updated });
+            }
+          }
+        }
+        sendJson(res, result.merged ? 200 : 202, result);
+        broadcast({ type: "git.changed", projectId: project.id });
+      }
+      return true;
+    }
     if (collection) {
       if (req.method === "GET") {
         sendJson(res, 200, store.listProjects());

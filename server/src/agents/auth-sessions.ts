@@ -1,3 +1,4 @@
+import type { Terminals } from "../terminal.ts";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -15,6 +16,7 @@ import { terminateProcess } from "./child-process.ts";
 const lifetimeMs = 10 * 60_000;
 const maxSessions = 32;
 interface Session {
+  antigravity: boolean;
   state: AgentAuthSession;
   close: () => Promise<void>;
   submit?: (code: string) => Promise<boolean>;
@@ -78,6 +80,9 @@ function googleResponse(authUrl: string, code: string, acp: boolean): string {
 }
 
 export class AuthSessions {
+  private readonly terminals?: Terminals;
+  private readonly signingOut = new Set<string>();
+  private readonly opening = new Map<string, Promise<AgentAuthSession>>();
   private readonly sessions = new Map<string, Session>();
   private closing = false;
   private readonly registry: AgentRegistry;
@@ -88,14 +93,25 @@ export class AuthSessions {
     registry: AgentRegistry,
     enabled: () => readonly string[],
     onAgent: (agent: AgentStatus) => void,
+    terminals?: Terminals,
   ) {
     this.registry = registry;
+    this.terminals = terminals;
     this.enabled = enabled;
     this.onAgent = onAgent;
   }
 
   async start(agentId: string): Promise<AgentAuthSession> {
     agentId = canonicalAgentId(agentId);
+    if (this.signingOut.has(agentId)) throw new AppError(409, "auth_busy", "Utlogging pågår.");
+    const pending = this.opening.get(agentId);
+    if (pending) return pending;
+    const start = this.open(agentId).finally(() => this.opening.delete(agentId));
+    this.opening.set(agentId, start);
+    return start;
+  }
+
+  private async open(agentId: string): Promise<AgentAuthSession> {
     const login = await this.registry.loginFor(agentId);
     if (this.closing) throw new AppError(503, "server_stopping", "Serveren avsluttes.");
     const existing = [...this.sessions.values()].find(({ state }) =>
@@ -106,7 +122,7 @@ export class AuthSessions {
       if (!finished) throw new AppError(429, "too_many_auth_sessions", "For mange aktive innlogginger.");
       await this.cancel(finished.state.agentId, finished.state.sessionId);
       // Another start may have launched this provider while the completed helper was being reaped.
-      return this.start(agentId);
+      return this.open(agentId);
     }
     const sessionId = randomUUID();
     let resolveClosed!: () => void;
@@ -118,11 +134,28 @@ export class AuthSessions {
       close: async () => {}, output: "", challenge: new AbortController(),
       timer: setTimeout(() => { void this.remove(session); }, lifetimeMs),
       closed: new Promise(resolve => { resolveClosed = resolve; }),
-      acp: login.antigravityAcp,
+      acp: login.antigravityAcp, antigravity: login.antigravityAcp !== undefined,
     };
     session.timer.unref();
     this.sessions.set(sessionId, session);
-    if (login.antigravityAcp) {
+    if (login.interactive && this.terminals) {
+      try {
+        const terminal = this.terminals.login(login, code => {
+          resolveClosed();
+          this.finish(session, code === 0);
+        });
+        session.state.terminalSessionId = terminal.id;
+        session.state.message = "Fullfør innloggingen i leverandørens terminal.";
+        session.close = () => this.terminals!.remove(terminal.id).catch(error => {
+          if (!(error instanceof AppError && error.code === "terminal_not_found")) throw error;
+        });
+        return this.response(session);
+      } catch (error) {
+        clearTimeout(session.timer);
+        this.sessions.delete(sessionId);
+        throw error;
+      }
+    } else if (login.antigravityAcp) {
       const controller = new AbortController();
       session.close = async () => { controller.abort(); await session.closed; };
       void this.authenticateAcp(session, login, controller.signal).finally(resolveClosed);
@@ -132,7 +165,7 @@ export class AuthSessions {
         return response.status < 400;
       };
     } else {
-      if (agentId === "acp:antigravity" && login.method === "google-code" && login.env) {
+      if (session.antigravity && login.method === "google-code" && login.env) {
         login.env.SSH_CONNECTION ||= "127.0.0.1 0 127.0.0.1 0";
         login.env.SSH_CLIENT ||= "127.0.0.1 0 0";
       }
@@ -164,7 +197,7 @@ export class AuthSessions {
     if (session.state.status !== "awaiting-code" || !session.state.needsCodePaste || !session.submit) {
       throw new AppError(409, "auth_not_awaiting_code", "Innloggingen venter ikke på en kode.");
     }
-    if (session.state.agentId === "acp:antigravity" && session.state.authUrl) {
+    if (session.antigravity && session.state.authUrl) {
       code = googleResponse(session.state.authUrl, code, Boolean(session.acp));
     }
     session.output = "";
@@ -202,8 +235,18 @@ export class AuthSessions {
       .map(session => this.remove(session)));
   }
 
+  async logout(agentId: string) {
+    if (this.signingOut.has(agentId)) throw new AppError(409, "auth_busy", "Utlogging pågår.");
+    this.signingOut.add(agentId);
+    try {
+      await this.opening.get(agentId)?.catch(() => {});
+      await this.cancelAgent(agentId);
+      return await this.registry.logout(agentId);
+    } finally { this.signingOut.delete(agentId); }
+  }
+
   isActive(agentId: string): boolean {
-    return [...this.sessions.values()].some(({ state }) => state.agentId === canonicalAgentId(agentId) &&
+    return this.signingOut.has(agentId) || this.opening.has(canonicalAgentId(agentId)) || [...this.sessions.values()].some(({ state }) => state.agentId === canonicalAgentId(agentId) &&
       (state.status === "pending" || state.status === "awaiting-code"));
   }
 
@@ -253,7 +296,7 @@ export class AuthSessions {
     session.output = (session.output + chunk).slice(-16_384);
     const plain = stripVTControlCharacters(session.output).replace(/\r/g, "\n");
     const visible = session.submittedCode ? plain.replaceAll(session.submittedCode, "") : plain;
-    const antigravity = state.agentId === "acp:antigravity";
+    const antigravity = session.antigravity;
     const url = antigravity ? googleAuthorization(visible, Boolean(session.acp)) : authorizationUrl(visible);
     if (url) state.authUrl = url;
     if (state.method === "chatgpt-oauth") {
@@ -288,9 +331,9 @@ export class AuthSessions {
     delete session.submittedCode;
     session.output = "";
     if (success) session.refresh = (agent ? Promise.resolve(agent) : this.probe(session)).then(status => {
-      if (state.agentId === "acp:antigravity" && !status?.ready) {
+      if ((session.antigravity || state.terminalSessionId) && !status?.ready) {
         state.status = "failed";
-        state.message = status?.error ?? "Antigravity kunne ikke bekrefte tilkoblingen.";
+        state.message = status?.error ?? "Kunne ikke bekrefte tilkoblingen.";
       }
       return status;
     });

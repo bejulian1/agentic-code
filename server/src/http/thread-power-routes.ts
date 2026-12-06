@@ -87,6 +87,7 @@ export async function handleThreadPowerRoute(ctx: Context): Promise<boolean> {
       title: title === undefined ? original.title : string(title, "trådtittel", 512).trim(),
       workspaceMode: workspaceMode ?? (original.worktreePath ? "worktree" : "local"),
       projectId: project.id, parentThreadId: id, agentId: original.agentId, modelId: original.modelId,
+      goalMode: original.goalMode, goalSummary: original.goalSummary,
       permissionMode: original.permissionMode, reasoningEffort: original.reasoningEffort, planMode: original.planMode, tags: original.tags,
     }, project, original.worktreePath ?? undefined);
     try {

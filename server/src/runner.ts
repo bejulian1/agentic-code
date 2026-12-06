@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  AgentStatus, Attachment, ApprovalResponse, PlanStep, Project, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
+  AgentStatus, Attachment, ApprovalResponse, PlanStep, Project, QueuedTurnItem, StartTurnRequest, Thread, TimelineItem, TurnReceipt, WsServerEvent,
 } from "../../shared/protocol.ts";
 import { AcpClient, AcpFailure, classifyAgentError, findSessionConfig, sessionReasoningOptions, type AcpMcpServer } from "./acp-client.ts";
 import { canonicalAgentId, defaultAgentRegistry, type AgentRegistry } from "./agents.ts";
@@ -14,7 +14,7 @@ import { beginCheckpoint, finishCheckpoint, releaseCheckpoint, type StoredCheckp
 import { AppError, asRecord, getProject, getThread, type AppStoreLike, type ThreadPatch } from "./store-types.ts";
 
 type Store = Pick<AppStoreLike, "getThread" | "getProject" | "getSettings" | "updateThread" | "getTimeline" |
-  "upsertTimelineItem" | "recordUsage" | "getUsageSummary" | "getTurnReceipt" | "saveTurnReceipt">;
+  "upsertTimelineItem" | "recordUsage" | "getUsageSummary" | "getTurnReceipt" | "beginTurn">;
 type Decision = ApprovalResponse["decision"];
 type Item<T extends TimelineItem["type"]> = Extract<TimelineItem, { type: T }>;
 type ItemFields<T> = T extends TimelineItem ? Omit<T, "id" | "threadId" | "turnId" | "createdAt"> : never;
@@ -46,6 +46,7 @@ interface Run {
   emittedOutput: boolean;
   compactHistory: boolean;
   completion?: Promise<void>;
+  steerId?: string;
 }
 
 interface PendingApproval {
@@ -103,6 +104,7 @@ export class TurnRunner {
   private readonly agents: NonNullable<TurnRunnerOptions["agents"]>;
   private readonly active = new Map<string, Run>();
   private readonly pendingChildren = new Map<AbortController, string[]>();
+  private readonly lockedWorkspaces = new Map<string, string>();
   private readonly lockedProjects = new Set<string>();
   private readonly pendingApprovals = new Map<string, PendingApproval>();
   private closing = false;
@@ -159,7 +161,10 @@ export class TurnRunner {
       if (path.includes(threadId)) controller.abort(new AppError(409, "delegation_stopped", "Delegeringen ble stoppet."));
     }
     for (const run of this.active.values()) {
-      if (run.thread.id === threadId || run.ancestors.includes(threadId)) run.controller.abort(new AcpFailure("aborted"));
+      if (run.thread.id === threadId || run.ancestors.includes(threadId)) {
+        run.steerId = undefined;
+        run.controller.abort(new AcpFailure("aborted"));
+      }
     }
   }
 
@@ -169,10 +174,22 @@ export class TurnRunner {
     return [...this.active.values()].some(run => canonicalAgentId(run.agentId) === canonicalAgentId(agentId));
   }
 
-  isProjectLocked(projectId: string) { return this.lockedProjects.has(projectId); }
+  isProjectLocked(projectId: string) {
+    return this.lockedProjects.has(projectId) || [...this.lockedWorkspaces.values()].includes(projectId);
+  }
+
+  async withIdleWorkspace<T>(projectId: string, cwd: string, action: () => Promise<T>) {
+    if (this.lockedProjects.has(projectId) || this.lockedWorkspaces.has(cwd) ||
+        [...this.active.values()].some(run => (run.thread.worktreePath ?? run.project.path) === cwd)) {
+      throw new AppError(409, "workspace_busy", "Arbeidsområdet er i bruk.");
+    }
+    this.lockedWorkspaces.set(cwd, projectId);
+    try { return await action(); }
+    finally { this.lockedWorkspaces.delete(cwd); }
+  }
 
   async withIdleProject<T>(projectId: string, action: () => Promise<T>) {
-    if (this.lockedProjects.has(projectId) || [...this.active.values()].some(run => run.project.id === projectId)) {
+    if (this.isProjectLocked(projectId) || [...this.active.values()].some(run => run.project.id === projectId)) {
       throw new AppError(409, "workspace_busy", "Stopp aktive turer før du endrer arbeidsområdet.");
     }
     this.lockedProjects.add(projectId);
@@ -180,8 +197,70 @@ export class TurnRunner {
     finally { this.lockedProjects.delete(projectId); }
   }
 
+  private saveQueue(threadId: string, queue: QueuedTurnItem[]) {
+    this.store.updateThread(threadId, { queuedTurns: queue });
+    this.options.broadcastThread?.(threadId, { type: "thread.queue.updated", threadId, queue });
+  }
+
+  queue(threadId: string) { return getThread(this.store, threadId).queuedTurns ?? []; }
+
+  editQueued(threadId: string, id: string, text?: string) {
+    const items = this.queue(threadId);
+    const item = items.find(item => item.id === id);
+    if (!item) throw new AppError(404, "queue_item_not_found", "Fant ikke meldingen.");
+    const queue = text === undefined ? items.filter(item => item.id !== id)
+      : items.map(item => item.id === id ? { ...item, text } : item);
+    this.saveQueue(threadId, queue);
+    return queue;
+  }
+
+  async promoteQueued(threadId: string, id: string) {
+    const item = this.queue(threadId).find(item => item.id === id);
+    if (!item) throw new AppError(404, "queue_item_not_found", "Fant ikke meldingen.");
+    const run = this.active.get(threadId);
+    if (!run) return this.startTurn(threadId, item);
+    if (run.steerId && run.steerId !== id) throw new AppError(409, "steer_pending", "Tråden bytter melding.");
+    this.cancelTree(threadId);
+    run.steerId = id;
+    await run.completion;
+    const receipt = this.store.getTurnReceipt(threadId, item.requestId);
+    if (!receipt) throw new AppError(409, "steer_paused", "Den nye turen ble satt på pause.");
+    return receipt;
+  }
+
+  async deliver(threadId: string, input: StartTurnRequest) {
+    const receipt = this.store.getTurnReceipt(threadId, input.requestId);
+    if (receipt) return receipt;
+    const items = this.queue(threadId);
+    const existing = items.find(item => item.requestId === input.requestId);
+    if (existing) {
+      if (input.delivery === "steer" || (!this.isRunning(threadId) && input.delivery !== "queue")) return this.promoteQueued(threadId, existing.id);
+      return { queued: existing };
+    }
+    if (!this.isRunning(threadId) || !input.delivery || input.delivery === "send") return this.startTurn(threadId, input);
+    if (input.delivery === "queue" && items.length >= 20) throw new AppError(409, "queue_full", "Køen er full.");
+    if (input.delivery === "steer" && this.active.get(threadId)?.steerId) throw new AppError(409, "steer_pending", "Tråden bytter melding.");
+    this.turnAttachments(threadId, input.attachmentIds);
+    const { delivery: mode, ...message } = input;
+    const id = randomUUID();
+    const queued = { ...message, mode, id, threadId, createdAt: Date.now() };
+    this.saveQueue(threadId, [...items, queued]);
+    return mode === "steer" ? this.promoteQueued(threadId, id) : { queued };
+  }
+
+  private turnAttachments(threadId: string, ids?: string[]) {
+    const attachments = this.options.attachments?.forThread(threadId, ids ?? []) ?? [];
+    if (attachments.reduce((count, attachment) => count + attachment.size, 0) > 32 * 1024 * 1024) {
+      throw new AppError(413, "attachments_too_large", "Vedleggene kan til sammen være opptil 32 MiB per melding.");
+    }
+    return attachments;
+  }
+
   startTurn(threadId: string, input: StartTurnRequest): TurnReceipt {
-    const thread = getThread(this.store, threadId);
+    const stored = getThread(this.store, threadId);
+    const selection = { ...(input.agentId && { agentId: input.agentId }), ...(input.modelId !== undefined && { modelId: input.modelId }),
+      ...(input.reasoningEffort && { reasoningEffort: input.reasoningEffort }) };
+    const thread = { ...stored, ...selection };
     if (typeof input.requestId !== "string" || !input.requestId.trim() || input.requestId.length > 256 ||
         typeof input.text !== "string" || (!input.text.trim() && !input.attachmentIds?.length) || input.text.length > 256_000) {
       throw new AppError(400, "invalid_turn", "Oppgi en forespørsels-ID og en melding.");
@@ -191,11 +270,8 @@ export class TurnRunner {
     if (this.closing) throw new AppError(503, "server_stopping", "Serveren avsluttes.");
     if (this.isRunning(threadId)) throw new AppError(409, "turn_running", "Det pågår allerede en tur i denne tråden.");
     const project = getProject(this.store, thread.projectId);
-    if (this.isProjectLocked(project.id)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");
-    const attachments = this.options.attachments?.forThread(threadId, input.attachmentIds ?? []) ?? [];
-    if (attachments.reduce((count, attachment) => count + attachment.size, 0) > 32 * 1024 * 1024) {
-      throw new AppError(413, "attachments_too_large", "Vedleggene kan til sammen være opptil 32 MiB per melding.");
-    }
+    if (this.lockedProjects.has(project.id) || this.lockedWorkspaces.has(thread.worktreePath ?? project.path)) throw new AppError(409, "workspace_busy", "Arbeidsområdet oppdateres.");
+    const attachments = this.turnAttachments(threadId, input.attachmentIds);
     const receipt = { threadId, requestId: input.requestId, turnId: randomUUID() };
     const interval = (this.store.getSettings().idleCompactionMinutes ?? 0) * 60_000;
     const compactHistory = interval > 0 && Date.now() - thread.updatedAt >= interval;
@@ -204,12 +280,18 @@ export class TurnRunner {
     const run: Run = { ancestors, thread, project, receipt, attachments, compactHistory, agentId: thread.agentId, modelId: thread.modelId, controller: new AbortController(), emittedOutput: false, approvals: new Set() };
     this.active.set(threadId, run);
     try {
-      this.store.saveTurnReceipt(receipt);
-      this.write(this.item(run, { type: "user", text: input.text, ...(attachments.length && { attachmentIds: attachments.map(({ id }) => id) }) }));
+      const message = this.item(run, { type: "user", text: input.text,
+        ...(attachments.length && { attachmentIds: attachments.map(({ id }) => id) }) });
       const title = thread.title === "Ny tråd" || thread.title === "New thread"
         ? this.applyTitleTemplate(cleanTitle(input.text, 64) || "Kodeforespørsel", project.name)
         : thread.title;
-      this.patchThread(threadId, { ...(title !== thread.title && { title }), running: true, awaitingApproval: false, lastStatus: "idle" });
+      const queue = thread.queuedTurns?.filter(item => item.requestId !== input.requestId);
+      const dequeued = queue?.length !== thread.queuedTurns?.length;
+      const updated = this.store.beginTurn(receipt, message, { ...selection, title, running: true,
+        awaitingApproval: false, lastStatus: "idle", ...(dequeued && { queuedTurns: queue }) });
+      this.options.broadcastThread?.(threadId, { type: "timeline.upsert", threadId, item: message });
+      if (dequeued) this.options.broadcastThread?.(threadId, { type: "thread.queue.updated", threadId, queue: queue! });
+      this.options.broadcastGlobal?.({ type: "thread.updated", thread: updated });
     } catch (error) {
       this.active.delete(threadId);
       throw error;
@@ -233,7 +315,7 @@ export class TurnRunner {
   }
 
   async waitForIdle(threadId: string): Promise<void> {
-    await this.active.get(threadId)?.completion;
+    while (this.active.has(threadId)) await this.active.get(threadId)!.completion;
   }
 
   async close(): Promise<void> {
@@ -281,7 +363,7 @@ export class TurnRunner {
       } catch (initial) {
         const settings = this.store.getSettings();
         const fallback = project.fallbackAgentId ?? settings.fallbackAgentId;
-        if (thread.isolation || run.emittedOutput || controller.signal.aborted || !fallback || fallback === agentId || !isRetryable(initial)) throw initial;
+        if (thread.isolation || agentId.startsWith("inst:") || run.emittedOutput || controller.signal.aborted || !fallback || fallback === agentId || !isRetryable(initial)) throw initial;
         const ready = await this.readyAgent(fallback, controller.signal).catch(() => undefined);
         controller.signal.throwIfAborted();
         if (!ready?.ready) throw initial;
@@ -303,13 +385,13 @@ export class TurnRunner {
       this.options.broadcastGlobal?.({ type: "usage.updated", usage: this.store.getUsageSummary() });
     } catch (error) {
       const stopped = controller.signal.aborted || (error instanceof AcpFailure && error.kind === "aborted");
-      if (stopped) this.cancelTree(thread.id);
+      if (stopped && !run.steerId) this.cancelTree(thread.id);
       status = stopped ? "stopped" : "error";
       if (!stopped && !(error instanceof AcpFailure)) this.options.onError?.(error);
       streams.finish(true);
       this.write(this.item(run, {
         type: "notice", level: stopped ? "info" : "error",
-        text: stopped ? "Turen ble stoppet." : error instanceof AcpFailure ? error.message : "Kunne ikke fullføre turen.",
+        text: run.steerId ? "Turen ble styrt av bruker." : stopped ? "Turen ble stoppet." : error instanceof AcpFailure ? error.message : "Kunne ikke fullføre turen.",
       }));
     } finally {
       try {
@@ -329,6 +411,11 @@ export class TurnRunner {
       } finally {
         this.active.delete(thread.id);
         this.options.releaseMcp?.(thread.id);
+      }
+      if (!this.closing && (run.steerId || (status === "done" && !controller.signal.aborted))) {
+        const queue = this.queue(thread.id);
+        const next = run.steerId ? queue.find(item => item.id === run.steerId) : queue[0];
+        if (next) this.startTurn(thread.id, next);
       }
     }
   }
@@ -384,7 +471,7 @@ export class TurnRunner {
       return runNativeTurn(command, run.thread.worktreePath ?? run.project.path, run.thread, modelId,
         this.turnPrompt(run, this.withAttachmentPaths(run, prompt)), run.controller.signal, streams, this.allServers(run.thread));
     }
-    return this.externalTurn(run, agentId === "pi", command, modelId, prompt, streams);
+    return this.externalTurn(run, command.protocol === "pi" || agentId === "pi", command, modelId, prompt, streams);
   }
 
   private async demoTurn(run: Run, modelId: string | null, prompt: string, streams: ItemStreams): Promise<Usage> {
@@ -440,7 +527,8 @@ export class TurnRunner {
       return `${item.type === "user" ? "Bruker" : "Assistent"}: ${text}`;
     }).join("\n").slice(-24_000);
     const instruction = thread.planMode ? "Planmodus er aktiv. Undersøk og forklar uten å gjøre endringer.\n\n" : "";
-    return `${instruction}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
+    const goal = thread.goalMode ? `Målmodus: Arbeid grundig mot målet, kontroller resultatet og oppgi eventuelle hindringer.${thread.goalSummary ? " Mål: " + thread.goalSummary : ""}\n\n` : "";
+    return `${instruction}${goal}${transcript ? `Tidligere samtale:\n${transcript}\n\nNy melding:\n` : ""}${prompt}`;
   }
 
   private withAttachmentPaths(run: Run, prompt: string, attachments = run.attachments) {
