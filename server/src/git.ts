@@ -408,8 +408,8 @@ export async function createPullRequest(cwd: string, input: GitPullRequestInput,
 }
 
 const githubFields = {
-  prs: "number,title,url,state,author,updatedAt,headRefName,isDraft,labels",
-  issues: "number,title,url,state,author,updatedAt,labels",
+  prs: "number,title,url,state,author,createdAt,updatedAt,headRefName,isDraft,labels",
+  issues: "number,title,url,state,author,createdAt,updatedAt,labels",
 } as const;
 
 function githubItems(stdout: string): GitHubItem[] {
@@ -426,6 +426,7 @@ function githubItems(stdout: string): GitHubItem[] {
     return [{
       number: value.number, title: value.title.slice(0, 512), url: url.toString(), state: typeof value.state === "string" ? value.state : "OPEN",
       author: typeof author === "string" ? author : null, updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
+      ...(typeof value.createdAt === "string" && { createdAt: value.createdAt }),
       ...(typeof value.headRefName === "string" && { branch: value.headRefName }), ...(typeof value.isDraft === "boolean" && { isDraft: value.isDraft }),
       labels,
     }];

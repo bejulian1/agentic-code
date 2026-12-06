@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { COMPACT_PROMPT, followUpSend, isInvertedSend, planComposerCommand } from "../src/lib/composer-commands.ts";
 import { emptyPanel, openSurface, sanitizePanel } from "../src/state/right-panel.ts";
 import { closeSsr, loadModule, render } from "./ssr-render.ts";
+import { SNOOZE_INDEFINITE_UNTIL } from "../../shared/protocol.ts";
 
 const source = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
 after(closeSsr);
@@ -94,7 +95,8 @@ test("the thread title menu has T3's entries, submenus and enabled states", asyn
     ["Sti", "Gren", "Trådlenke", "Trådtittel", "Tråd-ID"]);
   assert.deepEqual(flat.find((entry) => entry.id === "snooze-menu")?.submenu, [
     { id: "snooze", label: "Om 1 time", hint: "14:05", at: 3_601_000 },
-    { id: "snooze-settings", label: "Rediger slumrealternativer" },
+    { id: "snooze", label: "På ubestemt tid", at: SNOOZE_INDEFINITE_UNTIL },
+    { id: "snooze-settings", label: "Rediger slumrealternativer", separator: true },
   ]);
   assert.equal(flat.find((entry) => entry.id === "delete")?.danger, true);
 

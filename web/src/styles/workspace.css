@@ -603,6 +603,54 @@ button.t3-details-row:hover, a.t3-details-row:hover { background: var(--hover); 
 }
 .t3-reviews-cta:hover { opacity: 0.9; }
 
+/* Reviews: «Alle» scope, repo context line and the search / Visninger / Filtre / Sorter toolbar. */
+.t3-reviews { container-type: inline-size; }
+.t3-reviews-scope { display: inline-flex; align-items: center; gap: 0.125rem; min-width: 0; padding: 0.125rem; border: 1px solid var(--border); border-radius: 0.5rem; background: var(--hover); }
+.t3-reviews-scope-all { display: inline-flex; align-items: center; gap: 0.3rem; flex: none; height: 1.45rem; padding: 0 0.5rem; border-radius: 0.375rem; font-size: 0.75rem; color: var(--muted); }
+.t3-reviews-scope-all:hover { color: var(--text); }
+.t3-reviews-scope-all[aria-checked="true"], .t3-reviews-scope .t3-reviews-switcher[data-active] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px var(--shadow-near); }
+.t3-reviews-scope .t3-reviews-switcher { height: 1.45rem; padding-left: 0.4rem; }
+.t3-reviews-context { display: flex; align-items: center; gap: 0.4rem; min-width: 0; padding: 0.1rem 0.6rem 0.4rem; font-size: 0.71875rem; color: var(--muted); }
+.t3-reviews:not(.t3-reviews-embedded) .t3-reviews-context { padding-inline: 0.1rem; }
+.t3-reviews-toolbar { display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap; min-width: 0; padding: 0 0.6rem 0.6rem; }
+.t3-reviews:not(.t3-reviews-embedded) .t3-reviews-toolbar { padding-inline: 0; }
+.t3-reviews-search { flex: 1 1 12rem; }
+.t3-reviews-search input { min-width: 0; flex: 1; height: 100%; background: transparent; font-size: 0.78125rem; color: var(--text); outline: none; }
+.t3-reviews-search input::-webkit-search-cancel-button { display: none; }
+.t3-reviews-clear { display: grid; place-items: center; flex: none; width: 1.1rem; height: 1.1rem; border-radius: 999px; color: var(--faint); }
+.t3-reviews-clear:hover { background: var(--hover); color: var(--text); }
+.t3-reviews-dropdown { position: relative; flex: none; }
+.t3-reviews-badge { display: inline-grid; place-items: center; min-width: 1rem; height: 1rem; padding: 0 0.25rem; border-radius: 999px; background: var(--accent); color: var(--on-accent, #fff); font-size: 0.625rem; font-variant-numeric: tabular-nums; }
+.t3-reviews-popover {
+  position: absolute; z-index: 30; top: calc(100% + 0.3rem); right: 0; width: min(17rem, calc(100vw - 1.5rem)); max-height: min(24rem, 70dvh); overflow-y: auto;
+  display: grid; gap: 0.15rem; padding: 0.3rem; border: 1px solid var(--border-strong); border-radius: 0.7rem; background: var(--surface);
+  box-shadow: var(--elev-popover, 0 12px 32px rgb(0 0 0 / 0.28)); font-size: 0.78125rem;
+}
+.t3-reviews-popover-head { padding: 0.3rem 0.5rem 0.2rem; font-size: 0.6875rem; font-weight: 600; color: var(--faint); }
+.t3-reviews-option { display: flex; align-items: center; gap: 0.5rem; width: 100%; padding: 0.35rem 0.5rem; border-radius: 0.4rem; text-align: left; color: var(--text); }
+.t3-reviews-option:hover, .t3-reviews-option:focus-visible { background: var(--hover); outline: none; }
+.t3-reviews-fieldset { display: grid; gap: 0.35rem; min-width: 0; margin: 0; padding: 0.35rem 0.45rem; border: 0; }
+.t3-reviews-fieldset legend { padding: 0 0 0.3rem; font-size: 0.6875rem; font-weight: 600; color: var(--faint); }
+.t3-reviews-fieldset .t3-segmented { flex-wrap: wrap; }
+.t3-reviews-chips { display: flex; flex-wrap: wrap; gap: 0.25rem; }
+.t3-reviews-chips .t3-tag-filter[aria-checked="true"] { background: var(--selected); color: var(--accent-fg); border-color: transparent; }
+.t3-reviews-toggle { display: flex; align-items: center; gap: 0.45rem; padding: 0.35rem 0.45rem; color: var(--text); }
+.t3-reviews-popover-foot { display: flex; justify-content: flex-end; padding: 0.3rem 0.3rem 0.1rem; border-top: 1px solid var(--border); }
+.t3-reviews-sort { position: relative; display: inline-flex; align-items: center; gap: 0.3rem; flex: none; height: 1.75rem; padding: 0 0.4rem 0 0.6rem; border: 1px solid var(--border); border-radius: 0.5rem; background: var(--surface); font-size: 0.75rem; }
+.t3-reviews-sort:hover { border-color: var(--border-strong); }
+.t3-reviews-sort select { appearance: none; max-width: 9.5rem; padding-right: 1rem; border: 0; background: transparent; color: var(--text); font: inherit; font-weight: 500; cursor: pointer; text-overflow: ellipsis; }
+.t3-reviews-sort svg { position: absolute; right: 0.4rem; pointer-events: none; color: var(--faint); }
+.t3-review-repo { display: inline-flex; align-items: center; gap: 0.25rem; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; color: var(--text); }
+.t3-review-meta > * { min-width: 0; }
+.t3-review-meta button.t3-pill:hover { color: var(--text); }
+/* Narrow (the right panel): icon-only buttons, the search on its own line, nothing wider than the panel. */
+@container (width < 30rem) {
+  .t3-reviews-btn-label { display: none; }
+  .t3-reviews-search { flex-basis: 100%; }
+  .t3-reviews-sort select { max-width: 7.5rem; }
+  .t3-reviews-scope .t3-reviews-switcher select { max-width: 7rem; }
+}
+
 /* Composer follow-up queue (PR #4 turn queue and steer). */
 .t3-queue { display: grid; gap: 0.25rem; margin-bottom: 0.4rem; }
 .t3-queue-item {

@@ -1,6 +1,7 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
-import type { Thread } from "../../../shared/protocol.ts";
+import { SNOOZE_INDEFINITE_UNTIL, type Thread } from "../../../shared/protocol.ts";
+import { submenuPosition } from "../lib/menu-position.ts";
 import "./thread-title-menu.css";
 
 export type TitleMenuAction =
@@ -16,6 +17,8 @@ export interface TitleMenuEntry {
   danger?: boolean;
   /** Snooze time for `snooze` entries. */
   at?: number;
+  /** Draws a hairline above the entry (inside submenus). */
+  separator?: boolean;
   submenu?: TitleMenuEntry[];
 }
 
@@ -45,7 +48,8 @@ export function threadTitleMenu(thread: Pick<Thread, "pinned" | "archived" | "sn
   const snooze: TitleMenuEntry[] = [
     ...(snoozed ? [{ id: "unsnooze" as const, label: "Fjern slumring" }] : []),
     ...context.snoozeOptions.map((option) => ({ id: "snooze" as const, label: option.label, hint: option.time, at: option.at })),
-    ...(context.canOpenSnoozeSettings ? [{ id: "snooze-settings" as const, label: "Rediger slumrealternativer" }] : []),
+    { id: "snooze", label: "På ubestemt tid", at: SNOOZE_INDEFINITE_UNTIL },
+    ...(context.canOpenSnoozeSettings ? [{ id: "snooze-settings" as const, label: "Rediger slumrealternativer", separator: true }] : []),
   ];
   return [
     [
@@ -100,21 +104,7 @@ export function TitleRenameField({ title, onDone }: { title: string; onDone: (ti
     }} />;
 }
 
-type Box = { left: number; top: number; right: number; bottom: number };
-
-/**
- * Where a submenu goes, in viewport coordinates: right of its trigger row, flipped to the left when it would leave
- * the window, and clamped so it always stays fully visible (never under the edge or a scrollbar).
- */
-export function submenuPosition(anchor: Box, size: { width: number; height: number }, viewport: { width: number; height: number }, gap = 4, margin = 8) {
-  const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, Math.max(min, max)));
-  let left = anchor.right + gap;
-  if (left + size.width > viewport.width - margin) left = anchor.left - gap - size.width;
-  return {
-    left: Math.round(clamp(left, margin, viewport.width - margin - size.width)),
-    top: Math.round(clamp(anchor.top - 4, margin, viewport.height - margin - size.height)),
-  };
-}
+export { submenuPosition };
 
 /**
  * The clickable thread title in the top bar with T3's dropdown: groups separated by hairlines, «Slumre ▸» and
@@ -226,7 +216,10 @@ export function ThreadTitleMenu({ title, groups, onSelect }: {
       </div>
       {openSub?.submenu && <div ref={subList} role="menu" aria-label={openSub.label} data-submenu={openSub.id} className="t3-title-menu t3-title-submenu"
         style={subPlace ? { left: subPlace.left, top: subPlace.top } : { visibility: "hidden" }}>
-        {openSub.submenu.map((child, at) => item(child, `${child.id}-${at}`, true))}
+        {openSub.submenu.map((child, at) => [
+          child.separator && at > 0 ? <div key={`sep-${at}`} role="separator" className="t3-title-separator" /> : null,
+          item(child, `${child.id}-${at}`, true),
+        ])}
       </div>}
     </div>}
   </div>;

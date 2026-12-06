@@ -2,7 +2,9 @@
  * Pure helpers for the T3-style project-grouped sidebar and its thread hover card. Free of React and the DOM so
  * `node --experimental-strip-types --test` can import them directly.
  */
-import type { AgentStatus, LinkedReview, Project, Thread, WorkspaceDiffStats } from "../../../shared/protocol.ts";
+import {
+  isIndefiniteSnooze, SNOOZE_INDEFINITE_UNTIL, type AgentStatus, type LinkedReview, type Project, type Thread, type WorkspaceDiffStats,
+} from "../../../shared/protocol.ts";
 import {
   DEFAULT_SIDEBAR_ROW, readAppearanceExtra, SIDEBAR_ROW_ITEMS, type SidebarRowItemId, type SidebarRowLayout,
 } from "../components/settings/appearance-v2-model.ts";
@@ -211,4 +213,112 @@ export function threadCopyTargets(
     title: (thread.title || "").trim() || "Ny tråd",
     id: thread.id,
   };
+}
+
+export type ThreadMenuAction =
+  | "new-on-branch" | "pin" | "settle" | "restore" | "snooze-menu" | "unsnooze" | "snooze" | "snooze-custom" | "snooze-settings"
+  | "rename" | "regenerate" | "mark-unread" | "move-menu" | "move" | "filter-project"
+  | "copy-menu" | "copy-path" | "copy-branch" | "copy-thread" | "copy-title" | "copy-id"
+  | "project-settings" | "archive" | "delete";
+
+/** One row of the sidebar's right-click menu, as data. `submenu` makes it a «▸» flyout. */
+export interface ThreadMenuEntry {
+  id: ThreadMenuAction;
+  label: string;
+  /** Right-aligned detail such as the snooze time («15:00»). */
+  hint?: string;
+  disabled?: boolean;
+  /** Why the entry is disabled, shown as a tooltip. */
+  reason?: string;
+  danger?: boolean;
+  /** Snooze time for `snooze` entries. */
+  at?: number;
+  /** Target project for `move` entries. */
+  projectId?: string;
+  /** Draws a hairline above the entry inside a submenu. */
+  separator?: boolean;
+  submenu?: ThreadMenuEntry[];
+}
+
+export interface ThreadMenuContext {
+  now: number;
+  /** The thread's project, when it still exists. */
+  project?: Pick<Project, "id" | "name"> | null;
+  /** Active (non-archived) projects the thread could move to. */
+  projects: readonly Pick<Project, "id" | "name">[];
+  /** Effective branch (live Git status for the open thread). */
+  branch: string | null;
+  path: string | null;
+  /** Snooze presets resolved to real times («I kveld» · «18:00»). */
+  snoozeOptions: readonly { label: string; time: string; at: number }[];
+  canDelete: boolean;
+  canRegenerate: boolean;
+  canOpenSnoozeSettings: boolean;
+}
+
+/** The «Slumre ▸» flyout: unsnooze, presets, «På ubestemt tid», then «Velg tidspunkt …» and the settings link. */
+export function snoozeMenuEntries(thread: Pick<Thread, "snoozedUntil">, context: Pick<ThreadMenuContext, "now" | "snoozeOptions" | "canOpenSnoozeSettings">): ThreadMenuEntry[] {
+  const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > context.now;
+  return [
+    ...(snoozed ? [{ id: "unsnooze" as const, label: "Fjern slumring" }] : []),
+    ...context.snoozeOptions.map((option) => ({ id: "snooze" as const, label: option.label, hint: option.time, at: option.at })),
+    ...(isIndefiniteSnooze(thread.snoozedUntil) ? [] : [{ id: "snooze" as const, label: "På ubestemt tid", at: SNOOZE_INDEFINITE_UNTIL }]),
+    { id: "snooze-custom", label: "Velg tidspunkt …", separator: true },
+    ...(context.canOpenSnoozeSettings ? [{ id: "snooze-settings" as const, label: "Rediger slumrealternativer" }] : []),
+  ];
+}
+
+/** Why a thread cannot move to another project right now, or null when it can. Mirrors the server's 409s. */
+export function threadMoveBlocker(thread: Pick<Thread, "running" | "awaitingApproval" | "worktreePath" | "parentThreadId">): string | null {
+  if (thread.running || thread.awaitingApproval) return "Stopp den aktive turen før du flytter tråden.";
+  if (thread.worktreePath) return "Tråder i et eget arbeidstre hører til Git-repoet i prosjektet sitt og kan ikke flyttes.";
+  if (thread.parentThreadId) return "Undertråder følger den overordnede tråden.";
+  return null;
+}
+
+/**
+ * T3's right-click thread menu as data, in four groups: new thread, pin, settle and «Slumre ▸»; rename, regenerate
+ * title, mark unread, «Flytt til prosjekt ▸» and the project filter; «Kopier ▸» and project settings; archive and delete.
+ */
+export function threadContextMenu(
+  thread: Pick<Thread, "id" | "projectId" | "pinned" | "archived" | "unread" | "snoozedUntil" | "running" | "awaitingApproval" | "worktreePath" | "branch" | "parentThreadId">,
+  context: ThreadMenuContext,
+): ThreadMenuEntry[][] {
+  const working = thread.running || thread.awaitingApproval;
+  const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > context.now;
+  const onBranch = thread.branch && !thread.worktreePath ? thread.branch : null;
+  const targets = context.projects.filter(({ id }) => id !== thread.projectId);
+  const blocker = threadMoveBlocker(thread) ?? (targets.length ? null : "Ingen andre aktive prosjekter.");
+  const project = context.project;
+  return [
+    [
+      { id: "new-on-branch", label: onBranch ? `Ny tråd på ${onBranch}` : `Ny tråd i ${project?.name ?? "prosjektet"}` },
+      { id: "pin", label: thread.pinned ? "Løsne tråd" : "Fest tråd" },
+      thread.archived ? { id: "restore", label: "Flytt tilbake til innboks" } : { id: "settle", label: "Fullfør tråd", disabled: working },
+      { id: "snooze-menu", label: "Slumre", disabled: !snoozed && (thread.archived || working),
+        submenu: snoozeMenuEntries(thread, context) },
+    ],
+    [
+      { id: "rename", label: "Gi nytt navn" },
+      { id: "regenerate", label: "Generer tittel på nytt", disabled: !context.canRegenerate || working },
+      ...(thread.unread ? [] : [{ id: "mark-unread" as const, label: "Merk som ulest" }]),
+      { id: "move-menu", label: "Flytt til prosjekt", disabled: !!blocker, ...(blocker && { reason: blocker }),
+        submenu: targets.map((target) => ({ id: "move" as const, label: target.name, projectId: target.id })) },
+      ...(project ? [{ id: "filter-project" as const, label: `Filtrer på ${project.name}` }] : []),
+    ],
+    [
+      { id: "copy-menu", label: "Kopier", submenu: [
+        { id: "copy-path", label: "Sti", disabled: !context.path },
+        { id: "copy-branch", label: "Gren", disabled: !context.branch },
+        { id: "copy-thread", label: "Trådlenke" },
+        { id: "copy-title", label: "Trådtittel" },
+        { id: "copy-id", label: "Tråd-ID" },
+      ] },
+      ...(project ? [{ id: "project-settings" as const, label: "Prosjektinnstillinger" }] : []),
+    ],
+    [
+      ...(thread.archived ? [] : [{ id: "archive" as const, label: "Arkiver tråd", disabled: working }]),
+      ...(context.canDelete ? [{ id: "delete" as const, label: "Slett", danger: true, disabled: working }] : []),
+    ],
+  ];
 }

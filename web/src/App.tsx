@@ -99,6 +99,8 @@ export function App() {
   const settingsProject = overlay?.kind === "project" ? projects.find(p => p.id === overlay.id) : null;
   const targetThread = overlay?.kind === "delete" || overlay?.kind === "review" ? threads.find(t => t.id === overlay.id) : null;
   const notify = (message: string) => setToast({ message });
+  /** «Generer tittel på nytt» from the top-bar title menu and the sidebar thread menu. */
+  const regenerateTitle = async (t: { id: string }) => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); };
   useCompletionNotifier(threads, store.threadId, store.preferences.notifyOnComplete);
   useEffect(() => {
     if (!settings.screenReaderWindowTitle || !thread) return;
@@ -507,14 +509,14 @@ export function App() {
       onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })}
       usageOpen={usage} onOpenReviews={openReviews} reviewsOpen={reviews}
       history={{ canBack: canTravel(history, -1, threadExists), canForward: canTravel(history, 1, threadExists), back: () => go(-1), forward: () => go(1) }}
-      onDeleteThread={t => show({ kind: "delete", id: t.id })} notify={notify} />
+      onDeleteThread={t => show({ kind: "delete", id: t.id })} notify={notify} onRegenerateTitle={regenerateTitle} />
     <div className="flex min-w-0 flex-1 flex-col">
       <TopBar sidebarOpen={sidebarOpen} usageOpen={usage} onToggleSidebar={() => narrow ? setDrawer(!drawer) : setDesktopSidebar(!desktopSidebar)}
         gitPanelOpen={panelOpen} onToggleGitPanel={() => panelOpen ? closePanel() : panel.setOpen(true)}
         detailsOpen={detailsOpen} onToggleDetails={() => setDetailsOpen(!detailsOpen)} liveChildren={liveChildren}
         onRunProjectAction={runProjectAction} runningActionId={runningActionId}
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
-        onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
+        onRegenerateTitle={regenerateTitle}
         onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined}
         onOpenSnoozeSettings={() => show({ kind: "settings", section: "threads" })}
         bottomTerminalOpen={bottomTerminal && !!project} onToggleBottomTerminal={() => toggleBottomTerminal()} notify={notify}

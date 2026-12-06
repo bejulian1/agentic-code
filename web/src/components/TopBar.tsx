@@ -8,7 +8,7 @@ import {
   ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelBottom, PanelLeft, PanelRight, PanelTopOpen,
   Pin, Play, Plus, Settings, Sparkles, SquarePen, Sun, Trash2,
 } from "lucide-react";
-import type { ThemeMode, Thread } from "../../../shared/protocol.ts";
+import { isIndefiniteSnooze, type ThemeMode, type Thread } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
 
@@ -148,7 +148,8 @@ export function TopBar({
       case "new-on-branch": return onNewThreadOnBranch ? onNewThreadOnBranch(thread, branch) : onNewThread?.();
       case "pin": return act(() => updateThread(thread.id, { pinned: !thread.pinned }));
       case "settle": return act(() => updateThread(thread.id, { archived: true, unread: false }).then(() => notify?.("Tråden er fullført")));
-      case "snooze": return act(() => updateThread(thread.id, { snoozedUntil: entry.at ?? null }).then(() => notify?.(`Slumret til ${entry.hint ?? ""}`.trim())));
+      case "snooze": return act(() => updateThread(thread.id, { snoozedUntil: entry.at ?? null })
+        .then(() => notify?.(isIndefiniteSnooze(entry.at) ? "Slumret på ubestemt tid" : `Slumret til ${entry.hint ?? ""}`.trim())));
       case "unsnooze": return act(() => updateThread(thread.id, { snoozedUntil: null }));
       case "snooze-settings": return onOpenSnoozeSettings?.();
       case "rename": return setRenaming(true);

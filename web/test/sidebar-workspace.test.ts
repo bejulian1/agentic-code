@@ -172,10 +172,6 @@ test("threadCopyTargets and Sidebar right-click menu expose path, branch, thread
   assert.equal(threadDeepLink("a/b", "http://localhost:4321/"), "http://localhost:4321/?thread=a%2Fb");
 
   const sidebar = source("../src/components/Sidebar.tsx");
-  for (const label of [
-    "Kopier sti", "Kopier gren", "Kopier trådlenke", "Kopier trådtittel", "Kopier tråd-ID",
-    "Slumre · Velg tidspunkt …", "Rediger slumrealternativer",
-  ]) {
-    assert.ok(sidebar.includes(label), `Sidebar mangler kontekstmenyvalg: ${label}`);
-  }
+  assert.match(sidebar, /threadContextMenu\(thread, context\)/);
+  assert.match(sidebar, /snoozeMenuEntries\(thread, context\)/);
 });

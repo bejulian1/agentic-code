@@ -1,19 +1,21 @@
 import { shortcutHint } from "../lib/keybindings.ts";
 import { legacyOverridesV2 } from "./settings/keybindings-v2-model.ts";
-import { buildSnoozeMenu, normalizeSnoozeRules } from "./settings/threads-settings-model.ts";
+import { buildSnoozeMenu, normalizeSnoozeRules, SNOOZE_INDEFINITE_LABEL } from "./settings/threads-settings-model.ts";
+import { submenuPosition } from "../lib/menu-position.ts";
 import type { SettingsSectionId } from "../lib/settings-compat.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
   type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
 import {
-  AlarmClock, AlarmClockOff, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
-  CircleCheck, CircleDot, Clock3, Copy, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, Hash, Layers, Link2, ListTree, Monitor, Pencil, Pin, PinOff,
-  Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquarePen, SquareTerminal, Target, Trash2, X,
+  AlarmClock, AlarmClockOff, Archive, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
+  CircleCheck, CircleDot, Clock3, Copy, Ellipsis, Filter, Folder, FolderGit2, FolderInput, FolderPlus, GitBranch, GitPullRequest, Hash, Layers, Link2, ListTree, Monitor, Moon, Pencil, Pin, PinOff,
+  Plus, RefreshCw, Search, Settings, SlidersHorizontal, Sparkles, SquarePen, SquareTerminal, Target, Trash2, X,
 } from "lucide-react";
-import type { AgentStatus, Project, Thread, WorkspaceDiffStats } from "../../../shared/protocol.ts";
+import { isIndefiniteSnooze, type AgentStatus, type Project, type Thread, type WorkspaceDiffStats } from "../../../shared/protocol.ts";
 import {
-  childCounts, formatDiffDelta, machineLabel, rowItems, showMoreLabel, sidebarRowLayout, threadCopyTargets, visibleProjectThreads,
+  childCounts, formatDiffDelta, machineLabel, rowItems, showMoreLabel, sidebarRowLayout, snoozeMenuEntries, threadContextMenu, threadCopyTargets,
+  visibleProjectThreads, type ThreadMenuAction, type ThreadMenuEntry,
 } from "../lib/sidebar-model.ts";
 import { DEFAULT_SIDEBAR_ROW, type SidebarRowItemId, type SidebarRowLayout } from "./settings/appearance-v2-model.ts";
 import { resolveLabs } from "./settings/MaintenanceLabsSettingsV2.tsx";
@@ -421,15 +423,40 @@ export function SettledRow({ thread, project, selected, now, onSelect, onRestore
 
 export interface ThreadMenuItem {
   label: string;
-  icon: ReactNode;
-  onSelect: () => void;
+  icon?: ReactNode;
+  onSelect?: () => void;
   danger?: boolean;
   disabled?: boolean;
+  /** Right-aligned detail, e.g. the snooze time. */
+  hint?: string;
+  /** Tooltip, e.g. why the entry is disabled. */
+  title?: string;
+  /** Hairline above the entry inside a flyout. */
+  separator?: boolean;
+  /** Makes the entry a «▸» flyout: hover, → or Enter opens it; ← or Escape closes it. */
+  submenu?: readonly ThreadMenuItem[];
+}
+
+const contextItem = "flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left hover:bg-hover focus:bg-hover focus:outline-none disabled:opacity-40 aria-expanded:bg-hover";
+const contextFrame = "fixed z-50 max-h-[calc(100dvh-1rem)] overflow-y-auto rounded-xl border border-border-strong bg-surface p-1 text-[0.8125rem] shadow-popover";
+
+/** Arrow keys, Home and End over the enabled items of one menu list. Returns whether the key was handled. */
+function roveFocus(event: ReactKeyboardEvent<HTMLElement>) {
+  const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
+  const index = items.indexOf(document.activeElement as HTMLButtonElement);
+  const move = (next: number) => { event.preventDefault(); items.at(next % items.length)?.focus(); };
+  if (event.key === "ArrowDown") move(index + 1);
+  else if (event.key === "ArrowUp") move(index - 1);
+  else if (event.key === "Home") move(0);
+  else if (event.key === "End") move(items.length - 1);
+  else return false;
+  return true;
 }
 
 /**
- * Right-click and «…» menu for a thread: groups separated by hairlines, kept inside the viewport.
- * Escape, Tab, a click outside, scrolling the list or resizing the window closes it.
+ * Right-click and «…» menu for a thread: groups separated by hairlines, kept inside the viewport, with T3's «▸»
+ * flyouts («Slumre», «Flytt til prosjekt», «Kopier») placed beside their row by `submenuPosition` (flipped and
+ * clamped, never clipped by the scrolling list). Escape, Tab, a click outside, scrolling the page or resizing closes it.
  */
 export function ThreadContextMenu({ label, point, trigger, groups, onClose }: {
   label: string;
@@ -440,7 +467,11 @@ export function ThreadContextMenu({ label, point, trigger, groups, onClose }: {
   onClose: (restoreFocus: boolean) => void;
 }) {
   const menu = useRef<HTMLDivElement>(null);
+  const sub = useRef<HTMLDivElement>(null);
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null);
+  const [flyout, setFlyout] = useState<{ label: string; anchor: HTMLElement; focus: boolean } | null>(null);
+  const [subPlace, setSubPlace] = useState<{ left: number; top: number } | null>(null);
+  const openItem = flyout ? groups.flat().find((item) => item.label === flyout.label && item.submenu && !item.disabled) : undefined;
 
   useLayoutEffect(() => {
     const element = menu.current;
@@ -451,12 +482,21 @@ export function ThreadContextMenu({ label, point, trigger, groups, onClose }: {
       left: Math.max(margin, Math.min(point.x, window.innerWidth - width - margin)),
       top: Math.max(margin, Math.min(point.y, window.innerHeight - height - margin)),
     });
+    setFlyout(null);
     // Not visibility:hidden while measuring: hidden elements cannot take focus.
     element.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
   }, [point]);
 
+  useLayoutEffect(() => {
+    const list = sub.current;
+    if (!flyout || !list) { setSubPlace(null); return; }
+    setSubPlace(submenuPosition(flyout.anchor.getBoundingClientRect(), { width: list.offsetWidth, height: list.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight }));
+    if (flyout.focus) list.querySelector<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')?.focus({ preventScroll: true });
+  }, [flyout, position, !!openItem]);
+
   useEffect(() => {
-    const inside = (event: Event) => event.target instanceof Node && !!menu.current?.contains(event.target);
+    const inside = (event: Event) => event.target instanceof Node && (!!menu.current?.contains(event.target) || !!sub.current?.contains(event.target));
     const pointer = (event: PointerEvent) => {
       const toggles = trigger?.hasAttribute("aria-haspopup") && event.target instanceof Node && trigger.contains(event.target);
       if (!inside(event) && !toggles) onClose(false);
@@ -475,37 +515,75 @@ export function ThreadContextMenu({ label, point, trigger, groups, onClose }: {
     };
   }, [onClose, trigger]);
 
+  function choose(item: ThreadMenuItem, element: HTMLElement) {
+    if (item.disabled) return;
+    if (item.submenu) { setFlyout({ label: item.label, anchor: element, focus: true }); return; }
+    onClose(false);
+    item.onSelect?.();
+  }
+
+  function closeFlyout() {
+    const anchor = flyout?.anchor;
+    setFlyout(null);
+    if (anchor?.isConnected) anchor.focus({ preventScroll: true });
+  }
+
   function keyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
-    const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)')];
-    const index = items.indexOf(document.activeElement as HTMLButtonElement);
-    const move = (next: number) => { event.preventDefault(); items.at(next % items.length)?.focus(); };
-    if (event.key === "ArrowDown") move(index + 1);
-    else if (event.key === "ArrowUp") move(index - 1);
-    else if (event.key === "Home") move(0);
-    else if (event.key === "End") move(items.length - 1);
-    else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(true); }
+    if (roveFocus(event)) return;
+    if (event.key === "ArrowRight") {
+      const active = document.activeElement as HTMLElement | null;
+      const item = groups.flat().find((entry) => entry.label === active?.dataset.label);
+      if (active && item?.submenu && !item.disabled) { event.preventDefault(); setFlyout({ label: item.label, anchor: active, focus: true }); }
+    } else if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onClose(true); }
     else if (event.key === "Tab") { event.preventDefault(); onClose(true); }
   }
 
-  return (
+  function subKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    event.stopPropagation();
+    if (roveFocus(event)) return;
+    if (event.key === "ArrowLeft" || event.key === "Escape") { event.preventDefault(); closeFlyout(); }
+    else if (event.key === "Tab") { event.preventDefault(); onClose(true); }
+  }
+
+  const row = (item: ThreadMenuItem, nested: boolean) => (
+    <button key={item.label} type="button" role="menuitem" disabled={item.disabled} title={item.title} data-label={item.label}
+      aria-haspopup={item.submenu ? "menu" : undefined} aria-expanded={item.submenu ? openItem?.label === item.label : undefined}
+      onPointerEnter={nested ? undefined : (event) => {
+        const anchor = event.currentTarget;
+        if (item.submenu && !item.disabled) setFlyout((current) => current?.anchor === anchor ? current : { label: item.label, anchor, focus: false });
+        else setFlyout(null);
+      }}
+      onClick={(event) => choose(item, event.currentTarget)}
+      className={`${contextItem} ${item.danger ? "text-danger" : "text-foreground"}`}>
+      {!nested && <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted">{item.icon}</span>}
+      {nested && item.icon && <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted">{item.icon}</span>}
+      <span className="min-w-0 flex-1 truncate">{item.label}</span>
+      {item.hint && <span className="shrink-0 text-[0.6875rem] tabular-nums text-faint">{item.hint}</span>}
+      {item.submenu && <ChevronRight size={13} aria-hidden="true" className="shrink-0 text-faint" />}
+    </button>
+  );
+
+  return <>
     <div ref={menu} role="menu" aria-label={label} data-overflow="" tabIndex={-1} onKeyDown={keyDown}
-      onContextMenu={(event) => event.preventDefault()}
+      onContextMenu={(event) => event.preventDefault()} onScroll={() => setFlyout(null)}
       style={{ left: position?.left ?? point.x, top: position?.top ?? point.y, opacity: position ? undefined : 0 }}
-      className="fixed z-50 max-h-[calc(100dvh-1rem)] w-max min-w-56 max-w-[min(22rem,calc(100vw-1rem))] overflow-y-auto rounded-xl border border-border-strong bg-surface p-1 text-[0.8125rem] shadow-popover">
+      className={`${contextFrame} w-max min-w-56 max-w-[min(22rem,calc(100vw-1rem))]`}>
       {groups.filter((group) => group.length).map((group, index) => (
         <div key={index} role="group" className={index ? "mt-1 border-t border-border pt-1" : ""}>
-          {group.map((item) => (
-            <button key={item.label} type="button" role="menuitem" disabled={item.disabled}
-              onClick={() => { onClose(false); item.onSelect(); }}
-              className={`flex w-full items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left hover:bg-hover focus:bg-hover focus:outline-none disabled:opacity-40 ${item.danger ? "text-danger" : "text-foreground"}`}>
-              <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted">{item.icon}</span>
-              <span className="min-w-0 flex-1 truncate">{item.label}</span>
-            </button>
-          ))}
+          {group.map((item) => row(item, false))}
         </div>
       ))}
     </div>
-  );
+    {openItem?.submenu && <div ref={sub} role="menu" aria-label={openItem.label} data-overflow="" data-submenu="" tabIndex={-1} onKeyDown={subKeyDown}
+      onContextMenu={(event) => event.preventDefault()}
+      style={subPlace ? { left: subPlace.left, top: subPlace.top } : { left: 0, top: 0, opacity: 0 }}
+      className={`${contextFrame} w-max min-w-48 max-w-[min(20rem,calc(100vw-1rem))]`}>
+      {openItem.submenu.length ? openItem.submenu.map((item, index) => [
+        item.separator && index > 0 ? <div key={`sep-${index}`} role="separator" className="my-1 border-t border-border" /> : null,
+        row(item, true),
+      ]) : <p className="px-2.5 py-1.5 text-faint">Ingen valg</p>}
+    </div>}
+  </>;
 }
 
 /** 08:00 tomorrow in local time. */
@@ -555,6 +633,8 @@ export interface SidebarProps {
   history?: { canBack: boolean; canForward: boolean; back: () => void; forward: () => void };
   /** Short toast notice for clipboard copy and snooze feedback. */
   notify?: (message: string) => void;
+  /** «Generer tittel på nytt» from the thread menu (same as the top bar). */
+  onRegenerateTitle?: (thread: Thread) => Promise<unknown>;
 }
 
 /** Remembers when each thread started working, so «Jobber 18s» counts from the start of the turn. */
@@ -571,6 +651,7 @@ function useWorkingSince(threads: readonly Thread[]) {
 
 /** «i morgen 08:00», «tor. 14:30» or «14:30» for when a snoozed thread wakes up. */
 export function formatWake(at: number, now = Date.now()) {
+  if (isIndefiniteSnooze(at)) return SNOOZE_INDEFINITE_LABEL;
   const date = new Date(at);
   const time = date.toLocaleTimeString("nb-NO", { hour: "2-digit", minute: "2-digit" });
   const day = new Date(now);
@@ -591,6 +672,7 @@ function localInputValue(at: number) {
 export function Sidebar({
   open, onClose, onAddProject, onNavigate, onOpenSettings, onOpenSetup, onOpenUsage, onOpenProjectSettings,
   onOpenCommandPalette, onToggleGitPanel, onDeleteThread, gitPanelOpen = false, usageOpen = false, onOpenReviews, reviewsOpen = null, history, notify,
+  onRegenerateTitle,
 }: SidebarProps) {
   const {
     agents, readyAgents, projects, threads, projectId, threadId, gitStatus, settings, newThread, selectThread, updateThread,
@@ -635,8 +717,9 @@ export function Sidebar({
   });
   const since = useWorkingSince(threads);
   const anyWorking = threads.some(isWorking);
+  // Indefinite snoozes never wake on their own, so they never arm the timer (and never overflow its 32-bit delay).
   const nextSnooze = threads.reduce((next, { snoozedUntil }) =>
-    snoozedUntil && snoozedUntil > now ? Math.min(next, snoozedUntil) : next, Infinity);
+    snoozedUntil && snoozedUntil > now && !isIndefiniteSnooze(snoozedUntil) ? Math.min(next, snoozedUntil) : next, Infinity);
   const projectById = new Map(projects.map((project) => [project.id, project]));
   const agentById = new Map(agents.map((agent) => [agent.id, agent]));
   const [expandedProjects, setExpandedProjects] = useState<string[]>([]);
@@ -720,6 +803,7 @@ export function Sidebar({
     setNow(Date.now());
     void updateThread(thread.id, { snoozedUntil: until }).then(() => {
       if (until === null) notify?.("Slumring er fjernet");
+      else if (isIndefiniteSnooze(until)) notify?.("Slumret på ubestemt tid");
       else notify?.(`Slumret til ${hint ?? formatWake(until, Date.now())}`);
     }, reportError);
   }
@@ -753,80 +837,90 @@ export function Sidebar({
   /** «Slumrevalg» from Settings › Tråder, resolved to real times right now (falls back to the older minute presets). */
   function snoozeOptions() {
     return buildSnoozeMenu(normalizeSnoozeRules(settings.snoozeOptions, settings.snoozePresets), Date.now()).flatMap((option) =>
-      option.at === null ? [] : [{ ...option, at: option.at, relative: option.label.startsWith("Om ") }]);
+      option.at === null ? [] : [{ label: option.label, time: option.time, at: option.at }]);
   }
 
+  const menuIcons: Partial<Record<ThreadMenuAction, ReactNode>> = {
+    pin: <Pin size={14} />, restore: <ArchiveRestore size={14} />, settle: <Check size={14} />, "snooze-menu": <AlarmClock size={14} />,
+    unsnooze: <AlarmClockOff size={14} />, "snooze-custom": <CalendarClock size={14} />, "snooze-settings": <SlidersHorizontal size={14} />,
+    rename: <Pencil size={14} />, regenerate: <Sparkles size={14} />, "mark-unread": <CircleDot size={14} />, "move-menu": <FolderInput size={14} />,
+    "filter-project": <Filter size={14} />, "copy-menu": <Copy size={14} />, "copy-path": <Folder size={14} />, "copy-branch": <GitBranch size={14} />,
+    "copy-thread": <Link2 size={14} />, "copy-title": <Copy size={14} />, "copy-id": <Hash size={14} />,
+    "project-settings": <Settings size={14} />, archive: <Archive size={14} />, delete: <Trash2 size={14} />, "new-on-branch": <SquarePen size={14} />,
+  };
+
+  /** Runs one entry of the thread menu (or its flyouts). */
+  function runMenuAction(thread: Thread, entry: ThreadMenuEntry, copy: ReturnType<typeof threadCopyTargets>) {
+    const project = projectById.get(thread.projectId);
+    switch (entry.id) {
+      case "new-on-branch": return newThreadLike(thread);
+      case "pin": return patch(thread, { pinned: !thread.pinned });
+      case "settle": return patch(thread, { archived: true, unread: false });
+      case "restore": return patch(thread, { archived: false });
+      case "unsnooze": return snooze(thread, null);
+      case "snooze": return entry.at === undefined ? undefined : snooze(thread, entry.at, entry.hint);
+      case "snooze-custom": return setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) });
+      case "snooze-settings": return act(() => onOpenSettings("threads"), false);
+      case "rename": return setRenamingId(thread.id);
+      case "regenerate": return onRegenerateTitle ? void Promise.resolve().then(() => onRegenerateTitle(thread)).catch(reportError) : undefined;
+      case "mark-unread": return patch(thread, { unread: true });
+      case "move": {
+        const target = entry.projectId ? projectById.get(entry.projectId) : undefined;
+        if (!target) return;
+        return void updateThread(thread.id, { projectId: target.id }).then(() => notify?.(`Tråden er flyttet til ${target.name}`), reportError);
+      }
+      case "filter-project": return project ? setProjectFilter(project.id) : undefined;
+      case "copy-path": return copy.path ? copyText(copy.path, "Stien er kopiert") : undefined;
+      case "copy-branch": return copy.branch ? copyText(copy.branch, "Grenen er kopiert") : undefined;
+      case "copy-thread": return copyText(copy.thread, "Trådlenken er kopiert");
+      case "copy-title": return copyText(copy.title, "Trådtittelen er kopiert");
+      case "copy-id": return copyText(copy.id, "Tråd-ID-en er kopiert");
+      case "project-settings": return project ? act(() => onOpenProjectSettings(project), false) : undefined;
+      case "archive": return void updateThread(thread.id, { archived: true, unread: false, pinned: false, snoozedUntil: null })
+        .then(() => notify?.("Tråden er arkivert"), reportError);
+      case "delete": return onDeleteThread ? act(() => onDeleteThread(thread), false) : undefined;
+      default: return;
+    }
+  }
+
+  function menuContext(thread: Thread) {
+    const project = projectById.get(thread.projectId);
+    const activeBranch = thread.id === threadId ? gitStatus?.branch ?? thread.branch : thread.branch;
+    const copy = threadCopyTargets(thread, { projectPath: project?.path, branch: activeBranch });
+    return {
+      copy,
+      context: {
+        now, project, projects: visibleProjects, branch: copy.branch, path: copy.path, snoozeOptions: snoozeOptions(),
+        canDelete: !!onDeleteThread, canRegenerate: !!onRegenerateTitle, canOpenSnoozeSettings: true,
+      },
+    };
+  }
+
+  function toItems(thread: Thread, entries: readonly ThreadMenuEntry[], copy: ReturnType<typeof threadCopyTargets>): ThreadMenuItem[] {
+    return entries.map((entry) => ({
+      label: entry.label, hint: entry.hint, disabled: entry.disabled, danger: entry.danger, title: entry.reason, separator: entry.separator,
+      icon: entry.id === "move" ? <ProjectIcon project={projectById.get(entry.projectId ?? "")} size={14} />
+        : entry.id === "snooze" ? (isIndefiniteSnooze(entry.at) ? <Moon size={14} /> : <Clock3 size={14} />)
+        : entry.id === "pin" && thread.pinned ? <PinOff size={14} /> : menuIcons[entry.id],
+      submenu: entry.submenu && toItems(thread, entry.submenu, copy),
+      onSelect: () => runMenuAction(thread, entry, copy),
+    }));
+  }
+
+  /** The clock button's menu: the «Slumre ▸» flyout as hairline-separated groups. */
   function snoozeGroups(thread: Thread): ThreadMenuItem[][] {
-    return [
-      snoozeOptions().map((option) => ({
-        label: `${option.label} · ${option.time}`, icon: option.relative ? <Clock3 size={14} /> : <AlarmClock size={14} />,
-        onSelect: () => snooze(thread, option.at, option.time),
-      })),
-      [
-        { label: "Velg tidspunkt …", icon: <CalendarClock size={14} />,
-          onSelect: () => setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) }) },
-      ],
-      [{ label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />, onSelect: () => act(() => onOpenSettings("threads"), false) }],
-    ];
+    const { context, copy } = menuContext(thread);
+    const groups: ThreadMenuItem[][] = [[]];
+    for (const item of toItems(thread, snoozeMenuEntries(thread, context), copy)) {
+      if (item.separator && groups.at(-1)!.length) groups.push([]);
+      groups.at(-1)!.push(item);
+    }
+    return groups;
   }
 
   function menuGroups(thread: Thread): ThreadMenuItem[][] {
-    const project = projectById.get(thread.projectId);
-    const snoozed = !!thread.snoozedUntil && thread.snoozedUntil > now;
-    const activeBranch = thread.id === threadId ? gitStatus?.branch ?? thread.branch : thread.branch;
-    const copy = threadCopyTargets(thread, { projectPath: project?.path, branch: activeBranch });
-    const target = thread.branch && !thread.worktreePath ? thread.branch : project?.name ?? "prosjektet";
-    const canSnooze = !thread.archived && !isWorking(thread);
-    return [
-      [
-        { label: thread.branch && !thread.worktreePath ? `Ny tråd på ${target}` : `Ny tråd i ${target}`,
-          icon: <SquarePen size={14} />, onSelect: () => newThreadLike(thread) },
-        { label: thread.pinned ? "Løsne tråd" : "Fest tråd", icon: thread.pinned ? <PinOff size={14} /> : <Pin size={14} />,
-          onSelect: () => patch(thread, { pinned: !thread.pinned }) },
-        thread.archived
-          ? { label: "Flytt tilbake til innboks", icon: <ArchiveRestore size={14} />, onSelect: () => patch(thread, { archived: false }) }
-          : { label: "Merk som ferdig", icon: <Check size={14} />, onSelect: () => patch(thread, { archived: true, unread: false }) },
-      ],
-      [
-        ...(snoozed
-          ? [{ label: "Fjern slumring", icon: <AlarmClockOff size={14} />, onSelect: () => snooze(thread, null) }]
-          : canSnooze ? [
-            ...snoozeOptions().map((option) => ({
-              label: `Slumre · ${option.label} (${option.time})`,
-              icon: option.relative ? <Clock3 size={14} /> : <AlarmClock size={14} />,
-              onSelect: () => snooze(thread, option.at, option.time),
-            })),
-            { label: "Slumre · Velg tidspunkt …", icon: <CalendarClock size={14} />,
-              onSelect: () => setCustomSnooze({ thread, value: localInputValue(Date.now() + 2 * 3_600_000) }) },
-            { label: "Rediger slumrealternativer", icon: <SlidersHorizontal size={14} />,
-              onSelect: () => act(() => onOpenSettings("threads"), false) },
-          ] : []),
-      ],
-      [
-        { label: "Kopier sti", icon: <Folder size={14} />, disabled: !copy.path,
-          onSelect: () => { if (copy.path) copyText(copy.path, "Stien er kopiert"); } },
-        { label: "Kopier gren", icon: <GitBranch size={14} />, disabled: !copy.branch,
-          onSelect: () => { if (copy.branch) copyText(copy.branch, "Grenen er kopiert"); } },
-        { label: "Kopier trådlenke", icon: <Link2 size={14} />,
-          onSelect: () => copyText(copy.thread, "Trådlenken er kopiert") },
-        { label: "Kopier trådtittel", icon: <Copy size={14} />,
-          onSelect: () => copyText(copy.title, "Trådtittelen er kopiert") },
-        { label: "Kopier tråd-ID", icon: <Hash size={14} />,
-          onSelect: () => copyText(copy.id, "Tråd-ID-en er kopiert") },
-      ],
-      [
-        { label: "Gi nytt navn", icon: <Pencil size={14} />, onSelect: () => setRenamingId(thread.id) },
-        ...(!thread.unread ? [{ label: "Merk som ulest", icon: <CircleDot size={14} />, onSelect: () => patch(thread, { unread: true }) }] : []),
-        ...(project ? [
-          { label: `Filtrer på ${project.name}`, icon: <Filter size={14} />, onSelect: () => setProjectFilter(project.id) },
-          { label: "Prosjektinnstillinger", icon: <Settings size={14} />, onSelect: () => act(() => onOpenProjectSettings(project), false) },
-        ] : []),
-      ],
-      onDeleteThread ? [{
-        label: "Slett tråd", icon: <Trash2 size={14} />, danger: true, disabled: thread.running,
-        onSelect: () => act(() => onDeleteThread(thread), false),
-      }] : [],
-    ];
+    const { context, copy } = menuContext(thread);
+    return threadContextMenu(thread, context).map((group) => toItems(thread, group, copy));
   }
 
   function card(thread: Thread, hideProject = false) {
