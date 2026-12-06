@@ -1,0 +1,26 @@
+/* Thread details card additions: blue live dots on running lineage rows and the T3 pull request stack. */
+.t3-details-card .t3-lineage-row .t3-live-dot { background: var(--accent-fg); box-shadow: 0 0 0 2px var(--surface); }
+.t3-details-card .t3-lineage-row .t3-details-meta[data-running] { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.t3-details-prs { display: grid; gap: 0.15rem; }
+.t3-details-pr-row {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: start; gap: 0.15rem 0.55rem;
+  padding: 0.35rem 0.5rem; border-radius: 0.5rem; text-align: left; width: 100%;
+}
+.t3-details-pr-row:hover { background: var(--hover); }
+.t3-details-pr-row > svg { margin-top: 0.15rem; color: var(--success); }
+.t3-details-pr-row[data-draft] > svg { color: var(--muted); }
+.t3-details-pr-main { display: grid; gap: 0.1rem; min-width: 0; }
+.t3-details-pr-name {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  font-size: 0.8125rem; line-height: 1.3; color: var(--text); overflow-wrap: anywhere;
+}
+.t3-details-pr-number { font-size: 0.71875rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.t3-details-merge {
+  align-self: end; height: 1.45rem; padding: 0 0.55rem; border-radius: 0.4rem; border: 1px solid var(--border-strong);
+  background: var(--surface-raised, var(--hover)); font-size: 0.71875rem; font-weight: 550; color: var(--text); white-space: nowrap;
+}
+.t3-details-merge:hover { background: var(--hover); }
+.t3-details-more { color: var(--muted); }
+.t3-details-more svg { transition: transform 120ms ease; }
+.t3-details-more[aria-expanded="true"] svg { transform: rotate(180deg); }

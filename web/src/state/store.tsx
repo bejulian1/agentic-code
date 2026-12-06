@@ -482,8 +482,10 @@ function useStore(client: Api, connect: typeof openEventStream) {
    * `prepare` uploads queued attachments once the thread exists and returns their IDs. While a turn runs, the message
    * is queued behind it or steers it (`delivery`, defaulting to the «Oppfølging» setting) instead of being refused.
    */
-  async function send(prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false, delivery?: TurnDelivery) {
-    const text = draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
+  async function send(
+    prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false, delivery?: TurnDelivery, override?: string,
+  ): Promise<string | undefined> {
+    const text = override?.trim() || draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
     const followUp: TurnDelivery | undefined = running && thread
       ? delivery && delivery !== "send" ? delivery : settings.followUpBehavior ?? "queue" : delivery;
     if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || (running && !followUp) || submittingRef.current) return;
@@ -536,6 +538,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
         void refresh();
         if (selectedThread.current === id) void refreshTimeline(id);
       }
+      return id;
     } finally {
       submittingRef.current = false;
       setSubmitting(false);

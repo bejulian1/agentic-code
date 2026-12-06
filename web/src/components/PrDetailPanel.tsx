@@ -205,7 +205,7 @@ function MergeBar({ detail, defaultMergeMethod = "merge", onMerge, onRefresh, on
         <RefreshCw size={12} aria-hidden="true" />Oppdater
       </button>}
     </div>}
-    {confirming ? <div className="t3-pr-confirm" role="group" aria-labelledby={`${id}-confirm`} data-shortcut-scope=""
+    {confirming ? <div className="t3-pr-confirm" role="group" aria-labelledby={`${id}-confirm`} data-shortcut-scope="" data-escape-scope=""
       onKeyDown={(event) => { if (event.key === "Escape") { event.stopPropagation(); setConfirming(false); } }}>
       <p id={`${id}-confirm`}>
         Flette <strong>#{detail.number}</strong> inn i <code>{detail.baseRefName}</code> med <strong>{methodLabel}</strong>

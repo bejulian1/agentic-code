@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, CircleAlert, X } from "lucide-react";
 import { AddProjectModal } from "./components/AddProjectModal.tsx";
 import { AgentBrandIcon, GitHostBrandIcon } from "./components/BrandIcons.tsx";
+import { BottomTerminalDrawer, readDrawerOpen, writeDrawerOpen } from "./components/BottomTerminalDrawer.tsx";
 import { CommandPalette, type PaletteActionId } from "./components/CommandPalette.tsx";
 import { Composer } from "./components/Composer.tsx";
 import { DraftHero } from "./components/DraftHero.tsx";
@@ -18,6 +19,7 @@ import { ThreadDetailsPanel } from "./components/ThreadDetailsPanel.tsx";
 import { ThreadDetailsCard } from "./components/ThreadDetailsCard.tsx";
 import { RightPanel, type SurfaceContext } from "./components/RightPanel.tsx";
 import { ReviewsView, type ReviewsMode } from "./components/ReviewsView.tsx";
+import { FileLinks, workspaceRelativePath, type OpenFileReference } from "./components/RichMarkdown.tsx";
 import type { CommandId } from "./lib/keybindings.ts";
 import { commandForV2, threadJumpIndex, type ShortcutContext } from "./lib/keybindings-v2-dispatch.ts";
 import { applyLiveAppearance } from "./lib/live-appearance.ts";
@@ -25,7 +27,7 @@ import { createProviderFromDraft, wireInstanceToDraft } from "./lib/provider-ins
 import { editorLink, resolvePreferences, type SettingsSectionId } from "./lib/settings-compat.ts";
 import { canTravel, emptyHistory, travel, visit } from "./lib/navigation.ts";
 import { detectProjectIcon } from "./lib/project-icon.ts";
-import type { SlashCommand } from "./lib/composer-suggest.ts";
+import type { SlashCommandIdV2 } from "./lib/follow-up.ts";
 import { useCompletionNotifier } from "./lib/notify.ts";
 import { useRightPanel, type SurfaceKind } from "./state/right-panel.ts";
 import { useAppStore } from "./state/store.tsx";
@@ -54,6 +56,8 @@ export function App() {
   const [usage, setUsage] = useState(false);
   const [reviews, setReviews] = useState<ReviewsMode | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [bottomTerminal, setBottomTerminal] = useState(readDrawerOpen);
+  const toggleBottomTerminal = (open = !bottomTerminal) => { setBottomTerminal(open); writeDrawerOpen(open); };
   const [workspaceFocus, setWorkspaceFocus] = useState<{ focus: "scripts" | "commit" | null; at: number }>({ focus: null, at: 0 });
   const openWorkspace = (focus: "scripts" | "commit" | null) => { panel.open({ kind: "workspace" }); if (focus) setWorkspaceFocus({ focus, at: Date.now() }); };
   const [history, setHistory] = useState(emptyHistory);
@@ -386,8 +390,16 @@ export function App() {
     openProjectSettings: () => { if (project) show({ kind: "project", id: project.id }); },
   };
 
-  function slashCommand(id: SlashCommand["id"]) {
+  /** `src/app.ts:42` in a message opens that file in the right panel and marks the line. */
+  const openFileReference: OpenFileReference | null = project ? (reference) => {
+    const relative = workspaceRelativePath(reference.path, thread?.worktreePath || project.path);
+    if (!relative) { notify("Filen ligger utenfor arbeidsområdet."); return; }
+    panel.open({ kind: "file", resource: relative, line: reference.line, endLine: reference.endLine });
+  } : null;
+
+  function slashCommand(id: SlashCommandIdV2) {
     switch (id) {
+      case "find": return runCommand("find-thread");
       case "diff": case "files": case "terminal": if (project) panel.open({ kind: id }); return;
       case "details": if (thread) setDetailsOpen(true); return;
       case "settings": return show({ kind: "settings" });
@@ -428,29 +440,43 @@ export function App() {
         onRunProjectAction={runProjectAction} runningActionId={runningActionId}
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
         onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
-        onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined} />
+        onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined}
+        bottomTerminalOpen={bottomTerminal && !!project} onToggleBottomTerminal={() => toggleBottomTerminal()} notify={notify}
+        onFindInThread={() => runCommand("find-thread")}
+        onNewThreadOnBranch={(source, branch) => {
+          if (branch && !source.worktreePath) {
+            void store.createThread({ projectId: source.projectId, workspaceMode: "local", branch })
+              .then((created) => openThread(created.id), reportError);
+          } else newDraft(source.projectId);
+        }} />
       <div className="flex min-h-0 flex-1">
         <main ref={main} tabIndex={-1} className="@container relative flex min-w-0 flex-1 flex-col" hidden={panelOpen && panel.state.maximized && !narrow}>
           {usage ? <div className="min-h-0 flex-1 overflow-auto">
             <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} onBack={navigateWorkspace} />
           </div> : reviews ? <div className="min-h-0 flex-1 overflow-auto">
-            <ReviewsView mode={reviews} onModeChange={setReviews} onBack={navigateWorkspace} onOpenThread={openThread}
+            <ReviewsView mode={reviews} onModeChange={setReviews} onBack={navigateWorkspace} onOpenThread={openThread} onNotify={notify}
+              onOpenFile={project ? (path) => panel.open({ kind: "file", resource: path }) : undefined}
               onAddProject={() => show({ kind: "add" })} />
           </div> : <div className={thread ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
             <div className={thread ? "contents" : "my-auto w-full py-8"}>
-              {thread ? <Timeline findRequest={findRequest} onOpenThread={openThread}
+              {thread ? <FileLinks onOpen={openFileReference}><Timeline findRequest={findRequest} onOpenThread={openThread}
                 onOpenDiff={project ? () => panel.open({ kind: "diff" }) : undefined}
                 onOpenSubagent={(id, title) => panel.open({ kind: "thread", resource: id, title })}
                 onRewound={(text) => { store.setDraftText(text); notify("Tråden er spolt tilbake"); focusAfterNavigation(); }}
-                onForked={(created) => { notify("Tråden er forgrenet"); openThread(created.id); }} />
+                onForked={(created) => { notify("Tråden er forgrenet"); openThread(created.id); }} /></FileLinks>
                 : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
                   onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
-                onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand} />}
+                onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand}
+                onChangeProjectFolder={() => show({ kind: "add" })} />}
             </div>
           </div>}
+          {bottomTerminal && project && !usage && !reviews && <BottomTerminalDrawer key={`bottom/${panelKey}`} projectId={project.id}
+            threadId={thread?.id} actions={project.actions}
+            onClose={() => { toggleBottomTerminal(false); document.getElementById("bottom-terminal-toggle")?.focus(); }} />}
           {detailsOpen && thread && project && !usage && !reviews && <ThreadDetailsCard key={thread.id} project={project} thread={thread} notify={notify}
+            onOpenFile={(path) => panel.open({ kind: "file", resource: path })}
             onClose={() => { setDetailsOpen(false); document.getElementById("details-toggle")?.focus(); }}
             onOpenDiff={() => panel.open({ kind: "diff" })}
             onOpenWorkspace={openWorkspace}

@@ -239,6 +239,13 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
   /* The file mark and the path stay together on one line. */
   .md-code-path { box-shadow: inset 0 0 0 1px var(--border); white-space: nowrap; }
   .md-code-path-icon { display: inline-block; vertical-align: -0.1em; margin-right: 0.3em; color: var(--syn-function); }
+  /* `file.ts:42` references open the file in the right panel. */
+  .md-file-ref { display: inline; padding: 0; border: 0; background: none; font: inherit; color: var(--accent-fg); text-align: inherit; cursor: pointer; }
+  .md-file-ref:hover { text-decoration: underline; text-underline-offset: 0.18em; }
+  .md-file-ref-code { color: inherit; }
+  .md-file-ref-code:hover { text-decoration: none; }
+  .md-file-ref-code:hover .md-code-path { box-shadow: inset 0 0 0 1px var(--accent); }
+  .md-file-ref:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; border-radius: 0.3rem; }
 
   .md-codeblock { overflow: hidden; border: 1px solid var(--border); border-radius: 0.7rem; background: var(--code-bg); }
   .md-codeblock-head {

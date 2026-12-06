@@ -204,6 +204,9 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     listTerminals: (threadId?: string) => request<TerminalSession[]>(`/terminal/sessions${query("threadId", threadId)}`),
     createTerminal: (input: CreateTerminalSession) => request<TerminalSession>("/terminal/sessions", "POST", input),
     terminalInput: (id: string, data: string) => request<void>(`/terminal/sessions/${segment(id)}/input`, "POST", { data }),
+    /** REST fallback for `terminal.resize` when the WebSocket is not open (PTY TIOCSWINSZ). */
+    resizeTerminal: (id: string, cols: number, rows: number) =>
+      request<{ applied: boolean; cols: number; rows: number; resized: boolean }>(`/terminal/sessions/${segment(id)}/resize`, "POST", { cols, rows }),
     interruptTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}/interrupt`, "POST"),
     removeTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}`, "DELETE"),
     listBranches: (id: string, threadId?: string) => request<GitBranches>(git(id, "branches", threadId)),
@@ -277,8 +280,10 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
   let selectedThread: string | null = null;
   let selectedTerminal: string | null = null;
 
+  /** Sends one frame; false when the socket is not open, so callers can fall back to REST. */
   function send(message: WsClientMessage) {
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    try { socket.send(JSON.stringify(message)); return true; } catch { return false; }
   }
 
   function reconnect() {
@@ -331,6 +336,14 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
       if (selectedTerminal) send({ type: "terminal.unsubscribe", sessionId: selectedTerminal });
       selectedTerminal = sessionId;
       if (sessionId) send({ type: "terminal.subscribe", sessionId });
+    },
+    /** Raw keystrokes for a PTY. Returns false when the socket is not open (use `api.terminalInput`). */
+    sendTerminalInput(sessionId: string, data: string) {
+      return send({ type: "terminal.input", sessionId, data });
+    },
+    /** New grid size for a PTY. Returns false when the socket is not open (use `api.resizeTerminal`). */
+    resizeTerminal(sessionId: string, cols: number, rows: number) {
+      return send({ type: "terminal.resize", sessionId, cols, rows });
     },
     close() {
       closed = true;

@@ -1,14 +1,18 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import {
   ArrowUp, Bot, Check, ChevronUp, CornerDownRight, File as FileIcon, Folder, ListPlus, LoaderCircle, Lock,
-  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Terminal, X,
+  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Target, Terminal, X,
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
 import {
   applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery,
-  SLASH_COMMANDS, unsupportedAttachment, type SlashCommand,
+  unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
+import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
+import { followUpSend, isInvertedSend, planComposerCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
+import { QueueSteerBar } from "./QueueSteerBar.tsx";
+import { useWorkspaceProbe, WorkspaceMissingCard } from "./WorkspaceMissingCard.tsx";
 import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
 import { filterModelsGlobally, modelKey, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
@@ -333,8 +337,10 @@ interface ComposerProps {
   onAddProject: () => void;
   onOpenSetup?: () => void;
   onOpenGitPanel?: () => void;
-  /** Runs a `/` command other than /plan and /model, which the composer handles itself. */
-  onSlashCommand?: (id: SlashCommand["id"]) => void;
+  /** Runs a `/` command other than /plan, /model, /goal, /steer and /compact, which the composer handles itself. */
+  onSlashCommand?: (id: SlashCommandIdV2) => void;
+  /** «Endre prosjektmappe» on the «Arbeidsmappen mangler» card. */
+  onChangeProjectFolder?: () => void;
 }
 
 /** How many project files the `@` menu shows before anything is typed. */
@@ -347,7 +353,7 @@ const EMPTY_MENTION_LIMIT = 10;
 interface PendingAttachment { key: string; file: File; uploaded?: { threadId: string; id: string } }
 
 type Suggestion =
-  | { kind: "command"; key: string; command: SlashCommand }
+  | { kind: "command"; key: string; command: SlashCommandV2 }
   | { kind: "file"; key: string; entry: WorkspaceEntry }
   | { kind: "skill"; key: string; skill: Skill };
 
@@ -371,13 +377,21 @@ function EffortBars({ effort }: { effort: ReasoningEffort }) {
   </span>;
 }
 
-export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand }: ComposerProps) {
+const MAC = typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+
+export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand, onChangeProjectFolder }: ComposerProps) {
   const {
     client, agentId, modelId, agents, settings, preferences, project, thread, draftText, setDraftText,
     planMode, permissionMode, reasoningEffort, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
     running, submitting, stopping, canStop, pendingApproval, respondingToApproval, respondToApproval, error, clearError, reportError,
-    queue, steerQueuedTurn, removeQueuedTurn,
+    queue, steerQueuedTurn, removeQueuedTurn, editQueuedTurn, setGoalMode, timeline,
   } = useAppStore();
+  const [commandHint, setCommandHint] = useState<string | null>(null);
+  // «Arbeidsmappen mangler»: re-probed on thread switch and whenever the timeline reports a new error.
+  const errorNotices = timeline.filter((item) => item.type === "notice" && item.level === "error").length;
+  const workspace = useWorkspaceProbe(client, project?.id, thread?.id, errorNotices);
+  const [continuedWithout, setContinuedWithout] = useState<string | null>(null);
+  const workspacePath = thread?.worktreePath || project?.path || "";
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
@@ -416,6 +430,8 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   // While a turn runs, a message goes into the queue or steers the turn («Oppfølgingsatferd» under Chat).
   const followUp = running && !!thread && !pendingApproval;
   const followUpMode = settings.followUpBehavior ?? "queue";
+  const invertKeys = enterToSend ? (MAC ? "⌘+Enter" : "Ctrl+Enter") : (MAC ? "⌘+Shift+Enter" : "Ctrl+Shift+Enter");
+  const followUpButton = followUpSend(followUpMode, false);
   const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
   const showProjectHint = needsProject && !project;
   const trigger$ = findTrigger(draftText, caret);
@@ -444,14 +460,15 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
 
   const suggestions = useMemo<Suggestion[]>(() => {
     if (!triggerOpen) return [];
-    if (triggerOpen.char === "/") return rankByQuery(SLASH_COMMANDS.filter((command) => !command.thread || thread), triggerOpen.query, (command) => command.id, 12)
+    if (triggerOpen.char === "/") return rankByQuery(SLASH_COMMANDS_V2.filter((command) => (!command.thread || thread) && (!command.running || running)),
+      triggerOpen.query, (command) => command.id, 14)
       .map((command) => ({ kind: "command", key: command.id, command }));
     if (triggerOpen.char === "$") return rankByQuery(skills?.list ?? [], triggerOpen.query, (skill) => skill.name)
       .map((skill) => ({ kind: "skill", key: skill.id, skill }));
     if (fileResults?.query !== triggerOpen.query) return [];
     return fileResults.entries.slice(0, triggerOpen.query.trim() ? 8 : EMPTY_MENTION_LIMIT)
       .map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
-  }, [triggerOpen?.char, triggerOpen?.query, thread, skills, fileResults]);
+  }, [triggerOpen?.char, triggerOpen?.query, thread, running, skills, fileResults]);
   const suggestOpen = !!triggerOpen && !pendingApproval && !!project;
 
   useEffect(() => { setActiveSuggestion(0); }, [triggerOpen?.char, triggerOpen?.query]);
@@ -506,12 +523,61 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     void chooseModel(nextAgent, nextModel).catch(reportError);
   }
 
-  function submit() {
+  /** Runs a planned `/command`. Returns false when the draft should be sent as an ordinary message instead. */
+  function runCommand(plan: ComposerCommandPlan) {
+    setCommandHint(null);
+    switch (plan.kind) {
+      case "goal-set":
+        if (thread) {
+          void setGoalMode(thread.id, true, plan.goal).then(() => {
+            if (plan.send) return send(undefined, false, undefined, plan.goal);
+            setDraftText("");
+          }).catch(reportError);
+        } else {
+          void send(undefined, false, undefined, plan.goal).then((id) => id ? setGoalMode(id, true, plan.goal) : undefined).catch(reportError);
+        }
+        return;
+      case "goal-clear":
+        if (thread) void setGoalMode(thread.id, false, null).then(() => setDraftText("")).catch(reportError);
+        return;
+      case "goal-missing":
+        setCommandHint("Skriv målet etter /goal, for eksempel «/goal Få alle testene grønne». /goal alene fjerner et aktivt mål.");
+        return;
+      case "steer":
+        void send(undefined, false, plan.delivery === "steer" ? "steer" : undefined, plan.text).catch(reportError);
+        return;
+      case "steer-missing":
+        setCommandHint("Skriv meldingen etter /steer, for eksempel «/steer Hopp over testene foreløpig».");
+        return;
+      case "compact":
+        void send(undefined, false, plan.delivery === "queue" ? "queue" : undefined, plan.text).catch(reportError);
+        return;
+      case "clear":
+        setDraftText("");
+        onSlashCommand?.("clear");
+        return;
+      case "local":
+        setDraftText("");
+        if (plan.id === "plan") void changeTurnOptions({ planMode: !planMode }).catch(reportError);
+        else if (!locked) setPickerOpen(true);
+        return;
+      case "app":
+        setDraftText("");
+        onSlashCommand?.(plan.id);
+        return;
+    }
+  }
+
+  function submit(invert = false) {
     editor.current?.focus({ preventScroll: true });
     if (!project) { setNeedsProject(true); return; }
+    const plan = !ready.length && planComposerCommand(draftText, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode });
+    if (plan && !submitting) { runCommand(plan); return; }
     if (!canSend) return;
+    // While the agent works the message steers the turn or waits in the queue («Oppfølging»; the modifier flips it).
+    const delivery = followUp ? followUpSend(followUpMode, invert).delivery : undefined;
     const queued = ready;
-    if (!queued.length) { void send().catch(reportError); return; }
+    if (!queued.length) { void send(undefined, false, delivery).catch(reportError); return; }
     const origin = attachmentKey;
     const keys = new Set(queued.map((entry) => entry.key));
     let target = origin;
@@ -540,7 +606,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
       started = true;
       return ids;
-    }, true).then(() => {
+    }, true, delivery).then(() => {
       if (started) updateAttachments(target, (current) => current.filter((entry) => !keys.has(entry.key)));
     }, reportError);
   }
@@ -583,13 +649,19 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   function chooseSuggestion(suggestion: Suggestion) {
     if (!triggerOpen) return;
     if (suggestion.kind === "command") {
+      const command = suggestion.command;
+      // `/goal` and `/steer` take text: complete the command and let the user type it.
+      if (command.argument) {
+        const next = applySuggestion(draftText, triggerOpen, command.label);
+        setDraftText(next.text);
+        placeCaret(next.caret);
+        return;
+      }
       const next = applySuggestion(draftText, triggerOpen, "");
       setDraftText(next.text.trimStart());
       placeCaret(0);
-      const id = suggestion.command.id;
-      if (id === "plan") void changeTurnOptions({ planMode: !planMode }).catch(reportError);
-      else if (id === "model") { if (!locked) setPickerOpen(true); }
-      else onSlashCommand?.(id);
+      const plan = planComposerCommand(command.label, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode });
+      if (plan) runCommand(plan);
       return;
     }
     const insert = suggestion.kind === "file" ? mentionFor(suggestion.entry.relativePath) : `$${suggestion.skill.name}`;
@@ -614,12 +686,15 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
         return;
       }
     }
-    if (event.nativeEvent.isComposing || event.shiftKey || event.altKey) return;
+    if (event.nativeEvent.isComposing || event.altKey) return;
     const modifier = event.metaKey || event.ctrlKey;
+    // While a turn runs, the modifier flips «Styr nå» ↔ «Legg i kø» for this one message.
+    const invert = followUp && isInvertedSend(event, enterToSend, MAC);
+    if (event.shiftKey && !(event.key === "Enter" && modifier && invert)) return;
     // Ctrl/⌘+Enter always sends. Plain Enter sends only when «Enter sender melding» is on.
     if (event.key === "Enter" && modifier && !pendingApproval) {
       event.preventDefault();
-      if (!event.repeat) submit();
+      if (!event.repeat) submit(invert);
       return;
     }
     if (modifier) return;
@@ -683,16 +758,22 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             : triggerOpen.char === "$" ? skills ? "Ingen ferdigheter passer." : "Henter ferdigheter …" : "Ingen kommandoer passer."}
         </p>}
       </div>}
-      {thread && queue.length > 0 && <ul className="t3-queue" aria-label="Meldinger i kø">
-        {queue.map((item) => <li key={item.id} className="t3-queue-item">
-          {item.mode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
-          <span className="t3-queue-text" title={item.text}>{item.text}</span>
-          {item.mode !== "steer" && running && <button type="button" className="t3-queue-action"
-            onClick={() => { void steerQueuedTurn(thread.id, item.id).catch(reportError); }}>Styr nå</button>}
-          <button type="button" className="t3-queue-action" aria-label="Fjern fra køen"
-            onClick={() => { void removeQueuedTurn(thread.id, item.id).catch(reportError); }}><X size={12} aria-hidden="true" /></button>
-        </li>)}
-      </ul>}
+      {project && workspace.missing && continuedWithout !== workspacePath && <WorkspaceMissingCard path={workspacePath} checking={workspace.checking}
+        onChangeFolder={onChangeProjectFolder} onRecheck={workspace.recheck} onContinue={() => setContinuedWithout(workspacePath)} />}
+      {commandHint && <div role="status" className="t3-command-hint">
+        <p className="min-w-0 flex-1">{commandHint}</p>
+        <button type="button" onClick={() => setCommandHint(null)} className="rounded text-muted hover:text-foreground" aria-label="Lukk hintet">
+          <X size={14} aria-hidden="true" /></button>
+      </div>}
+      {thread?.goalMode && <div className="t3-goal-bar" role="status">
+        <Target size={14} aria-hidden="true" />
+        <span className="t3-goal-label">Jobber mot mål</span>
+        <span className="t3-goal-text" title={thread.goalSummary ?? undefined}>{thread.goalSummary || "Målet er satt"}</span>
+        <button type="button" className="t3-goal-remove" onClick={() => { void setGoalMode(thread.id, false, null).catch(reportError); }}>Fjern</button>
+      </div>}
+      {thread && <QueueSteerBar items={queue} running={running} invertHint={invertKeys}
+        onSteer={(id) => steerQueuedTurn(thread.id, id)} onRemove={(id) => removeQueuedTurn(thread.id, id)}
+        onEdit={(id, text) => editQueuedTurn(thread.id, id, text)} />}
       <form className={`flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)] ${dragging ? "t3-drop-target" : ""}`}
         onSubmit={(event) => { event.preventDefault(); submit(); }}
         onDragOver={(event) => { if (event.dataTransfer.types.includes("Files") && !locked) { event.preventDefault(); setDragging(true); } }}
@@ -756,11 +837,12 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             </button>
             <AccessControl command="permissions" permissionMode={permissionMode} planMode={planMode} disabled={locked} onChange={changeAccess} />
             {running && followUp && canSend && (
-              <button type="submit" title={followUpMode === "steer" ? `Styr turen (${sendKeys})` : `Legg i kø (${sendKeys})`}
-                aria-label={followUpMode === "steer" ? "Styr den kjørende turen" : "Legg meldingen i kø"}
-                className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[0.75rem] font-medium hover:bg-hover">
-                {followUpMode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
-                {followUpMode === "steer" ? "Styr" : "Kø"}
+              <button type="submit" data-delivery={followUpButton.delivery}
+                title={`${followUpLabel(followUpButton.delivery).long} (${sendKeys}). ${invertKeys}: ${followUpSend(followUpMode, true).label.toLocaleLowerCase("nb")} i stedet.`}
+                aria-label={followUpButton.delivery === "steer" ? "Styr nå – send inn i turen som pågår" : "Legg meldingen i kø"}
+                className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[0.75rem] font-medium hover:bg-hover data-[delivery=steer]:border-accent/40 data-[delivery=steer]:text-accent-fg">
+                {followUpButton.delivery === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
+                {followUpButton.label}
               </button>
             )}
             {running ? (

@@ -9,6 +9,7 @@ import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
 import { ReviewsView, type ReviewsMode } from "./ReviewsView.tsx";
+import { FileLinks, workspaceRelativePath } from "./RichMarkdown.tsx";
 import { DiffSurface } from "./surfaces/DiffSurface.tsx";
 import { FilePreviewSurface, FilesSurface } from "./surfaces/FilesSurface.tsx";
 import { TerminalSurface } from "./surfaces/TerminalSurface.tsx";
@@ -257,6 +258,11 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
         </button>}
         <button type="button" className="t3-tool" aria-label="Lukk høyrepanelet" title="Lukk høyrepanelet" onClick={onClose}><X size={15} aria-hidden="true" /></button>
       </div>
+      <FileLinks onOpen={(reference) => {
+        const relative = workspaceRelativePath(reference.path, root);
+        if (relative) controller.open({ kind: "file", resource: relative, line: reference.line, endLine: reference.endLine });
+        else context.notify("Filen ligger utenfor arbeidsområdet.");
+      }}>
       <div className="t3-panel-body">
         {!active && <div className="t3-panel-empty">
           <p className="t3-launcher-title">Åpne en flate</p>
@@ -270,17 +276,19 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
             {surface.kind === "files" && <FilesSurface projectId={project.id} threadId={thread?.id}
               onOpenFile={(path) => controller.open({ kind: "file", resource: path })} />}
             {surface.kind === "file" && surface.resource && <FilePreviewSurface projectId={project.id} threadId={thread?.id} path={surface.resource}
-              root={root} notify={context.notify} onAttach={context.attachFile} />}
+              root={root} notify={context.notify} onAttach={context.attachFile} line={surface.line} endLine={surface.endLine} />}
             {surface.kind === "terminal" && <TerminalSurface projectId={project.id} threadId={thread?.id} actions={project.actions} active={selected} />}
             {surface.kind === "thread" && surface.resource && <ThreadSurface threadId={surface.resource} active={selected} onOpenThread={context.openThread} />}
             {surface.kind === "workspace" && <WorkspaceSurface project={project} thread={thread} notify={context.notify}
               focus={selected && focusRequest.at ? focusRequest.focus : null} key={`workspace-${focusRequest.at}`}
               onOpenDiff={() => controller.open({ kind: "diff" })} onLinkReview={context.linkReview}
               onOpenWorktreeThread={context.openWorktreeThread} onOpenProjectSettings={context.openProjectSettings} />}
-            {surface.kind === "reviews" && <ReviewsView embedded mode={reviewsMode} onModeChange={setReviewsMode} onOpenThread={context.openThread} />}
+            {surface.kind === "reviews" && <ReviewsView embedded mode={reviewsMode} onModeChange={setReviewsMode} onOpenThread={context.openThread}
+              onOpenFile={(path) => controller.open({ kind: "file", resource: path })} onNotify={context.notify} />}
           </div>;
         })}
       </div>
+      </FileLinks>
     </aside>
   );
 

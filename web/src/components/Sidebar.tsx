@@ -4,14 +4,20 @@ import { buildSnoozeMenu, normalizeSnoozeRules } from "./settings/threads-settin
 import type { SettingsSectionId } from "../lib/settings-compat.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
-  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
+  type CSSProperties, type HTMLAttributes, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
 import {
   AlarmClock, AlarmClockOff, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
-  CircleCheck, CircleDot, Clock3, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, ListTree, Pencil, Pin, PinOff,
-  Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquarePen, SquareTerminal, Trash2, X,
+  CircleCheck, CircleDot, Clock3, Ellipsis, Filter, Folder, FolderGit2, FolderPlus, GitBranch, GitPullRequest, Layers, ListTree, Monitor, Pencil, Pin, PinOff,
+  Plus, RefreshCw, Search, Settings, SlidersHorizontal, SquarePen, SquareTerminal, Target, Trash2, X,
 } from "lucide-react";
-import type { AgentStatus, Project, Thread } from "../../../shared/protocol.ts";
+import type { AgentStatus, Project, Thread, WorkspaceDiffStats } from "../../../shared/protocol.ts";
+import {
+  childCounts, formatDiffDelta, machineLabel, rowItems, showMoreLabel, sidebarRowLayout, visibleProjectThreads,
+} from "../lib/sidebar-model.ts";
+import { DEFAULT_SIDEBAR_ROW, type SidebarRowItemId, type SidebarRowLayout } from "./settings/appearance-v2-model.ts";
+import { resolveLabs } from "./settings/MaintenanceLabsSettingsV2.tsx";
+import { currentHostname, ThreadHoverCard, useThreadHoverCard } from "./ThreadHoverCard.tsx";
 import { clampSidebarWidth, separatorKey, SIDEBAR_WIDTH } from "../lib/navigation.ts";
 import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon, GitHostBrandIcon } from "./BrandIcons.tsx";
@@ -170,6 +176,102 @@ export interface ThreadCardProps {
   /** Opens the thread menu at the pointer (right-click) or under the given button. */
   onOpenMenu?: (point: { x: number; y: number }, trigger: HTMLElement) => void;
   onRename?: (title: string | null) => void;
+  /** Live change counts for the thread's workspace (`store.diffStats[thread.id]`), shown as `+30 −4`. */
+  diff?: WorkspaceDiffStats | null;
+  /** Number of subagent threads under this thread. */
+  subagents?: number;
+  /** «Sidepanelrad» placements from Innstillinger › Utseende. Defaults to DEFAULT_SIDEBAR_ROW. */
+  rowLayout?: SidebarRowLayout;
+  /** T3 two-line rows (Eksperimenter › Tolinjers mapperader): title + status, then machine + badges. */
+  twoLine?: boolean;
+  /** Machine label for the second line of two-line rows. */
+  machine?: string;
+  /** Hover-card handlers (pointer enter/leave, focus/blur) for the row. */
+  hoverProps?: Pick<HTMLAttributes<HTMLLIElement>, "onPointerEnter" | "onPointerLeave" | "onFocus" | "onBlur">;
+}
+
+/** The small badges a row can carry: diff delta, goal, subagent count. */
+function DiffDeltaBadge({ diff }: { diff?: WorkspaceDiffStats | null }) {
+  const delta = formatDiffDelta(diff);
+  if (!delta) return null;
+  return <span className="t3-diff-delta" title={delta.label}>
+    <span className="sr-only">{delta.label}</span>
+    <span aria-hidden="true" className="t3-diff-delta-add">{delta.added}</span>
+    <span aria-hidden="true" className="t3-diff-delta-del">{delta.removed}</span>
+  </span>;
+}
+
+function GoalBadge({ thread }: { thread: Pick<Thread, "goalMode" | "goalSummary"> }) {
+  if (!thread.goalMode) return null;
+  return <span className="t3-goal-badge" title={thread.goalSummary ? `Mål: ${thread.goalSummary}` : "Jobber mot et mål"}>
+    <Target size={10} aria-hidden="true" />Mål
+  </span>;
+}
+
+function SubagentCount({ count }: { count?: number }) {
+  if (!count) return null;
+  return <span className="t3-sub-count" title={count === 1 ? "1 underagent" : `${count} underagenter`}>
+    <Layers size={11} aria-hidden="true" />{count}<span className="sr-only"> underagenter</span>
+  </span>;
+}
+
+function ReviewBadge({ review }: { review: Thread["linkedReview"] }) {
+  if (!review) return null;
+  return <span className="inline-flex shrink-0 items-center gap-0.5 text-accent-fg" title={`${review.label} #${review.number}`}>
+    <GitHostBrandIcon icon={review.hostId} size={11} />
+    <span className="tabular-nums">{review.label === "MR" ? "!" : "#"}{review.number}</span>
+  </span>;
+}
+
+/** T3 two-line row: title and status on top, machine (or project) and badges below; items follow «Sidepanelrad». */
+function TwoLineRow({ thread, project, agent, selected, status, hideProject, diff, subagents, layout, machine }: {
+  thread: Thread; project?: Project; agent?: AgentStatus; selected: boolean; status: ThreadStatus; hideProject?: boolean;
+  diff?: WorkspaceDiffStats | null; subagents?: number; layout: SidebarRowLayout; machine: string;
+}) {
+  const title = thread.title || "Ny tråd";
+  const working = status.kind === "working" || status.kind === "waiting";
+  const emphasis = thread.unread || selected ? "font-semibold text-foreground" : working ? "font-medium text-foreground/90" : "font-medium text-foreground/80";
+  const item = (id: SidebarRowItemId): ReactNode => {
+    switch (id) {
+      case "project": return hideProject ? null : <span key={id} className="inline-flex min-w-0 items-center gap-1 text-muted">
+        <ProjectIcon project={project} size={12} /><span className="truncate">{project?.name ?? "Uten prosjekt"}</span></span>;
+      case "branch": return thread.branch ? <span key={id} className="inline-flex min-w-0 items-center gap-1">
+        <GitBranch size={11} aria-hidden="true" className="shrink-0" /><span className="truncate font-mono text-[0.6875rem]">{thread.branch}</span></span> : null;
+      case "diff": return <DiffDeltaBadge key={id} diff={diff} />;
+      case "elapsed": return working ? null : <StatusLabel key={id} status={status} />;
+      case "agent": return agent ? <AgentBrandIcon key={id} brand={agent.brand} size={12} label={agent.name} /> : null;
+      case "pr": return <ReviewBadge key={id} review={thread.linkedReview} />;
+      case "goal": return <GoalBadge key={id} thread={thread} />;
+      case "tags": return thread.tags.length ? <span key={id} className="truncate text-faint">{thread.tags.slice(0, 2).map((tag) => `#${tag}`).join(" ")}</span> : null;
+    }
+  };
+  const top = rowItems(layout, "top").map(item);
+  const bottom = rowItems(layout, "bottom").map(item);
+  // A goal-mode thread always shows its badge, and subagents sit next to the diff (bottom when the diff is off).
+  const goalShown = layout.goal !== "off";
+  const subLine = layout.diff === "top" ? "top" : "bottom";
+  const unreadDot = thread.unread && !working && <span role="img" aria-label="Ulest" className="size-1.5 shrink-0 rounded-full bg-accent" />;
+  return <>
+    <span className="flex min-w-0 items-center gap-1.5">
+      {unreadDot}
+      <span className={`min-w-0 flex-1 truncate text-[0.84375rem] leading-5 ${emphasis}`}>{title}</span>
+      {thread.pinned && <span className="sr-only">Festet. </span>}
+      {working && <StatusLabel status={status} />}
+      <span className="t3-row-badges text-[0.6875rem]">
+        {subLine === "top" && <SubagentCount count={subagents} />}
+        {top}
+      </span>
+    </span>
+    <span className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[0.71875rem] text-faint">
+      <Monitor size={11} aria-hidden="true" className="shrink-0" />
+      <span className="min-w-0 flex-1 truncate" title={thread.worktreePath ?? undefined}>{machine}</span>
+      <span className="t3-row-badges">
+        {subLine === "bottom" && <SubagentCount count={subagents} />}
+        {!goalShown && <GoalBadge thread={thread} />}
+        {bottom}
+      </span>
+    </span>
+  </>;
 }
 
 /** Inline title editor: Enter or blur saves, Escape cancels. */
@@ -205,6 +307,7 @@ function menuPoint(event: ReactMouseEvent<HTMLElement>) {
 /** Three calm lines: project and status, the title, then workspace, review and agent. */
 export function ThreadCard({
   thread, project, agent, selected, status, hideProject, renaming, menuOpen, onSelect, onSettle, onSnooze, onOpenMenu, onRename,
+  diff, subagents, rowLayout, twoLine = false, machine = "denne maskinen", hoverProps,
 }: ThreadCardProps) {
   const review = thread.linkedReview;
   const WorkspaceIcon = thread.worktreePath ? FolderGit2 : GitBranch;
@@ -217,12 +320,15 @@ export function ThreadCard({
   );
   return (
     <li className={`group relative min-w-0 rounded-lg transition-colors ${selected ? "bg-raised" : "hover:bg-hover/70 focus-within:bg-hover/70"}`}
+      data-thread-row={thread.id} {...hoverProps}
       onContextMenu={onOpenMenu && ((event) => {
         event.preventDefault();
         onOpenMenu(menuPoint(event), event.currentTarget.querySelector("button") ?? event.currentTarget);
       })}>
-      <button type="button" onClick={onSelect} aria-current={selected ? "page" : undefined} title={title}
-        className="block w-full min-w-0 rounded-lg px-2.5 py-2 text-left">
+      <button type="button" onClick={onSelect} aria-current={selected ? "page" : undefined} title={hoverProps ? undefined : title}
+        className={`block w-full min-w-0 rounded-lg px-2.5 text-left ${twoLine ? "py-1.5" : "py-2"}`}>
+        {twoLine ? <TwoLineRow thread={thread} project={project} agent={agent} selected={selected} status={status} hideProject={hideProject}
+          diff={diff} subagents={subagents} layout={rowLayout ?? DEFAULT_SIDEBAR_ROW} machine={machine} /> : <>
         <span className="flex min-w-0 items-center gap-1.5">
           {!hideProject && <>
             <ProjectIcon project={project} size={14} />
@@ -248,12 +354,15 @@ export function ThreadCard({
               {thread.branch ?? "Arbeidstre"}
             </span>
           </> : <span className="min-w-0 truncate">Gjeldende mappe</span>}
-          {review && <span className="inline-flex shrink-0 items-center gap-0.5 text-accent-fg" title={`${review.label} #${review.number}`}>
-            <GitHostBrandIcon icon={review.hostId} size={11} />
-            <span className="tabular-nums">{review.label === "MR" ? "!" : "#"}{review.number}</span>
-          </span>}
-          <span className="ml-auto shrink-0">{agent && <AgentBrandIcon brand={agent.brand} size={12} label={agent.name} />}</span>
+          <ReviewBadge review={review} />
+          <span className="t3-row-badges ml-auto">
+            <SubagentCount count={subagents} />
+            <DiffDeltaBadge diff={diff} />
+            <GoalBadge thread={thread} />
+            {agent && <AgentBrandIcon brand={agent.brand} size={12} label={agent.name} />}
+          </span>
         </span>
+        </>}
       </button>
       {(onSettle || onSnooze || onOpenMenu) && (
         // Pinned to the top metadata row (h-5) so the title on row 2 is never covered; a short fade on the left keeps
@@ -478,7 +587,7 @@ export function Sidebar({
 }: SidebarProps) {
   const {
     agents, readyAgents, projects, threads, projectId, threadId, settings, newThread, selectThread, updateThread,
-    updateSettings, reportError, createThread, refresh,
+    updateSettings, reportError, createThread, refresh, diffStats,
   } = useAppStore();
   const narrow = useNarrowSidebar();
   const dialog = useRef<HTMLDialogElement>(null);
@@ -522,6 +631,13 @@ export function Sidebar({
     snoozedUntil && snoozedUntil > now ? Math.min(next, snoozedUntil) : next, Infinity);
   const projectById = new Map(projects.map((project) => [project.id, project]));
   const agentById = new Map(agents.map((agent) => [agent.id, agent]));
+  const [expandedProjects, setExpandedProjects] = useState<string[]>([]);
+  const rowLayout = sidebarRowLayout(settings);
+  const twoLine = resolveLabs(settings).twoLineFolderRows;
+  const machine = machineLabel(currentHostname());
+  const subagentsByThread = childCounts(threads);
+  const hover = useThreadHoverCard(!narrow && open);
+  const hoveredThread = hover.target ? threads.find(({ id }) => id === hover.target!.threadId) : undefined;
 
   useEffect(() => {
     if (projectFilter && !filterProject) setProjectFilter(null);
@@ -675,6 +791,8 @@ export function Sidebar({
   function card(thread: Thread, hideProject = false) {
     return <ThreadCard key={thread.id} thread={thread} project={projectById.get(thread.projectId)}
       agent={agentById.get(thread.agentId)} selected={thread.id === threadId} hideProject={hideProject}
+      diff={diffStats[thread.id]} subagents={subagentsByThread.get(thread.id)} rowLayout={rowLayout} twoLine={twoLine} machine={machine}
+      hoverProps={renamingId === thread.id ? undefined : hover.rowProps(thread.id)}
       status={threadStatus(thread, now, since.get(thread.id))} onSelect={() => openThread(thread)}
       onSettle={() => patch(thread, { archived: true, unread: false })}
       onSnooze={isWorking(thread) ? undefined : (trigger) => {
@@ -699,6 +817,10 @@ export function Sidebar({
   const grouped = (filterProject ? [filterProject] : visibleProjects).map((project) => {
     const rows = inbox.filter((thread) => thread.projectId === project.id);
     const expanded = !collapsed.includes(project.id);
+    const searching = !!query.trim();
+    const preview = visibleProjectThreads(rows, false, threadId);
+    const { shown, hidden } = visibleProjectThreads(rows, searching || expandedProjects.includes(project.id), threadId);
+    const canCollapse = !searching && expandedProjects.includes(project.id) && preview.hidden > 0;
     const listId = `project-threads-${project.id}`;
     if (query.trim() && !rows.length) return null;
     return (
@@ -706,10 +828,10 @@ export function Sidebar({
         <div className="group/project flex items-center gap-0.5 rounded-md hover:bg-hover">
           <button type="button" title={project.name} aria-expanded={expanded} aria-controls={listId}
             onClick={() => setCollapsed((current) => expanded ? [...current, project.id] : current.filter((id) => id !== project.id))}
-            className={`flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 pl-2 text-left text-[0.78125rem] font-medium ${project.id === projectId ? "text-foreground" : "text-muted"}`}>
-            <ProjectIcon project={project} size={15} />
-            <span className="truncate">{project.name}</span>
-            <ChevronDown size={12} aria-hidden="true" className={`shrink-0 text-faint transition-transform ${expanded ? "" : "-rotate-90"}`} />
+            className={`flex min-w-0 flex-1 items-center gap-2 rounded-md py-1.5 pl-2 text-left text-[0.8125rem] font-semibold ${project.id === projectId ? "text-foreground" : "text-foreground/85"}`}>
+            <ProjectIcon project={project} size={16} />
+            <span className="min-w-0 flex-1 truncate">{project.name}</span>
+            <ChevronDown size={13} aria-hidden="true" className={`shrink-0 text-faint transition-transform ${expanded ? "" : "-rotate-90"}`} />
           </button>
           <button type="button" className={`${iconButton} opacity-0 group-hover/project:opacity-100 focus-visible:opacity-100`} title="Prosjektinnstillinger"
             aria-label={`Innstillinger for ${project.name}`} onClick={() => act(() => onOpenProjectSettings(project), false)}>
@@ -719,7 +841,14 @@ export function Sidebar({
             onClick={() => act(() => { newThread(project.id); onNavigate(); }, false)}><Plus size={14} aria-hidden="true" /></button>
         </div>
         <ul id={listId} hidden={!expanded} className="mt-0.5 space-y-px">
-          {rows.map((thread) => card(thread, true))}
+          {shown.map((thread) => card(thread, true))}
+          {(hidden > 0 || canCollapse) && <li>
+            <button type="button" className="t3-show-more" aria-expanded={hidden === 0}
+              onClick={() => setExpandedProjects((current) => hidden > 0 ? [...current, project.id] : current.filter((id) => id !== project.id))}>
+              <ChevronDown size={13} aria-hidden="true" className={`shrink-0 transition-transform ${hidden > 0 ? "" : "rotate-180"}`} />
+              {showMoreLabel(hidden, hidden === 0)}
+            </button>
+          </li>}
           {!rows.length && <li className="px-2.5 py-1 text-[0.71875rem] text-faint">Ingen aktive tråder.</li>}
         </ul>
       </section>
@@ -893,6 +1022,8 @@ export function Sidebar({
           <Bot size={14} aria-hidden="true" /> {readyAgents.length}
         </button>
       </footer>
+      {hover.target && hoveredThread && !threadMenu && !snoozeMenu && <ThreadHoverCard thread={hoveredThread} target={hover.target}
+        threads={threads} projects={projects} agents={agents} hostname={currentHostname()} cardProps={hover.cardProps} />}
       {threadMenu && <ThreadContextMenu label={`Valg for ${threadMenu.thread.title || "Ny tråd"}`} point={threadMenu.point} trigger={threadMenu.trigger}
         groups={menuGroups(threads.find(({ id }) => id === threadMenu.thread.id) ?? threadMenu.thread)} onClose={closeMenu} />}
       {snoozeMenu && <ThreadContextMenu label={`Slumre ${snoozeMenu.thread.title || "Ny tråd"}`} point={snoozeMenu.point} trigger={snoozeMenu.trigger}

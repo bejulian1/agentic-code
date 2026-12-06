@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { ArrowLeft, ChevronDown, CircleDot, ExternalLink, FolderPlus, GitBranch, GitPullRequest, GitPullRequestDraft, MessageSquarePlus, Plus, RefreshCw } from "lucide-react";
 import type { GitHubList, Project } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
@@ -6,13 +6,15 @@ import { GitHostBrandIcon } from "./BrandIcons.tsx";
 import { ProjectIcon } from "./ProjectIcon.tsx";
 import { actionError } from "./SettingsPrimitives.tsx";
 import { formatAge } from "./Sidebar.tsx";
+import { issuePrompt } from "../lib/pr-merge-wiring.ts";
+
+export { issuePrompt };
+
+// The detail panes (and their stylesheet) load the first time a PR or issue is opened.
+const PrDetailLoader = lazy(() => import("./PrDetailLoader.tsx").then((module) => ({ default: module.PrDetailLoader })));
+const IssueDetailLoader = lazy(() => import("./PrDetailLoader.tsx").then((module) => ({ default: module.IssueDetailLoader })));
 
 export type ReviewsMode = "prs" | "issues";
-
-/** The prompt a new thread starts with when the user picks «Start tråd fra sak». */
-export function issuePrompt(issue: { number: number; title: string; url: string }) {
-  return `Løs sak #${issue.number}: ${issue.title}\n\n${issue.url}\n\nLes saken, finn årsaken i koden og foreslå en løsning før du endrer noe.`;
-}
 
 /**
  * The project the view shows: the one the user picked here, else the active project, else the first active one.
@@ -28,10 +30,14 @@ export function reviewsProject(projects: readonly Project[], chosenId: string | 
  * repo is not on GitHub the view says so and still lists PRs linked to threads. Without projects it offers to add one;
  * with several, a switcher in the header picks which repository to show.
  */
-export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddProject, embedded = false }: {
+export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddProject, onOpenFile, onNotify, embedded = false }: {
   mode: ReviewsMode; onModeChange?: (mode: ReviewsMode) => void; onBack?: () => void; onOpenThread: (id: string) => void;
   /** «+ Legg til prosjekt» in the empty state. */
   onAddProject?: () => void;
+  /** Opens a changed file from the PR detail in the Files surface. */
+  onOpenFile?: (path: string) => void;
+  /** Toast after a merge or «Start tråd fra sak». */
+  onNotify?: (message: string) => void;
   embedded?: boolean;
 }) {
   const { client, project: activeProject, projects, threads, startDraftWith, thread } = useAppStore();
@@ -48,6 +54,9 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
   const list = result?.key === key ? result.list : null;
   const error = result?.key === key ? result.error : "";
   const sequence = useRef(0);
+  // The open PR or issue, shown in place of the list. It belongs to one project + mode, like the list.
+  const [opened, setOpened] = useState<{ key: string; number: number } | null>(null);
+  const openedNumber = opened?.key === key ? opened.number : null;
 
   useEffect(() => {
     if (!project) return;
@@ -91,6 +100,19 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
           <RefreshCw size={14} aria-hidden="true" className={loading ? "motion-safe:animate-spin" : ""} />
         </button>
       </header>
+      {project && openedNumber !== null && <div className="t3-reviews-detail">
+        <button type="button" className="t3-reviews-back" onClick={() => setOpened(null)}>
+          <ArrowLeft size={13} aria-hidden="true" /> Tilbake til listen
+        </button>
+        <Suspense fallback={<p className="t3-surface-empty" role="status">Laster …</p>}>
+        {mode === "prs"
+          ? <PrDetailLoader key={key + openedNumber} projectId={project.id} threadId={threadId} number={openedNumber} onOpenFile={onOpenFile}
+            onClose={() => setOpened(null)} onMerged={(message) => { onNotify?.(message); setRevision((value) => value + 1); }} />
+          : <IssueDetailLoader key={key + openedNumber} projectId={project.id} threadId={threadId} number={openedNumber}
+            onClose={() => setOpened(null)} onStartedThread={() => onNotify?.("Saken er lagt i en ny tråd. Send når du vil.")} />}
+        </Suspense>
+      </div>}
+      {openedNumber === null && <>
       {!project && <div className="t3-reviews-empty" role="status">
         <FolderPlus size={22} aria-hidden="true" />
         <p className="font-medium">Ingen prosjekter ennå</p>
@@ -114,9 +136,10 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
           return <li key={item.url} className="t3-review-row">
             <Icon size={15} aria-hidden="true" className={mode === "issues" ? "text-success" : item.isDraft ? "text-muted" : "text-success"} />
             <div className="min-w-0 flex-1">
-              <a href={item.url} target="_blank" rel="noopener noreferrer" className="t3-review-title">
+              <button type="button" className="t3-review-title" onClick={() => setOpened({ key, number: item.number })}
+                title={mode === "prs" ? `Åpne pull request #${item.number}` : `Åpne sak #${item.number}`}>
                 <span className="truncate">{item.title}</span><span className="shrink-0 text-faint tabular-nums">#{item.number}</span>
-              </a>
+              </button>
               <p className="t3-review-meta">
                 {item.author && <span>{item.author}</span>}
                 {item.branch && <span className="inline-flex items-center gap-1 font-mono"><GitBranch size={11} aria-hidden="true" />{item.branch}</span>}
@@ -152,6 +175,7 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, onAddPro
             </li>;
           })}
         </ul>
+      </>}
       </>}
     </section>
   );

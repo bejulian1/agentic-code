@@ -1,8 +1,10 @@
 import { shortcutHint } from "../lib/keybindings.ts";
 import { legacyOverridesV2 } from "./settings/keybindings-v2-model.ts";
+import { buildSnoozeMenu, normalizeSnoozeRules } from "./settings/threads-settings-model.ts";
+import { ThreadTitleMenu, threadTitleMenu, TitleRenameField, type TitleMenuEntry } from "./ThreadTitleMenu.tsx";
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
-  ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelLeft, PanelRight, PanelTopOpen,
+  ArchiveRestore, Check, ChevronDown, Ellipsis, Link2, Monitor, Moon, PanelBottom, PanelLeft, PanelRight, PanelTopOpen,
   Pin, Play, Plus, Settings, Sparkles, SquarePen, Sun, Trash2,
 } from "lucide-react";
 import type { ThemeMode, Thread } from "../../../shared/protocol.ts";
@@ -27,6 +29,14 @@ export interface TopBarProps {
   runningActionId: string | null;
   onNewThread?: () => void;
   onOpenProjectSettings?: () => void;
+  /** «Bunnterminal»: the interactive shell under the composer. */
+  bottomTerminalOpen?: boolean;
+  onToggleBottomTerminal?: () => void;
+  /** «Finn i tråd» from the title menu. */
+  onFindInThread?: () => void;
+  /** «Ny tråd på <branch>» from the title menu. */
+  onNewThreadOnBranch?: (thread: Thread, branch: string | null) => void;
+  notify?: (message: string) => void;
 }
 
 const themes = [
@@ -95,11 +105,14 @@ function Menu({ label, icon, open, setOpen, root, trigger, children, disabled }:
 export function TopBar({
   sidebarOpen, usageOpen, onRegenerateTitle, onToggleSidebar, gitPanelOpen = false, onToggleGitPanel,
   detailsOpen = false, onToggleDetails, liveChildren = 0, onOpenLinkReview, onDeleteThread, onRunProjectAction, runningActionId, onNewThread, onOpenProjectSettings,
+  bottomTerminalOpen = false, onToggleBottomTerminal, onFindInThread, onNewThreadOnBranch, notify,
 }: TopBarProps) {
   const store = useAppStore();
   const { project, thread, gitStatus, settings, timeline, updateSettings, updateThread, reportError } = store;
   const [moreOpen, setMoreOpen, moreRoot, moreTrigger] = useMenu();
   const [addOpen, setAddOpen, addRoot, addTrigger] = useMenu();
+  const [renaming, setRenaming] = useState(false);
+  useEffect(() => { setRenaming(false); }, [thread?.id]);
   const host = gitStatus?.gitHost;
   const newThreadKeys = shortcutHint("new-thread", legacyOverridesV2(settings.keybindings));
   const dirtyCount = gitStatus
@@ -108,6 +121,40 @@ export function TopBar({
   const reviewLabel = host?.reviewShortLabel ?? thread?.linkedReview?.label ?? "PR/MR";
   const prefersDark = typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: dark)").matches;
   const dark = settings.theme === "dark" || (settings.theme === "system" && prefersDark);
+
+  const branch = gitStatus?.branch ?? thread?.branch ?? null;
+  const titleGroups = thread ? threadTitleMenu(thread, {
+    branch, running: store.running, hasPrompt: !!firstPrompt, canDelete: !!onDeleteThread, canOpenProjectSettings: !!onOpenProjectSettings,
+    snoozeOptions: buildSnoozeMenu(normalizeSnoozeRules(settings.snoozeOptions, settings.snoozePresets), Date.now())
+      .flatMap((option) => option.at === null ? [] : [{ label: option.label, time: option.time, at: option.at }]),
+  }) : [];
+
+  function copy(text: string, message: string) {
+    void navigator.clipboard?.writeText(text).then(() => notify?.(message), () => notify?.("Kunne ikke kopiere til utklippstavlen."));
+  }
+
+  /** Runs a «Trådvalg» entry from the title dropdown. */
+  function titleAction(entry: TitleMenuEntry) {
+    if (!thread) return;
+    const act = (task: () => unknown) => { void Promise.resolve().then(task).catch(reportError); };
+    switch (entry.id) {
+      case "find": return onFindInThread?.();
+      case "new-on-branch": return onNewThreadOnBranch ? onNewThreadOnBranch(thread, branch) : onNewThread?.();
+      case "pin": return act(() => updateThread(thread.id, { pinned: !thread.pinned }));
+      case "settle": return act(() => updateThread(thread.id, { archived: true, unread: false }).then(() => notify?.("Tråden er fullført")));
+      case "snooze": return act(() => updateThread(thread.id, { snoozedUntil: entry.at ?? null }).then(() => notify?.(`Slumret til ${entry.hint ?? ""}`.trim())));
+      case "unsnooze": return act(() => updateThread(thread.id, { snoozedUntil: null }));
+      case "rename": return setRenaming(true);
+      case "regenerate": return act(() => onRegenerateTitle(thread));
+      case "copy-id": return copy(thread.id, "Tråd-ID-en er kopiert");
+      case "copy-title": return copy(thread.title || "Ny tråd", "Trådtittelen er kopiert");
+      case "project-settings": return onOpenProjectSettings?.();
+      case "archive": return act(() => updateThread(thread.id, { archived: true, unread: false, pinned: false, snoozedUntil: null })
+        .then(() => notify?.("Tråden er arkivert")));
+      case "delete": return act(() => onDeleteThread?.(thread));
+      default: return;
+    }
+  }
 
   function run(close: (open: boolean) => void, trigger: RefObject<HTMLButtonElement | null>, action: () => void | Promise<unknown>) {
     close(false);
@@ -128,9 +175,13 @@ export function TopBar({
           <span title={project.path} className="min-w-0 max-w-[40%] truncate text-muted">{project.name}</span>
           <span aria-hidden="true" className="shrink-0 text-faint">/</span>
         </>}
-        <span title={usageOpen ? undefined : thread?.title} aria-current="page" className="min-w-0 truncate font-medium">
-          {usageOpen ? "Bruk" : thread?.title || "Ny tråd"}
-        </span>
+        {!usageOpen && thread ? renaming
+          ? <TitleRenameField title={thread.title || "Ny tråd"} onDone={(title) => {
+            setRenaming(false);
+            if (title) void updateThread(thread.id, { title }).catch(reportError);
+          }} />
+          : <ThreadTitleMenu title={thread.title || "Ny tråd"} groups={titleGroups} onSelect={titleAction} />
+          : <span aria-current="page" className="min-w-0 truncate font-medium">{usageOpen ? "Bruk" : "Ny tråd"}</span>}
         {thread?.pinned && !usageOpen && <Pin size={12} aria-label="Festet" className="shrink-0 text-faint" />}
       </nav>
       <Menu label="Ny tråd og handlinger" open={addOpen} setOpen={setAddOpen} root={addRoot} trigger={addTrigger}
@@ -163,6 +214,10 @@ export function TopBar({
         title={liveChildren ? `Tråddetaljer · ${liveChildren} kjører` : "Tråddetaljer og lineage"}>
         <PanelTopOpen size={16} aria-hidden="true" />
         {liveChildren > 0 && <span aria-hidden="true" className="absolute top-1 right-0.5 grid min-w-3.5 place-items-center rounded-full bg-success px-0.5 text-[0.5625rem] leading-3.5 font-semibold text-background tabular-nums">{liveChildren}</span>}
+      </button>}
+      {onToggleBottomTerminal && <button id="bottom-terminal-toggle" type="button" className={iconButton} onClick={onToggleBottomTerminal}
+        aria-pressed={bottomTerminalOpen} disabled={!project} aria-label="Bunnterminal" title={bottomTerminalOpen ? "Skjul bunnterminalen" : "Bunnterminal"}>
+        <PanelBottom size={16} aria-hidden="true" />
       </button>}
       <button id="git-toggle" type="button" className={`${iconButton} relative`} onClick={onToggleGitPanel} aria-pressed={gitPanelOpen}
         aria-label={dirtyCount ? `Høyrepanel, ${dirtyCount} endrede filer` : "Høyrepanel"}

@@ -110,3 +110,32 @@ button.t3-pr-file:hover { background: var(--hover); }
 .t3-pr-spin { animation: t3-pr-spin 900ms linear infinite; }
 @keyframes t3-pr-spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .t3-pr-spin { animation-duration: 2.4s; } }
+
+/* Self-loading detail containers (PrDetailLoader / IssueDetailLoader). */
+.t3-pr-frame { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.t3-pr-frame > .t3-pr-panel { flex: 1; min-height: 0; }
+.t3-pr-frame-note { margin: 0.5rem 0.9rem 0; }
+.t3-pr-placeholder { justify-content: flex-start; }
+.t3-pr-placeholder-head { padding: 0.6rem 0.9rem; border-bottom: 1px solid var(--border); }
+.t3-pr-placeholder-body {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.55rem; flex: 1;
+  padding: 2.25rem 1rem; text-align: center; font-size: 0.8125rem; color: var(--muted);
+}
+.t3-pr-placeholder-body[role="alert"] svg { color: var(--warning); }
+
+/* PR/issue detail inside Pull requests and Saker (replaces the list). */
+.t3-reviews-detail { display: flex; flex-direction: column; min-height: min(70dvh, 40rem); }
+.t3-reviews:not(.t3-reviews-embedded) .t3-reviews-detail {
+  border: 1px solid var(--border); border-radius: 0.75rem; overflow: hidden; background: var(--surface);
+}
+.t3-reviews-embedded .t3-reviews-detail { flex: 1; min-height: 0; }
+.t3-reviews-back {
+  display: inline-flex; align-items: center; gap: 0.35rem; align-self: flex-start; margin: 0.45rem 0.55rem 0.1rem;
+  padding: 0.2rem 0.45rem; border-radius: 0.4rem; font-size: 0.75rem; color: var(--muted);
+}
+.t3-reviews-back:hover { background: var(--hover); color: var(--text); }
+.t3-reviews-detail > .t3-pr-frame { flex: 1; min-height: 0; }
+
+/* PR detail opened from the Thread details card. */
+.t3-pr-modal-body { display: flex; flex-direction: column; height: min(46rem, calc(100dvh - 7rem)); min-height: 0; }
+.t3-pr-modal-body > .t3-pr-frame { flex: 1; min-height: 0; }
