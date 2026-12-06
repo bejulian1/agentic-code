@@ -1,0 +1,54 @@
+/* Queue / steer strip above the composer. Built on theme.css tokens so every preset follows. */
+.t3-queue {
+  margin: 0 0 0.4rem; border: 1px solid var(--border); border-radius: 0.75rem; background: var(--surface);
+  box-shadow: var(--elev-float); overflow: hidden;
+}
+.t3-queue-head {
+  display: flex; align-items: center; gap: 0.4rem; padding: 0.35rem 0.65rem; border-bottom: 1px solid var(--border);
+  font-size: 0.6875rem; font-weight: 550; color: var(--muted);
+}
+.t3-queue-hint { margin-left: auto; font-weight: 400; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.t3-queue-list { display: grid; max-height: 12.5rem; overflow-y: auto; }
+.t3-queue-row {
+  display: flex; align-items: center; gap: 0.5rem; min-width: 0; padding: 0.3rem 0.4rem 0.3rem 0.6rem;
+  font-size: 0.8125rem; color: var(--text);
+}
+.t3-queue-row + .t3-queue-row { border-top: 1px solid var(--border); }
+.t3-queue-row:hover { background: var(--hover); }
+.t3-queue-row[data-editing] { align-items: flex-start; background: var(--hover); }
+.t3-queue-row[aria-busy="true"] { opacity: 0.65; }
+.t3-queue-pos {
+  display: inline-grid; place-items: center; flex: none; width: 1.15rem; height: 1.15rem; border-radius: 999px;
+  background: var(--surface-raised); font-size: 0.625rem; font-weight: 650; color: var(--muted); font-variant-numeric: tabular-nums;
+}
+.t3-queue-row[data-mode="steer"] .t3-queue-pos { background: var(--selected); color: var(--accent-fg); }
+.t3-queue-text { flex: 1; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.t3-queue-text em { color: var(--faint); }
+.t3-queue-badge {
+  display: inline-flex; align-items: center; gap: 0.2rem; flex: none; height: 1.15rem; padding: 0 0.4rem; border-radius: 0.35rem;
+  background: var(--surface-raised); font-size: 0.6875rem; color: var(--muted);
+}
+.t3-queue-badge[data-tone="accent"] { background: var(--selected); color: var(--accent-fg); }
+.t3-queue-actions { display: flex; align-items: center; gap: 0.15rem; flex: none; }
+.t3-queue-btn {
+  display: inline-flex; align-items: center; gap: 0.3rem; height: 1.5rem; padding: 0 0.55rem; border-radius: 0.45rem;
+  border: 1px solid var(--border-strong); font-size: 0.75rem; font-weight: 550; color: var(--text); background: var(--surface);
+}
+.t3-queue-btn:hover:not(:disabled) { background: var(--hover); }
+.t3-queue-btn[data-variant="steer"] { border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent-fg); }
+.t3-queue-btn[data-variant="steer"]:hover:not(:disabled) { background: var(--selected); }
+.t3-queue-btn[data-variant="primary"] { border-color: transparent; background: var(--primary); color: var(--on-accent); }
+.t3-queue-btn[data-variant="primary"]:hover:not(:disabled) { background: var(--primary-hover); }
+.t3-queue-btn:disabled, .t3-queue-icon:disabled { opacity: 0.5; cursor: default; }
+.t3-queue-icon { display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; border-radius: 0.4rem; color: var(--muted); }
+.t3-queue-icon:hover:not(:disabled) { background: var(--hover); color: var(--text); }
+.t3-queue-icon[data-variant="danger"]:hover:not(:disabled) { color: var(--danger); }
+.t3-queue-btn:focus-visible, .t3-queue-icon:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.t3-queue-edit { display: grid; flex: 1; gap: 0.35rem; min-width: 0; }
+.t3-queue-edit textarea {
+  width: 100%; resize: vertical; padding: 0.4rem 0.5rem; border: 1px solid var(--border-strong); border-radius: 0.5rem;
+  background: var(--bg); font: inherit; color: var(--text); outline: none;
+}
+.t3-queue-edit textarea:focus { border-color: var(--ring); }
+.t3-queue-edit-actions { display: flex; justify-content: flex-end; gap: 0.3rem; }
+.t3-queue-error { padding: 0.3rem 0.65rem; border-top: 1px solid var(--border); font-size: 0.75rem; color: var(--danger); }

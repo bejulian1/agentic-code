@@ -1,7 +1,10 @@
-const { app, BrowserWindow, BrowserView, WebContentsView, dialog, ipcMain, session, shell } = require("electron");
+const { app, BrowserWindow, BrowserView, WebContentsView, dialog, ipcMain, screen, session, shell } = require("electron");
 const { spawn } = require("node:child_process");
+const { mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { homedir } = require("node:os");
 const { createInterface } = require("node:readline");
 const { join } = require("node:path");
+const { MIN_WINDOW_SIZE, safeExternalUrl, sanitizeWindowState, serializeWindowState, webUrl } = require("./desktop-policy.cjs");
 
 const serverEntry = join(__dirname, "..", "..", "server", "src", "index.ts");
 const serverProgram = `
@@ -22,6 +25,30 @@ const serverProgram = `
 `;
 
 const securePreferences = { sandbox: true, contextIsolation: true, nodeIntegration: false };
+
+// Same data directory as the server (server/src/index.ts), so all local state lives together.
+const dataDir = process.env.AGENTIC_CODE_DATA_DIR || join(homedir(), ".local", "share", "agentic-code");
+const windowStateFile = join(dataDir, "window-state.json");
+
+/** Saved bounds, validated against the displays that exist now. */
+function loadWindowState() {
+  let raw = null;
+  try { raw = JSON.parse(readFileSync(windowStateFile, "utf8")); } catch { /* First start or unreadable: use defaults. */ }
+  return sanitizeWindowState(raw, screen.getAllDisplays().map((display) => display.workArea));
+}
+
+/** @param {import("electron").BrowserWindow} win */
+function saveWindowState(win) {
+  if (win.isDestroyed()) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const temporary = `${windowStateFile}.${process.pid}.tmp`;
+    writeFileSync(temporary, serializeWindowState({ bounds: win.getNormalBounds(), isMaximized: win.isMaximized() }), { mode: 0o600 });
+    renameSync(temporary, windowStateFile);
+  } catch (error) {
+    console.error("Could not save the window state:", error);
+  }
+}
 
 /** @type {import("node:child_process").ChildProcessWithoutNullStreams | null} */
 let serverProcess = null;
@@ -91,14 +118,6 @@ async function waitForHealth(origin) {
   if (!shuttingDown) throw new Error("The local Agentic Code server did not pass its health check.");
 }
 
-/** @param {unknown} value */
-function webUrl(value) {
-  if (typeof value !== "string" || !/^https?:\/\//i.test(value) || /[\\\x00-\x20\x7f]/.test(value)) return null;
-  if (!URL.canParse(value)) return null;
-  const url = new URL(value);
-  return url.hostname && !url.username && !url.password && ["http:", "https:"].includes(url.protocol) ? url : null;
-}
-
 /** @param {import("electron").WebContents} contents @param {(url: string) => boolean} mayNavigate */
 function guardNavigation(contents, mayNavigate) {
   /** @param {import("electron").NavigationEvent} event @param {string} [legacyUrl] */
@@ -112,10 +131,28 @@ function guardNavigation(contents, mayNavigate) {
 
 /** @param {string} origin */
 async function openWindow(origin) {
+  const saved = loadWindowState();
   const win = new BrowserWindow({
-    title: "Agentic Code", width: 1280, height: 840, show: false,
+    title: "Agentic Code", width: saved.width, height: saved.height,
+    ...(saved.x !== undefined && saved.y !== undefined && { x: saved.x, y: saved.y }),
+    minWidth: MIN_WINDOW_SIZE.width, minHeight: MIN_WINDOW_SIZE.height, show: false,
     backgroundColor: "#0b0c0f",
-    webPreferences: { ...securePreferences, preload: join(__dirname, "preload.cjs") },
+    webPreferences: {
+      ...securePreferences, preload: join(__dirname, "preload.cjs"),
+      additionalArguments: [`--agentic-code-version=${app.getVersion()}`],
+    },
+  });
+  if (saved.isMaximized) win.maximize();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let saveTimer;
+  const scheduleSave = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveWindowState(win), 500);
+  };
+  for (const event of /** @type {const} */ (["resize", "move", "maximize", "unmaximize"])) win.on(event, scheduleSave);
+  win.on("close", () => {
+    clearTimeout(saveTimer);
+    saveWindowState(win);
   });
   const localPort = new URL(origin).port;
   const previewSession = session.fromPartition("agentic-code-preview");
@@ -127,8 +164,9 @@ async function openWindow(origin) {
     callback({ cancel: URL.canParse(url) && new URL(url).port === localPort });
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    const target = webUrl(url);
-    if (target && target.origin !== origin) void shell.openExternal(target.href).catch(console.error);
+    // Links leave the app only through the allowlist (web and editor deep links); the app never opens windows.
+    const target = safeExternalUrl(url);
+    if (target && webUrl(target)?.origin !== origin) void shell.openExternal(target).catch(console.error);
     return { action: "deny" };
   });
   guardNavigation(win.webContents, (url) => webUrl(url)?.origin === origin);
@@ -187,7 +225,7 @@ async function openWindow(origin) {
     }
   }
 
-  const channels = ["preview:open", "preview:navigate", "preview:close", "dialog:pickFolder"];
+  const channels = ["preview:open", "preview:navigate", "preview:close", "dialog:pickFolder", "shell:openExternal"];
   ipcMain.handle("preview:open", (event, url) => { assertAppFrame(event); return loadPreview(url); });
   ipcMain.handle("preview:navigate", (event, url) => { assertAppFrame(event); return loadPreview(url); });
   ipcMain.handle("preview:close", (event) => { assertAppFrame(event); closePreview(); });
@@ -195,6 +233,12 @@ async function openWindow(origin) {
     assertAppFrame(event);
     const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0] ?? null;
+  });
+  ipcMain.handle("shell:openExternal", async (event, url) => {
+    assertAppFrame(event);
+    const target = safeExternalUrl(url);
+    if (!target) throw new Error("Only https, http and editor links (vscode, cursor, zed) can be opened.");
+    await shell.openExternal(target);
   });
   win.on("resize", layoutPreview);
   win.on("closed", () => {
@@ -221,7 +265,15 @@ function ensureWindow() {
 
 app.whenReady().then(ensureWindow);
 app.on("activate", ensureWindow);
+// The local server belongs to the window: closing the last window quits and stops it on every platform.
 app.on("window-all-closed", () => app.quit());
+// Ctrl+C in the launching terminal or a service manager stop goes through the same graceful path.
+for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) process.once(signal, () => app.quit());
+// Last resort if the quit was forced past before-quit: never leave an orphaned server behind.
+app.on("will-quit", () => {
+  const child = serverProcess;
+  if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+});
 app.on("before-quit", (event) => {
   shuttingDown = true;
   const child = serverProcess;

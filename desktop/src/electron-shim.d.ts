@@ -25,18 +25,20 @@ declare module "electron" {
     nodeIntegration: boolean;
     preload?: string;
     session?: Session;
+    additionalArguments?: string[];
   }
   interface Bounds { x: number; y: number; width: number; height: number }
   export const app: {
     whenReady(): Promise<void>;
-    on(event: "activate" | "window-all-closed", listener: () => void): void;
+    getVersion(): string;
+    on(event: "activate" | "window-all-closed" | "will-quit", listener: () => void): void;
     on(event: "before-quit", listener: (event: Event) => void): void;
     quit(): void;
   };
   export class BrowserWindow {
     constructor(options: {
-      title: string; width: number; height: number; show: boolean; backgroundColor: string;
-      webPreferences: WebPreferences;
+      title: string; width: number; height: number; x?: number; y?: number; minWidth?: number; minHeight?: number;
+      show: boolean; backgroundColor: string; webPreferences: WebPreferences;
     });
     static getAllWindows(): BrowserWindow[];
     contentView: { addChildView(view: WebContentsView): void; removeChildView(view: WebContentsView): void };
@@ -44,10 +46,13 @@ declare module "electron" {
     addBrowserView(view: BrowserView): void;
     removeBrowserView(view: BrowserView): void;
     getContentSize(): [number, number];
+    getNormalBounds(): Bounds;
+    isMaximized(): boolean;
+    maximize(): void;
     isDestroyed(): boolean;
     loadURL(url: string): Promise<void>;
     show(): void;
-    on(event: "resize" | "closed", listener: () => void): void;
+    on(event: "resize" | "move" | "maximize" | "unmaximize" | "close" | "closed", listener: () => void): void;
     once(event: "ready-to-show", listener: () => void): void;
   }
   export class WebContentsView {
@@ -68,8 +73,10 @@ declare module "electron" {
     invoke(channel: "preview:open" | "preview:navigate", url: string): Promise<void>;
     invoke(channel: "preview:close"): Promise<void>;
     invoke(channel: "dialog:pickFolder"): Promise<string | null>;
+    invoke(channel: "shell:openExternal", url: string): Promise<void>;
   };
   export const contextBridge: { exposeInMainWorld(key: string, api: object): void };
   export const session: { fromPartition(partition: string): Session };
   export const shell: { openExternal(url: string): Promise<void> };
+  export const screen: { getAllDisplays(): { workArea: Bounds }[] };
 }

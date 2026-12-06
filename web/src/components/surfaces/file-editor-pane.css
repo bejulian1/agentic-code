@@ -1,0 +1,61 @@
+/* File preview / editor pane. The editor and its gutter share font metrics so line numbers stay aligned. */
+.t3-fe { --fe-line: 1.6; --fe-font: 0.75rem; display: flex; flex-direction: column; height: 100%; min-height: 0; background: var(--surface); color: var(--text); }
+.t3-fe-toolbar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; padding: 0.4rem 0.6rem; border-bottom: 1px solid var(--border);
+  font-size: 0.75rem; color: var(--muted);
+}
+.t3-fe-path {
+  display: inline-flex; align-items: center; gap: 0.4rem; flex: 1 1 8rem; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  font: 0.71875rem var(--font-mono); color: var(--text); direction: rtl; text-align: left;
+}
+.t3-fe-dirty { flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--warning); }
+.t3-fe-lang { padding: 0 0.4rem; border-radius: 0.3rem; background: var(--hover); font-size: 0.6875rem; }
+.t3-fe-saved { display: inline-flex; align-items: center; gap: 0.2rem; color: var(--success); }
+.t3-fe-modes { display: inline-flex; padding: 2px; border-radius: 0.5rem; background: var(--hover); }
+.t3-fe-modes button {
+  display: inline-flex; align-items: center; gap: 0.3rem; height: 1.45rem; padding: 0 0.55rem; border-radius: 0.38rem; font-size: 0.71875rem; color: var(--muted);
+}
+.t3-fe-modes button[aria-checked="true"] { background: var(--surface); color: var(--text); box-shadow: 0 1px 2px var(--shadow-near); }
+.t3-fe-modes button:disabled { opacity: 0.45; cursor: default; }
+.t3-fe-btn {
+  display: inline-flex; align-items: center; gap: 0.3rem; height: 1.6rem; padding: 0 0.55rem; border: 1px solid var(--border-strong);
+  border-radius: 0.45rem; background: var(--surface); font-size: 0.71875rem; font-weight: 560; color: var(--text); white-space: nowrap;
+}
+.t3-fe-btn:hover:not(:disabled) { background: var(--hover); }
+.t3-fe-btn[data-variant="primary"] { border-color: transparent; background: var(--primary); color: var(--on-accent); }
+.t3-fe-btn[data-variant="primary"]:hover:not(:disabled) { background: var(--primary-hover); }
+.t3-fe-btn[data-variant="danger"] { border-color: color-mix(in srgb, var(--danger) 45%, transparent); color: var(--danger); }
+.t3-fe-btn:disabled { opacity: 0.5; cursor: default; }
+.t3-fe-btn:focus-visible, .t3-fe-modes button:focus-visible, .t3-fe-preview:focus-visible { outline: 2px solid var(--ring); outline-offset: -2px; }
+.t3-fe-banner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; padding: 0.55rem 0.75rem; border-bottom: 1px solid var(--border);
+  font-size: 0.75rem; line-height: 1.45;
+}
+.t3-fe-banner p { flex: 1 1 14rem; }
+.t3-fe-banner[data-tone="warning"] { background: color-mix(in srgb, var(--warning) 9%, transparent); }
+.t3-fe-banner[data-tone="warning"] > svg { color: var(--warning); }
+.t3-fe-banner[data-tone="danger"] { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
+.t3-fe-banner-actions { display: flex; gap: 0.35rem; }
+.t3-fe-empty { padding: 0.75rem 1rem; font-size: 0.75rem; color: var(--faint); }
+.t3-fe-preview { flex: 1; min-height: 0; overflow: auto; padding: 0.4rem 0; background: var(--code-bg, var(--surface)); font: var(--fe-font)/var(--fe-line) var(--font-mono); }
+.t3-fe-line { display: grid; grid-template-columns: 3.4rem max-content; white-space: pre; tab-size: 2; }
+.t3-fe-line:hover { background: var(--hover); }
+.t3-fe-line[data-highlight] { background: color-mix(in srgb, var(--warning) 16%, transparent); box-shadow: inset 2px 0 0 var(--warning); }
+.t3-fe-num {
+  padding-right: 0.9rem; text-align: right; color: var(--faint); user-select: none; font: inherit; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+.t3-fe-num:hover { color: var(--accent-fg); text-decoration: underline; }
+.t3-fe-line[data-highlight] .t3-fe-num { color: var(--text); }
+.t3-fe-editor { position: relative; display: flex; flex: 1; min-height: 0; background: var(--code-bg, var(--surface)); }
+.t3-fe-gutter, .t3-fe-textarea { margin: 0; padding: 0.4rem 0; font: var(--fe-font)/var(--fe-line) var(--font-mono); tab-size: 2; }
+.t3-fe-gutter {
+  flex: none; width: 3.4rem; padding-right: 0.9rem; padding-bottom: 2rem; overflow: hidden; text-align: right; color: var(--faint);
+  user-select: none; font-variant-numeric: tabular-nums; border-right: 1px solid var(--border);
+}
+.t3-fe-textarea {
+  flex: 1; min-width: 0; padding-left: 0.75rem; padding-right: 0.75rem; resize: none; border: 0; outline: none; background: transparent;
+  color: var(--text); white-space: pre; overflow: auto; caret-color: var(--accent-fg);
+}
+.t3-fe-textarea::selection { background: color-mix(in srgb, var(--accent) 30%, transparent); }
+.t3-fe-spin { animation: t3-fe-spin 900ms linear infinite; }
+@keyframes t3-fe-spin { to { transform: rotate(360deg); } }
