@@ -188,7 +188,7 @@ test("scheduled tasks parse schedules, validate drafts and persist an immutable 
   for (const text of ["Bruker innstillinger for", "Alle prosjekter", "på tvers av", "Alle miljøer", "Planlagte oppgaver", "Ny oppgave",
     "Ingen planlagte oppgaver"]) assert.ok(empty.includes(text), `missing ${text}`);
   const listed = render(createElement(ScheduledTasksSettingsV2, { settings: { scheduledTasks: edited }, save, projects, onRunTask: () => {} }));
-  for (const text of ["Morgen", "Hverdager kl. 09:00 · Agentic · Pauset", "Oppsummer PR-er", "Kjør «Morgen» nå", "Slett «Morgen»"]) {
+  for (const text of ["Morgen", "Hverdager kl. 09:00 · Agentic · Pauset", "Oppsummer PR-er", "Klargjør «Morgen» i utkast", "Slett «Morgen»"]) {
     assert.ok(listed.includes(text), `missing ${text}`);
   }
 });

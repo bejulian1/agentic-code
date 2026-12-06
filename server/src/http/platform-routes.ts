@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ANTIGRAVITY_API_KEY, type McpServerPatch, type WsServerEvent } from "../../../shared/protocol.ts";
+import { checkProviderIsolation } from "../agents/runtime.ts";
 import { canonicalAgentId, type AgentRegistry } from "../agents.ts";
 import type { AuthSessions } from "../agents/auth-sessions.ts";
 import type { AppStore } from "../db.ts";
@@ -146,9 +147,20 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     json(store.secrets.list());
   } else if (secret && (method === "PUT" || method === "DELETE")) {
     const key = validateSecretKey(decodeURIComponent(secret[1]));
-    const result = method === "PUT"
-      ? store.secrets.put(key, string(fields(await body(), new Set(["value"])).value, "hemmelig verdi", 32_768))
-      : store.secrets.remove(key);
+    let result;
+    if (method === "PUT") {
+      const value = string(fields(await body(), new Set(["value"])).value, "hemmelig verdi", 32_768);
+      const environment = /^env\.(agent|custom|instance)\.(.+)\.([a-z_][a-z0-9_]*)$/i.exec(key);
+      if (environment) {
+        const [, scope, id, name] = environment;
+        const instances = store.getSettings().providerInstances;
+        const instance = scope === "instance" ? instances.find(item => item.id === id) : undefined;
+        if (scope === "instance" && !instance) invalid("Ukjent leverandørinstans.");
+        checkProviderIsolation(instance?.baseAgentId ?? canonicalAgentId(id), { envVars: { [name]: value } }, instance?.profileDir,
+          instances.filter(item => item !== instance).map(item => item.profileDir));
+      }
+      result = store.secrets.put(key, value);
+    } else store.secrets.remove(key);
     if (key === ANTIGRAVITY_API_KEY || key.startsWith("env.")) {
       if (key === ANTIGRAVITY_API_KEY) agents.invalidate("acp:antigravity");
       const settings = store.getPublicSettings();

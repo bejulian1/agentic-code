@@ -183,7 +183,7 @@ export function MaintenanceSettingsV2({
           </select>
         </SettingRow>
         <ToggleRow label="Hold maskinen våken mens agenter jobber" checked={settings.keepAwakeWhileWorking} disabled={busy}
-          detail="Hindrer maskinen i å gå i dvale mens agenter jobber, og lar den sove når de er ferdige. Å lukke lokket på en bærbar setter den fortsatt i dvale."
+          detail="Forhåndsvisning · Hindrer maskinen i å gå i dvale mens agenter jobber, og lar den sove når de er ferdige. Å lukke lokket på en bærbar setter den fortsatt i dvale."
           onChange={(keepAwakeWhileWorking) => patch({ keepAwakeWhileWorking })} />
       </SettingsGroup>
 
@@ -208,7 +208,7 @@ export function MaintenanceSettingsV2({
                   <ul className="grid gap-1">
                     {lastRun.items.map((item, index) => (
                       <li key={`${item}-${index}`} className="flex min-w-0 items-baseline gap-2">
-                        <span className="t3-truncate t3-number text-xs">{item}</span>
+                        <span className="t3-truncate t3-number text-xs">{/^(Fjernet|Beholdt): /.test(item) ? item : `${index < lastRun.removed ? "Fjernet" : "Beholdt"}: ${item}`}</span>
                       </li>
                     ))}
                   </ul>
@@ -593,7 +593,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
 
   async function run(task: ScheduledTask) {
     setError("");
-    try { await onRunTask?.(task); setNotice(`«${task.name}» er startet.`); }
+    try { await onRunTask?.(task); setNotice(`Klargjort i utkast · ${task.name}`); }
     catch (failure) { setError(actionError(failure)); }
   }
 
@@ -610,7 +610,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
 
       <section className="grid min-w-0 gap-2.5" data-setting="Planlagte oppgaver">
         <div className="flex min-h-7 items-center justify-between gap-3 px-1">
-          <h3 className="text-[0.95rem] font-semibold tracking-tight">Planlagte oppgaver</h3>
+          <h3 className="text-[0.95rem] font-semibold tracking-tight">Planlagte oppgaver <small className="t3-muted">Forhåndsvisning</small></h3>
           <button type="button" className={`${buttonClass} text-muted`} disabled={busy || (editing !== null && editing.id === undefined)}
             onClick={() => { setNotice(""); setEditing({ draft: { ...EMPTY_DRAFT, projectId: projectScope || (projects.length === 1 ? projects[0].id : null) } }); }}>
             <Plus size={14} aria-hidden="true" /> Ny oppgave
@@ -630,7 +630,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
           <div className="t3-settings-card gap-1">
             <strong className="font-medium">Ingen planlagte oppgaver</strong>
             <p className="t3-muted text-sm">
-              {tasks.length ? "Ingen oppgaver passer til valgt miljø og prosjekt." : "Lag en oppgave som starter en tråd med en fast melding på et tidspunkt eller et intervall."}
+              {tasks.length ? "Ingen oppgaver passer til valgt miljø og prosjekt." : "Lagre en melding og en tidsplan. Meldingen kan klargjøres manuelt i et utkast."}
             </p>
           </div>
         ) : (
@@ -656,7 +656,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
                   </div>
                   <div className="flex shrink-0 items-center gap-1">
                     {onRunTask && (
-                      <button type="button" className="t3-icon-button" aria-label={`Kjør «${task.name}» nå`} title="Kjør nå"
+                      <button type="button" className="t3-icon-button" aria-label={`Klargjør «${task.name}» i utkast`} title="Klargjør i utkast"
                         disabled={busy} onClick={() => void run(task)}><Play size={14} aria-hidden="true" /></button>
                     )}
                     <button type="button" className="t3-icon-button" aria-label={`Rediger «${task.name}»`} title="Rediger" disabled={busy}
@@ -672,7 +672,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
                 </div>
                 {confirmDelete === task.id && (
                   <div className="t3-confirm" role="group" aria-label="Bekreft sletting">
-                    <p>Slette «{task.name}»? Tråder den allerede har startet, blir stående.</p>
+                    <p>Slette oppgaven «{task.name}» og tidsplanen?</p>
                     <div className="t3-panel-actions">
                       <button type="button" className={buttonClass} onClick={() => setConfirmDelete(null)}>Avbryt</button>
                       <button type="button" className={`${outlineButtonClass} t3-danger-text`} disabled={busy}

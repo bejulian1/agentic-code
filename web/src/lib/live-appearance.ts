@@ -5,7 +5,7 @@
  */
 import type { AppSettings } from "../../../shared/protocol.ts";
 import {
-  appearanceExtraStyle, customThemeProperties, readAppearanceExtra, type CustomTheme,
+  APPEARANCE_EXTRA_DEFAULTS, appearanceExtraStyle, customThemeProperties, readAppearanceExtra, type CustomTheme,
 } from "../components/settings/appearance-v2-model.ts";
 import { diffPaletteTokens } from "../components/settings/diffs-settings-model.ts";
 
@@ -46,15 +46,15 @@ export function liveAppearance(settings: Partial<AppSettings>): LiveAppearance {
     properties["--ui-contrast"] = style.properties["--ui-contrast"];
     attributes.uiContrast = String(extra.contrast);
   }
-  if (typeof settings.glassOpacity === "number") {
+  if (extra.glassOpacity !== APPEARANCE_EXTRA_DEFAULTS.glassOpacity) {
     properties["--glass-opacity"] = style.properties["--glass-opacity"];
     attributes.glass = String(extra.glassOpacity);
   }
-  if (typeof settings.uiFontSizePx === "number") {
+  if (extra.uiFontSizePx !== APPEARANCE_EXTRA_DEFAULTS.uiFontSizePx) {
     properties["--ui-font-size"] = style.properties["--ui-font-size"];
     attributes.uiFontSize = String(extra.uiFontSizePx);
   }
-  if (typeof settings.monoFontSizePx === "number") {
+  if (extra.monoFontSizePx !== APPEARANCE_EXTRA_DEFAULTS.monoFontSizePx) {
     properties["--mono-font-size"] = style.properties["--mono-font-size"];
     attributes.monoFontSize = String(extra.monoFontSizePx);
   }

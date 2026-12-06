@@ -74,5 +74,5 @@ export async function cleanupWorkspaces(store: AppStore, runner: TurnRunner, ter
       kept.push(path);
     }
   }
-  return { at: Date.now(), removed: removed.length, kept: kept.length, items: [...removed, ...kept].slice(0, 512) };
+  return { at: Date.now(), removed: removed.length, kept: kept.length, items: [...removed.map(path => `Fjernet: ${path}`), ...kept.map(path => `Beholdt: ${path}`)].slice(0, 512) };
 }

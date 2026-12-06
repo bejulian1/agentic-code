@@ -66,7 +66,7 @@ test("wizard providers map to official catalog harnesses in T3 order", () => {
 
 test("instance IDs are validated and auto-suggested", () => {
   const { validateInstanceId, suggestInstanceId, instanceIdBase, INSTANCE_ID_PATTERN } = wizard;
-  assert.equal(INSTANCE_ID_PATTERN.source, "^[a-zA-Z0-9_-]+$");
+  assert.equal(INSTANCE_ID_PATTERN.source, "^[a-zA-Z0-9][a-zA-Z0-9_-]*$");
   for (const valid of ["codex_2", "antigravity_2", "Work-Account", "a"]) assert.equal(validateInstanceId(valid, ["codex"]), null, valid);
   for (const invalid of ["", "  ", "codex 2", "codex.2", "æøå", "codex/2", "x".repeat(65)]) {
     assert.equal(typeof validateInstanceId(invalid), "string", JSON.stringify(invalid));
@@ -74,6 +74,12 @@ test("instance IDs are validated and auto-suggested", () => {
   assert.match(validateInstanceId("CODEX_2", ["codex_2"]) ?? "", /i bruk/);
   assert.equal(suggestInstanceId("codex", ["codex"]), "codex_2");
   assert.equal(suggestInstanceId("codex", ["codex", "codex_2", "CODEX_3"]), "codex_4");
+  const accounts = ["codex", "inst:codex:codex_2", "inst:codex:codex_3"];
+  assert.equal(suggestInstanceId("codex", accounts), "codex_4");
+  assert.match(validateInstanceId("CODEX_3", accounts) ?? "", /i bruk/);
+  assert.match(validateInstanceId("codex_3_", accounts) ?? "", /i bruk/);
+  assert.ok(validateInstanceId("_invalid"));
+  assert.ok(wizard.validateAcpCommand("/bin/gemini"));
   assert.equal(suggestInstanceId("antigravity", ["antigravity"]), "antigravity_2");
   assert.equal(suggestInstanceId("opencode", []), "opencode");
   assert.equal(instanceIdBase("Min Ågent!"), "min_agent");
@@ -128,6 +134,13 @@ test("isolation guard rejects cross-provider logins and shared credential direct
   assert.ok(one({ instanceId: "claude_2", kind: "claude", config: {} }).length > 0);
   const work = { instanceId: "codex_2", kind: "codex" as const, config: { homePath: "~/.codex", shadowHomePath: "~/.codex-t3/work" } };
   assert.ok(one({ ...work, instanceId: "codex_3" }, [work]).some((problem) => problem.includes("codex_2")));
+  for (const name of ["Pi", "OpenCode", "Cursor", "Copilot", "t3"]) {
+    assert.ok(one({ ...work, config: { shadowHomePath: "C:\\Users\\me\\." + name + "\\profile" } }).length);
+  }
+  for (const key of ["HOME", "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "DBUS_SESSION_BUS_ADDRESS", "PI_CODING_AGENT_DIR"]) {
+    assert.ok(isolationViolations({ ...work, config: { envVars: { [key]: "/elsewhere" } } }, [], true).length);
+  }
+  assert.deepEqual(isolationViolations({ ...work, config: {} }, [], true), []);
   // Each provider may use its own variables.
   assert.deepEqual(one({ ...work, config: { ...work.config, envVars: { CODEX_HOME: "~/.codex" } } }, [work]), []);
   assert.deepEqual(one({ instanceId: "claude_2", kind: "claude", config: { homePath: "~/.claude-t3/claude_2" } }), []);

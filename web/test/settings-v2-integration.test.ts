@@ -9,7 +9,7 @@ import { ApiRequestError, createApi, isFileConflict, isQueuedDelivery } from "..
 import { commandForV2, threadJumpIndex, whenMatches } from "../src/lib/keybindings-v2-dispatch.ts";
 import { applyLiveAppearance, appearanceExtraSettingsPatch, liveAppearance } from "../src/lib/live-appearance.ts";
 import {
-  builtinProviderMeta, draftToCreateInstance, instanceWireId, patchToUpdateInstance, shortInstanceId, wireInstanceToDraft,
+  builtinProviderMeta, instanceEnvChanges, maskedInstanceEnv, draftToCreateInstance, instanceWireId, patchToUpdateInstance, shortInstanceId, wireInstanceToDraft,
 } from "../src/lib/provider-instances.ts";
 import { normalizeSectionId, rankSettings, SETTINGS_GROUPS, SETTINGS_SECTIONS, textMatches } from "../src/lib/settings-compat.ts";
 import { appearanceCache } from "../src/lib/themes.ts";
@@ -165,7 +165,7 @@ test("instance patches keep stored secrets and paths outside the profile", () =>
   const patch = patchToUpdateInstance({ label: "Ny", config: { launchArgs: ["-v"], shadowHomePath: "~/.codex" } }, wire);
   assert.deepEqual(patch, { name: "Ny", args: ["-v"] }, "env is untouched and a home outside the profile is dropped");
   assert.deepEqual(patchToUpdateInstance({ config: { envVars: {}, homePath: "/data/profiles/inst-codex-2/home" } }, wire),
-    { args: [], env: {}, homePath: "/data/profiles/inst-codex-2/home" });
+    { env: {}, homePath: "/data/profiles/inst-codex-2/home" });
   assert.deepEqual(patchToUpdateInstance({ accentColor: null, enabled: false, usageAccess: false }), { accentColor: null, enabled: false, usageAccess: false });
 
   const draft = wireInstanceToDraft(wire, ["inst:codex:codex_2"], (id) => id === "acp:codex" ? "codex" : null);
@@ -200,7 +200,7 @@ test("V2 shortcuts fire Mod+N, Mod+F, Mod+[ / Mod+], Mod+W, Mod+T and Mod+1..9 i
   assert.equal(threadJumpIndex("thread-jump-3"), 3);
   assert.equal(fire({ key: "3", ctrlKey: true }, { isDesktop: true, modelPickerOpen: true }), undefined);
   assert.equal(fire({ key: "f", code: "KeyF", ctrlKey: true }, { terminalFocus: true }), undefined, "the terminal keeps Ctrl+F");
-  assert.equal(fire({ key: "J", code: "KeyJ", ctrlKey: true, shiftKey: true }, { terminalFocus: true }), "terminal");
+  assert.equal(fire({ key: "J", code: "KeyJ", ctrlKey: true, shiftKey: true }, { terminalFocus: true }), undefined);
   // Overrides, unassignment and aliases with their own When context.
   assert.equal(fire({ key: "n", code: "KeyN", ctrlKey: true }, ctx, { "new-thread": "" }), undefined);
   assert.equal(fire({ key: "g", code: "KeyG", ctrlKey: true }, ctx, { "alias:palette:1": "Mod+G" }), "palette");
@@ -362,4 +362,42 @@ test("Reviews offers «Legg til prosjekt» without projects and a project switch
   assert.equal(reviewsProject([project("a"), project("b")], "a", "b")?.id, "a");
   const view = read("../src/components/ReviewsView.tsx");
   assert.ok(view.includes("Legg til prosjekt") && view.includes('aria-label="Velg prosjekt"'));
+});
+
+test("instance edits send only changed fields and preserve unrelated masked values", () => {
+  const id = "inst:antigravity:office";
+  const profileDir = "/data/profiles/" + id;
+  const wire = { id, baseAgentId: "acp:antigravity", name: "Office", profileDir };
+  const draft = wireInstanceToDraft(wire, [id], () => "antigravity");
+  assert.equal(draft.config.profileDir, profileDir);
+  assert.equal(draft.config.shadowHomePath, profileDir);
+  const metadata = Object.fromEntries(["FIRST", "SECOND", "THIRD", "ANTIGRAVITY_API_KEY"].map(key => [`env.instance.${id}.${key}`, {}]));
+  const original = maskedInstanceEnv(id, metadata, true);
+  assert.deepEqual(Object.keys(original), ["FIRST", "SECOND", "THIRD"]);
+  const envPatch = instanceEnvChanges(original, { FIRST: original.FIRST, SECOND: "changed", FOURTH: "new" });
+  assert.deepEqual(patchToUpdateInstance({ config: { envPatch } }), { envPatch: { SECOND: "changed", THIRD: null, FOURTH: "new" } });
+  assert.deepEqual(patchToUpdateInstance({ config: { binaryPath: "", antigravityApiKey: null } }), { binaryPath: "", antigravityApiKey: null });
+  assert.equal(draftToCreateInstance({ ...draft, instanceId: "office", config: { antigravityApiKey: "private" } }, "antigravity").antigravityApiKey, "private");
+});
+
+test("shortcut scopes protect editing and reserve modified Enter for the composer", () => {
+  const keyboard = key({ key: "o", ctrlKey: true });
+  for (const context of [{ modalOpen: true }, { menuOpen: true }, { terminalFocus: true }, { scope: "shortcutScope" as const }]) {
+    assert.equal(commandForV2(keyboard, {}, context, linux), undefined);
+  }
+  assert.equal(commandForV2(keyboard, { "when:editor-open-favorite": "terminalFocus" }, { terminalFocus: true }, linux), "editor-open-favorite");
+  assert.equal(commandForV2(key({ key: "o" }), { "editor-open-favorite": "O" }, { typing: true }, linux), undefined);
+  assert.equal(commandForV2(key({ key: "Enter", ctrlKey: true }), {}, { composerFocus: true, enterToSend: false }, linux), undefined);
+  assert.equal(commandForV2(key({ key: "Enter", ctrlKey: true }), {}, { composerFocus: true, enterToSend: true }, linux), "composer-steer-inverse");
+});
+
+test("wizard owners navigate after create and deletion names the affected instance", () => {
+  const app = read("../src/App.tsx");
+  assert.match(app, /if \(startLogin\) \{\s*session = await store.client.startAgentAuth\(created.id\)/);
+  assert.match(app, /setOverlay\(\{ kind: "settings", section: "providers", agentId: created.id, session/);
+  assert.doesNotMatch(read("../src/components/settings/AddProviderWizardV2.tsx"), /await onCreate[^;]*;\s*onClose\(\)/);
+  assert.match(read("../src/components/settings/ProvidersSettingsV2.tsx"), /Fjerne \$\{target.displayName\}.*profilmappen og lagret innlogging på disken slettes permanent/);
+  const modal = read("../src/components/SettingsModal.tsx");
+  assert.match(modal, /\.\.\.SETTINGS_V2_DEFAULTS/);
+  assert.doesNotMatch(modal, /<ThreadPreferences /);
 });

@@ -30,8 +30,10 @@ import { useCompletionNotifier } from "./lib/notify.ts";
 import { useRightPanel, type SurfaceKind } from "./state/right-panel.ts";
 import { useAppStore } from "./state/store.tsx";
 
+import type { AuthView } from "./components/ProviderSettings.tsx";
+
 type Overlay = { kind: "palette" | "add" }
-  | { kind: "settings"; section?: SettingsSectionId; agentId?: string }
+  | { kind: "settings"; section?: SettingsSectionId; agentId?: string; session?: AuthView }
   | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" }
   | { kind: "setup"; agentId?: string };
 
@@ -82,6 +84,14 @@ export function App() {
   const targetThread = overlay?.kind === "delete" || overlay?.kind === "review" ? threads.find(t => t.id === overlay.id) : null;
   const notify = (message: string) => setToast({ message });
   useCompletionNotifier(threads, store.threadId, store.preferences.notifyOnComplete);
+  useEffect(() => {
+    if (!settings.screenReaderWindowTitle || !thread) return;
+    const original = document.title;
+    const status = thread.awaitingApproval ? "Venter på godkjenning" : thread.running ? "Jobber"
+      : thread.lastStatus === "done" ? "Ferdig" : thread.lastStatus === "error" ? "Feilet" : thread.lastStatus === "stopped" ? "Stoppet" : "Klar";
+    document.title = `${status} · ${thread.title} · Agentic Code`;
+    return () => { document.title = original; };
+  }, [settings.screenReaderWindowTitle, thread?.id, thread?.title, thread?.running, thread?.awaitingApproval, thread?.lastStatus]);
   const legacyKeybindings = legacyOverridesV2(settings.keybindings);
 
   // Settings V2 appearance and diff colours apply live to <html>: contrast, glass, font sizes, narrow chat, HTML
@@ -238,13 +248,14 @@ export function App() {
       case "queue-edit-last": {
         const last = store.queue.at(-1);
         if (!thread || !last) return false;
+        if (store.draftText.length) { notify("Tøm utkastet før du redigerer en melding fra køen."); return true; }
         store.setDraftText(last.text);
         void store.removeQueuedTurn(thread.id, last.id).catch(reportError);
         return true;
       }
       case "composer-steer-inverse": {
         if (!store.running || !thread || !store.draftText.trim()) return false;
-        const inverse = (settings.followUpBehavior ?? "queue") === "queue" ? "steer" : "queue";
+        const inverse = (settings.followUpBehavior ?? "steer") === "queue" ? "steer" : "queue";
         void store.send(undefined, false, inverse).catch(reportError);
         return true;
       }
@@ -288,7 +299,13 @@ export function App() {
       if (event.defaultPrevented || event.repeat || event.isComposing) return;
       const modal = document.querySelector("dialog[open]:not(#workspace-sidebar)");
       const target = event.target instanceof HTMLElement ? event.target : null;
+      const scope = target?.closest("[data-shortcut-scope]");
+      const typing = !!target?.closest("input, textarea, select, [contenteditable=true]");
       const context: ShortcutContext = {
+        typing, enterToSend: settings.enterToSend, modalOpen: !!(overlay || modal || document.querySelector('[aria-modal="true"]')),
+        menuOpen: !!document.querySelector("[data-overflow]"), shortcutScope: !!scope,
+        scope: scope?.matches(".t3-right-panel") ? "rightPanelOpen"
+          : scope?.matches('[aria-label="Velg modell og tenkeinnsats"]') ? "modelPickerOpen" : scope ? "shortcutScope" : undefined,
         terminalFocus: !!target?.closest(".t3-terminal-surface, .t3-terminal, .xterm"),
         previewFocus: !!target?.closest(".md-html-card, iframe"),
         composerFocus: !!target?.closest("[data-composer-input]"),
@@ -297,12 +314,12 @@ export function App() {
         isDesktop: !narrow,
       };
       const command = commandForV2(event, settings.keybindings, context);
-      if (overlay?.kind === "palette") {
-        if (command === "palette") { event.preventDefault(); closeOverlay(); }
+      if (overlay?.kind === "palette" && command === "palette") {
+        event.preventDefault();
+        closeOverlay();
         return;
       }
-      if (overlay || modal) return;
-      const typing = !!target?.closest("input, textarea, select, [contenteditable=true]");
+      if (!command && (context.modalOpen || context.menuOpen || scope || context.terminalFocus)) return;
       const legacy = command && LEGACY_COMMANDS.has(command) ? command as CommandId : undefined;
       // Thread-scoped and composer commands need their thread or composer in view, as before.
       const blocked = !!command && ((THREAD_COMMANDS.has(command) && (!thread || usage || drawer)) ||
@@ -474,16 +491,16 @@ export function App() {
         void store.chooseModel(id, null).catch(reportError);
       }} />
     {overlay?.kind === "add" && <AddProjectModal onClose={closeOverlay} onCreate={async path => {
-      const created = await store.createProject({ path });
+      const created = await store.createProject({ path, defaultWorkspaceMode: settings.defaultProjectWorkspaceMode ?? "local" });
       setUsage(false);
       notify(`Prosjekt lagt til · ${created.name}`);
       // Pick a stack icon from the project files; the monogram stays when nothing is recognised.
-      if (!created.icon) void detectProjectIcon(store.client, created.id)
+      if (settings.autoDetectProjectIcons !== false && !created.icon) void detectProjectIcon(store.client, created.id)
         .then((icon) => icon ? store.updateProject(created.id, { icon }) : undefined).catch(() => {});
     }} />}
     {overlay?.kind === "settings" && <SettingsModal settings={settings} agents={agents} gitHosts={store.data?.gitHosts}
       projects={projects} threads={threads} appVersion={store.data?.version}
-      initialTab={overlay.section} initialAgentId={overlay.agentId}
+      initialTab={overlay.section} initialAgentId={overlay.agentId} initialAuthSession={overlay.session}
       renderAgentIcon={renderAgentIcon} renderGitHostIcon={renderGitHostIcon} onClose={closeOverlay}
       onUpdateSettings={store.updateSettings} onProbeAgent={store.probeAgent} onAutoDetect={store.autoDetectAgents}
       onOpenProjectSettings={id => show({ kind: "project", id })}
@@ -496,24 +513,31 @@ export function App() {
       }}
       onRunCleanup={store.runMaintenanceCleanup} onSaveSecret={store.setSecret} onDeleteSecret={store.deleteSecret}
       onRunScheduledTask={task => {
-        if (!task.projectId) return;
+        if (!task.projectId) throw new Error("Velg et prosjekt for oppgaven før du klargjør utkastet.");
         setOverlay(null);
         navigateWorkspace();
         store.startDraftWith(task.projectId, task.prompt);
-        notify(`«${task.name}» er klar i en ny tråd. Send når du vil.`);
+        notify(`Klargjort i utkast · ${task.name}`);
       }}
       onDataChanged={store.refresh} />}
     {overlay?.kind === "setup" && <AddProviderWizardV2 agents={agents} renderAgentIcon={renderAgentIcon} onClose={closeOverlay}
       initialKind={overlay.agentId ? providerKindForAgentId(overlay.agentId) ?? undefined : undefined}
-      existingInstances={(settings.providerInstances ?? []).map(instance =>
-        wireInstanceToDraft(instance, settings.enabledAgents, providerKindForAgentId)).map(({ instanceId, kind, config }) => ({ instanceId, kind, config }))}
-      onCreate={async (draft) => {
+      existingInstances={[...(settings.customAgents ?? []).map(agent => ({ instanceId: agent.id, kind: "acp-local" as const })),
+        ...(settings.providerInstances ?? []).map(instance =>
+        wireInstanceToDraft(instance, settings.enabledAgents, providerKindForAgentId))]}
+      onCreate={async (draft, { startLogin }) => {
         const created = await createProviderFromDraft(draft, {
           settings, saveSettings: store.updateSettings, createInstance: store.createProviderInstance,
         });
-        notify(`${draft.label} er lagt til`);
-        // Sign-in and the rest of the setup continue in Leverandører with the new provider selected.
-        setOverlay({ kind: "settings", section: "providers", agentId: created.id });
+        let session: AuthView | undefined;
+        try {
+          if (startLogin) {
+            session = await store.client.startAgentAuth(created.id);
+            if (session.authUrl && /^https?:\/\//i.test(session.authUrl)) window.open(session.authUrl, "_blank", "noopener,noreferrer");
+          }
+          notify(`${draft.label} er lagt til`);
+        } catch { notify(`${draft.label} er lagt til. Prøv innlogging fra innstillingene.`); }
+        setOverlay({ kind: "settings", section: "providers", agentId: created.id, session });
       }} />}
     {settingsProject && <ProjectSettingsModal project={settingsProject} agents={agents} appDefaultAgentId={settings.defaultAgentId}
       renderAgentIcon={renderAgentIcon} onClose={closeOverlay} onUpdateProject={patch => store.updateProject(settingsProject.id, patch)}

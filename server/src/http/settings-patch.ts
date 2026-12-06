@@ -1,3 +1,4 @@
+import { checkProviderIsolation } from "../agents/runtime.ts";
 import { isAbsolute } from "node:path";
 import { normalizeGitHostSshHost, normalizeGitHostWebBase } from "../../../shared/git-hosts.ts";
 import { ANTIGRAVITY_AUTH_METHODS, REASONING_EFFORTS, THEME_PRESETS } from "../../../shared/protocol.ts";
@@ -70,7 +71,7 @@ function maintenanceRun(value: unknown) {
 }
 
 const settingsV2 = {
-  contrast: integer(80, 120),
+  contrast: value => Math.max(100, integer(80, 120)(value)),
   glassOpacity: integer(50, 100),
   htmlPreviewWidth: oneOf("match-chat", "wide", "full"),
   narrowChat: boolean,
@@ -303,6 +304,11 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
     booleans[key] = value;
   }
   const custom = record.customAgents === undefined ? undefined : array(record.customAgents, "egendefinerte agenter", customAgent);
+  for (const agent of custom ?? []) {
+    if (!current.customAgents?.some(old => old.id === agent.id) && !/^[a-z0-9][a-z0-9_-]*$/i.test(agent.id)) invalid("Ugyldig agent-ID.");
+    checkProviderIsolation(agent.id, { binaryPath: agent.command, envVars: agent.envVars }, undefined,
+      current.providerInstances?.map(instance => instance.profileDir));
+  }
   if (custom && new Set(custom.map(({ id }) => id)).size !== custom.length) invalid("Hver egendefinerte agent må ha en unik ID.");
   const knownAgent = (value: unknown) => agentId(value, [...custom ?? current.customAgents ?? [], ...current.providerInstances ?? []]);
   const taskDates = new Map(current.scheduledTasks?.map(task => [task.id, task.createdAt]));
@@ -313,6 +319,11 @@ export function settingsPatch(value: unknown, current: AppSettings): Partial<App
       checkProviderBinary(id, config.binaryPath);
       return [knownAgent(id), config];
     }));
+  for (const [id, config] of Object.entries(configs ?? {})) {
+    const otherHomes = Object.entries(configs!).filter(([other]) => other !== id)
+      .flatMap(([, other]) => [other.homePath, other.shadowHomePath]).filter((path): path is string => !!path);
+    checkProviderIsolation(id, config, undefined, [...current.providerInstances?.map(instance => instance.profileDir) ?? [], ...otherHomes]);
+  }
   // Legacy clients cannot round-trip the replacement provider's configuration.
   const primary = current.agentConfigs?.["acp:antigravity"];
   if (configs && rawConfigs && Object.hasOwn(rawConfigs, "acp:gemini") && !configs["acp:antigravity"] && primary) {

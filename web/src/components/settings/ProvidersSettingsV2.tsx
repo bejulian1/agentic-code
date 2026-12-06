@@ -2,6 +2,7 @@ import { useEffect, useId, useMemo, useState } from "react";
 import { LogOut, Plus, RefreshCw, RotateCcw, ScanSearch, Trash2 } from "lucide-react";
 import { ANTIGRAVITY_API_KEY, ANTIGRAVITY_AUTH_METHODS } from "../../../../shared/protocol.ts";
 import type { AgentStatus, AntigravityAuthMethod } from "../../../../shared/protocol.ts";
+import { maskedInstanceEnv, instanceEnvChanges } from "../../lib/provider-instances.ts";
 import { api } from "../../lib/api.ts";
 import {
   agentConfigFor, authMethodFor, formatLaunchArgs, parseLaunchArgs, patchAgentConfig,
@@ -12,7 +13,7 @@ import { AgentLoginPanel, catalogBinary, ConfigInput, EnvVarEditor, findCustomSt
 import type { AuthView } from "../ProviderSettings.tsx";
 import { registryAgentIcon } from "../SetupWizard.tsx";
 import {
-  BrandBadge, CopyCommand, Highlight, PanelSwitch, SettingRow, actionError, buttonClass, outlineButtonClass, selectClass,
+  BrandBadge, CopyCommand, Highlight, PanelSwitch, SettingRow, actionError, buttonClass, inputClass, outlineButtonClass, selectClass,
 } from "../SettingsPrimitives.tsx";
 import type { ActionResult, RenderAgentIcon } from "../SettingsPrimitives.tsx";
 import {
@@ -168,6 +169,7 @@ export interface ProvidersSettingsV2Props {
   /** Shown in the Add provider subtitle. */
   hostName?: string;
   initialInstanceId?: string;
+  initialAuthSession?: AuthView;
   /** When the providers were last probed, if the caller tracks it. */
   checkedAt?: number | null;
   registryAgents?: readonly AcpRegistryAgent[];
@@ -211,15 +213,6 @@ function safeUrl(url: string | undefined) {
   return ["https:", "http:"].includes(parsed.protocol) && !parsed.username && !parsed.password ? parsed.href : undefined;
 }
 
-function withoutEmpty(config: ProviderInstanceConfig): ProviderInstanceConfig {
-  const result: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(config)) {
-    if (value === undefined || (typeof value === "string" && !value.trim()) || (Array.isArray(value) && !value.length)) continue;
-    result[key] = value;
-  }
-  return result as ProviderInstanceConfig;
-}
-
 function useNow(intervalMs: number) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -230,14 +223,14 @@ function useNow(intervalMs: number) {
 }
 
 export function ProvidersSettingsV2({
-  settings, agents, instances = [], builtinMeta = {}, busy, hostName, initialInstanceId, checkedAt: initialCheckedAt,
+  settings, agents, instances = [], builtinMeta = {}, busy, hostName, initialInstanceId, initialAuthSession, checkedAt: initialCheckedAt,
   registryAgents, save, run, onProbeAgent, onAutoDetect, onCreateInstance, onUpdateInstance, onRemoveInstance,
   onLogout = (agentId) => api.logoutAgent(agentId), renderAgentIcon, authClient = api,
 }: ProvidersSettingsV2Props) {
   const [selected, setSelected] = useState<string | undefined>(initialInstanceId);
   const [checkedAt, setCheckedAt] = useState<number | null>(initialCheckedAt ?? null);
   const [wizard, setWizard] = useState<{ kind?: ProviderKind } | null>(null);
-  const [pendingLogin, setPendingLogin] = useState<{ id: string; session: AuthView } | null>(null);
+  const [pendingLogin, setPendingLogin] = useState<{ id: string; session: AuthView } | null>(initialInstanceId && initialAuthSession ? { id: initialInstanceId, session: initialAuthSession } : null);
   const [notice, setNotice] = useState("");
   const now = useNow(30_000);
   const customAgents = settings.customAgents ?? [];
@@ -435,7 +428,7 @@ export function ProvidersSettingsV2({
 
       {wizard && (
         <AddProviderWizardV2 agents={agents} existingInstances={existing} registryAgents={registryAgents} hostName={hostName}
-          initialKind={wizard.kind} onClose={() => setWizard(null)} onCreate={createInstance} renderAgentIcon={renderAgentIcon} />
+          initialKind={wizard.kind} onClose={() => setWizard(null)} onCreate={async (draft, options) => { await createInstance(draft, options); setWizard(null); }} renderAgentIcon={renderAgentIcon} />
       )}
     </div>
   );
@@ -469,12 +462,11 @@ function ProviderDetailsV2({
   renderAgentIcon?: RenderAgentIcon;
   authClient: AuthClient;
 }) {
-  const [confirm, setConfirm] = useState<"reset" | "remove" | null>(null);
+  const [confirm, setConfirm] = useState<"reset" | "logout" | "remove" | null>(null);
   const [error, setError] = useState("");
   const usageId = useId();
   const status = target.status as AgentStatusCompat | undefined;
   const kind = target.kind;
-  const custom = target.source === "custom" ? (settings.customAgents ?? []).find(({ id }) => id === target.id) : undefined;
   const removable = target.source !== "builtin" && (target.source === "custom" || !!onRemoveInstance);
   const canUpdateMeta = !!onUpdateInstance;
   const statusText = !target.enabled ? "Deaktivert"
@@ -487,6 +479,15 @@ function ProviderDetailsV2({
   }
 
   async function saveConfig(patch: ProviderInstanceConfig) {
+    if (kind && target.source !== "custom") {
+      const others = targets.filter(other => other.kind && other.source !== "custom")
+        .map(other => ({ instanceId: other.id, kind: other.kind!, config: other.config }));
+      const config = { ...target.config, ...patch };
+      if (patch.envPatch) config.envVars = Object.fromEntries(Object.entries(patch.envPatch)
+        .filter((entry): entry is [string, string] => entry[1] !== null));
+      const problems = isolationViolations({ instanceId: target.id, kind, config }, others, target.source === "builtin");
+      if (problems.length) throw new Error(problems[0]);
+    }
     if (target.source === "builtin") {
       const { managedRuntime: _managed, ...rest } = patch;
       return save(patchAgentConfig(settings, target.id, rest as AgentConfig));
@@ -500,12 +501,7 @@ function ProviderDetailsV2({
       });
     }
     if (!onUpdateInstance || !kind) throw new Error(INSTANCES_UNSUPPORTED_MESSAGE);
-    const config = withoutEmpty({ ...target.config, ...patch });
-    const others = targets.filter(({ id, kind: otherKind, source }) => id !== target.id && otherKind && source !== "custom")
-      .map((other) => ({ instanceId: other.id, kind: other.kind as ProviderKind, config: other.config }));
-    const problems = isolationViolations({ instanceId: target.id, kind, config }, others);
-    if (problems.length) throw new Error(problems[0]);
-    return onUpdateInstance(target.id, { config });
+    return onUpdateInstance(target.id, { config: patch });
   }
 
   function saveName(name: string) {
@@ -529,7 +525,7 @@ function ProviderDetailsV2({
       }));
     } else if (target.source === "instance" && kind && onUpdateInstance) {
       const defaults = buildInstanceDraft({ kind, instanceId: target.id });
-      await onUpdateInstance(target.id, { label: defaults.label, config: defaults.config });
+      await onUpdateInstance(target.id, { label: defaults.label, config: { ...defaults.config, binaryPath: "", envVars: {}, launchArgs: [], gcpProject: "", gcpLocation: "" } });
     }
     setConfirm(null);
   }
@@ -548,9 +544,17 @@ function ProviderDetailsV2({
     onRemoved();
   }
 
+  async function logout() {
+    await onLogout(target.id);
+    setConfirm(null);
+    await onProbe(target.id);
+  }
+
   const method = status ? authMethodFor(status) : "cli";
   const isAntigravity = target.brand === "antigravity" || kind === "antigravity";
 
+  const env = target.source === "instance" ? maskedInstanceEnv(target.id, settings.secretMetadata, isAntigravity) : target.config.envVars;
+  const [envRevision, setEnvRevision] = useState(0);
   return (
     <div className="t3-provider-details" data-provider-kind={kind ?? undefined}>
       <div className="t3-provider-head">
@@ -570,15 +574,17 @@ function ProviderDetailsV2({
       </div>
 
       {confirm && (
-        <div className="t3-confirm" role="alertdialog" aria-label={confirm === "reset" ? "Tilbakestill" : "Fjern leverandøren"}>
+        <div className="t3-confirm" role="alertdialog" aria-label={confirm === "logout" ? "Logg ut" : confirm === "reset" ? "Tilbakestill" : "Fjern leverandøren"}>
           <p>{confirm === "reset"
-            ? `Tilbakestille visningsnavn, kjøretid og miljøvariabler for ${target.displayName}? Innloggingen beholdes.`
-            : `Fjerne ${target.displayName}? Innloggingsmappen på disken slettes ikke.`}</p>
+            ? `Tilbakestille visningsnavn, kjøretid og miljøvariabler for ${target.displayName}?`
+            : confirm === "logout" ? `Logge ut av ${target.displayName}? ${target.source === "instance" ? "Lagret innlogging fjernes. Hvis leverandøren mangler utlogging, nullstilles den isolerte profilen." : "Lagret innlogging fjernes."}`
+            : target.source === "instance" ? `Fjerne ${target.displayName}? Den isolerte profilmappen og lagret innlogging på disken slettes permanent.`
+            : `Fjerne ${target.displayName} fra Agentic Code?`}</p>
           <div className="t3-panel-actions">
             <button type="button" className={buttonClass} onClick={() => setConfirm(null)}>Avbryt</button>
             <button type="button" className={`${outlineButtonClass} t3-danger-text`} disabled={busy}
-              onClick={() => void act(confirm === "reset" ? reset : remove)}>
-              {confirm === "reset" ? "Tilbakestill" : "Fjern leverandøren"}
+              onClick={() => void act(confirm === "logout" ? logout : confirm === "reset" ? reset : remove)}>
+              {confirm === "logout" ? "Logg ut" : confirm === "reset" ? "Tilbakestill" : "Fjern leverandøren"}
             </button>
           </div>
         </div>
@@ -587,9 +593,9 @@ function ProviderDetailsV2({
 
       <section className="t3-provider-section" aria-label="Status og innlogging">
         <SettingRow label="Status" detail={<span data-state={status?.ready ? "ready" : "pending"}>{statusText}</span>}>
-          {status && target.enabled && (status.authenticated || status.ready) && method !== "cli" && !isAntigravity && (
+          {(target.source === "instance" || (status && target.enabled && (status.authenticated || status.ready) && method !== "cli" && !isAntigravity)) && (
             <button type="button" className={outlineButtonClass} disabled={busy}
-              onClick={() => void act(async () => { await onLogout(status.id); await onProbe(status.id); })}>
+              onClick={() => setConfirm("logout")}>
               <LogOut size={14} aria-hidden="true" /> Logg ut
             </button>
           )}
@@ -606,7 +612,7 @@ function ProviderDetailsV2({
             onSave={(patch) => save(patchAgentConfig(settings, status.id, patch))} onProbe={onProbe} />
         )}
         {target.source === "instance" && isAntigravity && (
-          <AntigravityInstanceAuth config={target.config} disabled={busy || !onUpdateInstance} onSave={saveConfig} />
+          <AntigravityInstanceAuth hasKey={!!settings.secretMetadata?.[`env.instance.${target.id}.ANTIGRAVITY_API_KEY`]} config={target.config} disabled={busy || !onUpdateInstance} onSave={saveConfig} />
         )}
         {status && !isAntigravity && !status.installed && status.installCommand && (
           <CopyCommand command={status.installCommand} label="Kopier installasjonskommando" />
@@ -639,9 +645,13 @@ function ProviderDetailsV2({
 
       <section className="t3-provider-section" aria-labelledby={`${usageId}-env`}>
         <h4 id={`${usageId}-env`}>Miljø</h4>
-        <EnvVarEditor key={JSON.stringify(custom?.envVars ?? target.config.envVars ?? {})} value={target.config.envVars}
+        <EnvVarEditor key={`${envRevision}/${JSON.stringify(env ?? {})}`} value={env}
           disabled={target.source === "instance" && !onUpdateInstance}
-          onSave={(envVars) => saveConfig({ envVars })} />
+          onSave={async envVars => {
+            if (target.source !== "instance") return saveConfig({ envVars });
+            await saveConfig({ envPatch: instanceEnvChanges(env ?? {}, envVars) });
+            setEnvRevision(value => value + 1);
+          }} />
       </section>
     </div>
   );
@@ -711,30 +721,28 @@ function RuntimeFieldsV2({ target, onSave, disabled }: {
           ? "La stå tomt for å bruke det administrerte kjøremiljøet eller søke i PATH."
           : `Sti til ${label}-binæren denne instansen bruker.`}
         onSave={(binaryPath) => onSave({ binaryPath })} />
-      {kind === "codex" && (
+      {target.source === "instance" && <SettingRow label="Profilmappe" detail="Serveren administrerer denne mappen.">
+        <input className={inputClass} aria-label="Profilmappe" value={config.profileDir ?? ""} readOnly />
+      </SettingRow>}
+      {target.source === "builtin" && kind === "codex" && (
         <>
           <ConfigInput label="CODEX_HOME-sti" mono value={config.homePath ?? ""} placeholder="~/.codex" disabled={disabled}
             detail="Egen Codex-hjemmemappe og konfigurasjonsmappe." onSave={(homePath) => onSave({ homePath })} />
           <ConfigInput label="Skyggemappe" mono value={config.shadowHomePath ?? ""} disabled={disabled}
-            placeholder={target.source === "instance" ? `~/.codex-t3/${target.id}` : "~/.codex-t3/personlig"}
+            placeholder={"~/.codex-t3/personlig"}
             detail="Kontospesifikk Codex-mappe. Holder auth.json atskilt, men deler tilstand fra CODEX_HOME."
             onSave={(shadowHomePath) => onSave({ shadowHomePath })} />
         </>
       )}
-      {kind === "claude" && (
+      {target.source === "builtin" && kind === "claude" && (
         <ConfigInput label="CLAUDE_CONFIG_DIR" mono value={config.homePath ?? ""} disabled={disabled}
-          placeholder={target.source === "instance" ? `~/.claude-t3/${target.id}` : "~/.claude"}
+          placeholder={"~/.claude"}
           detail="Egen Claude-konfigurasjonsmappe. Holder innloggingen atskilt fra andre Claude-instanser."
           onSave={(homePath) => onSave({ homePath })} />
       )}
-      {kind === "antigravity" && target.source === "instance" && (
-        <ConfigInput label="Profilmappe" mono value={config.shadowHomePath ?? ""} placeholder={`~/.antigravity-t3/${target.id}`}
-          disabled={disabled} detail="Egen Antigravity-profil med atskilt innlogging."
-          onSave={(shadowHomePath) => onSave({ shadowHomePath })} />
-      )}
-      {kind === "pi" && (
+      {target.source === "builtin" && kind === "pi" && (
         <ConfigInput label="PI_CODING_AGENT_DIR" mono value={config.homePath ?? ""} disabled={disabled}
-          placeholder={target.source === "instance" ? `~/.pi-t3/${target.id}` : "~/.pi/agent"}
+          placeholder={"~/.pi/agent"}
           detail="Pis egen agentmappe. Pi bruker bare sine egne innlogginger."
           onSave={(homePath) => onSave({ homePath })} />
       )}
@@ -748,10 +756,12 @@ function RuntimeFieldsV2({ target, onSave, disabled }: {
 }
 
 /** Sign-in method and GCP settings for a cloned Antigravity instance, stored on the instance itself. */
-function AntigravityInstanceAuth({ config, disabled, onSave }: {
+function AntigravityInstanceAuth({ hasKey, config, disabled, onSave }: {
+  hasKey: boolean;
   config: ProviderInstanceConfig; disabled?: boolean; onSave: (patch: ProviderInstanceConfig) => ActionResult;
 }) {
   const id = useId();
+  const [key, setKey] = useState("");
   const method = config.authMethod ?? "google-account";
   const [error, setError] = useState("");
   return (
@@ -774,9 +784,14 @@ function AntigravityInstanceAuth({ config, disabled, onSave }: {
             onSave={(gcpLocation) => onSave({ gcpLocation })} />
         </>
       )}
-      {(method === "gemini-api-key" || method === "vertex-ai") && (
-        <p className="t3-muted">Instansen deler ikke API-nøkkelen til hoved-Antigravity. En egen nøkkel per instans legges inn når serveren støtter det.</p>
-      )}
+      <SettingRow label="API-nøkkel" htmlFor={`${id}-key`}>
+        <input className={inputClass} type="password" id={`${id}-key`} value={key} autoComplete="new-password" placeholder={hasKey ? "•••••••• (lagret)" : "API-nøkkel"}
+          disabled={disabled} onChange={event => setKey(event.target.value)} />
+        <button type="button" className={buttonClass} disabled={disabled || !key.trim()}
+          onClick={() => void Promise.resolve(onSave({ antigravityApiKey: key.trim() })).then(() => setKey("")).catch(e => setError(actionError(e)))}>Lagre</button>
+        {hasKey && <button type="button" className={buttonClass} disabled={disabled}
+          onClick={() => void Promise.resolve(onSave({ antigravityApiKey: null })).then(() => setKey("")).catch(e => setError(actionError(e)))}>Fjern</button>}
+      </SettingRow>
       {error && <p role="alert" className="t3-panel-error">{error}</p>}
     </>
   );

@@ -61,12 +61,10 @@ const controlWidth = "w-40 sm:w-44";
 export function AppearanceSettingsV2({ settings, busy = false, save, extra: extraProp, onUpdateExtra }: AppearanceSettingsV2Props) {
   const preferences = resolvePreferences(settings);
   const [stored, setStored] = useState<Partial<AppearanceExtra>>(() => onUpdateExtra ? {} : readStoredAppearanceExtra());
-  const [overlay, setOverlay] = useState<Partial<AppearanceExtra>>({});
-  const extra = readAppearanceExtra({ ...stored, ...(extraProp ?? settings), ...overlay });
+  const extra = readAppearanceExtra({ ...(extraProp ?? settings), ...stored });
   const mode: ThemeMode = settings.theme === "light" || settings.theme === "dark" ? settings.theme : "system";
 
   function updateExtra(patch: Partial<AppearanceExtra>) {
-    setOverlay((current) => ({ ...current, ...patch }));
     if (onUpdateExtra) void onUpdateExtra(patch);
     else setStored(writeStoredAppearanceExtra(patch));
   }
@@ -221,23 +219,19 @@ function ThemesSection({ settings, busy, mode, extra, save, updateExtra }: {
   function choose(card: ThemeCardDef, custom?: CustomTheme) {
     if (custom) {
       updateExtra({ customThemeId: custom.id });
-      void save({ accentColor: custom.accent });
       return;
     }
-    if (activeCustom) updateExtra({ customThemeId: "" });
-    void save({ themePreset: presetForCard(card, mode), ...(activeCustom && { accentColor: "" }) });
+    void save({ themePreset: presetForCard(card, mode), customThemeId: "" });
   }
 
   function addTheme(theme: CustomTheme) {
     updateExtra({ customThemes: [...extra.customThemes, theme], customThemeId: theme.id });
-    void save({ accentColor: theme.accent });
     setPanel(null);
   }
 
   function removeTheme(theme: CustomTheme) {
     const active = theme.id === extra.customThemeId;
     updateExtra({ customThemes: extra.customThemes.filter(({ id }) => id !== theme.id), ...(active && { customThemeId: "" }) });
-    if (active) void save({ accentColor: "" });
   }
 
   const close = () => setPanel(null);
@@ -245,7 +239,7 @@ function ThemesSection({ settings, busy, mode, extra, save, updateExtra }: {
     <Section title="Temaer" id="themes" actions={<>
       <span className="relative">
         <button ref={createRef} type="button" className={`${outlineButtonClass} min-h-7 rounded-lg px-2 py-1 text-xs`} aria-expanded={panel === "create"}
-          disabled={busy} onClick={() => setPanel(panel === "create" ? null : "create")}>
+          disabled={busy || extra.customThemes.length >= 20} onClick={() => setPanel(panel === "create" ? null : "create")}>
           <Paintbrush size={13} aria-hidden="true" />Opprett tema
         </button>
         <Popover open={panel === "create"} onClose={close} label="Opprett tema" triggerRef={createRef} width="w-[22rem]">
@@ -254,7 +248,7 @@ function ThemesSection({ settings, busy, mode, extra, save, updateExtra }: {
       </span>
       <span className="relative">
         <button ref={addRef} type="button" className={`${outlineButtonClass} min-h-7 rounded-lg px-2 py-1 text-xs`} aria-expanded={panel === "add"}
-          disabled={busy} onClick={() => setPanel(panel === "add" ? null : "add")}>
+          disabled={busy || extra.customThemes.length >= 20} onClick={() => setPanel(panel === "add" ? null : "add")}>
           <Plus size={13} aria-hidden="true" />Legg til tema
         </button>
         <Popover open={panel === "add"} onClose={close} label="Legg til tema" triggerRef={addRef} width="w-[22rem]">

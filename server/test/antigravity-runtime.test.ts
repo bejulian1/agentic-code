@@ -155,6 +155,7 @@ test("legacy SQLite settings, project, thread and secret records migrate togethe
   raw.prepare("UPDATE threads SET agent_id = ?").run("acp:gemini");
   raw.prepare("UPDATE projects SET default_agent_id = ?, fallback_agent_id = ?").run("acp:gemini", "acp:gemini");
   raw.prepare("INSERT INTO kv VALUES ('settings', ?)").run(JSON.stringify({
+    snoozePresets: [30, 120, 2880],
     defaultAgentId: "acp:gemini", enabledAgents: ["acp:gemini", "demo"], favoriteModels: ["acp:gemini/old-model"],
     agentConfigs: {
       "acp:gemini": { binaryPath: "legacy-gemini" },
@@ -171,6 +172,11 @@ test("legacy SQLite settings, project, thread and secret records migrate togethe
     assert.equal(migrated.getThread(thread.id)?.modelId, null);
     const settings = migrated.getPublicSettings();
     assert.deepEqual(settings.enabledAgents, ["acp:antigravity", "demo"]);
+    assert.deepEqual(settings.snoozeOptions, [
+      { id: "preset-30", kind: "relative", amount: 30, unit: "minutes" },
+      { id: "preset-120", kind: "relative", amount: 2, unit: "hours" },
+      { id: "preset-2880", kind: "relative", amount: 2, unit: "days" },
+    ]);
     assert.deepEqual(settings.favoriteModels, []);
     assert.equal(settings.sidebarGroupByProject, false);
     assert.equal(settings.secretMetadata?.[ANTIGRAVITY_API_KEY].hint, "•••alue");

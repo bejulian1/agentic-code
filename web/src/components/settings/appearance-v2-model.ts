@@ -103,7 +103,7 @@ export const APPEARANCE_EXTRA_DEFAULTS: AppearanceExtra = {
   customThemeId: "",
 };
 
-export const CONTRAST_RANGE = { min: 80, max: 120, step: 1 } as const;
+export const CONTRAST_RANGE = { min: 100, max: 120, step: 1 } as const;
 export const GLASS_RANGE = { min: 50, max: 100, step: 1 } as const;
 export const UI_FONT_SIZES = [13, 14, 15, 16, 17, 18] as const;
 export const MONO_FONT_SIZES = [11, 12, 13, 14, 15, 16] as const;
@@ -155,7 +155,7 @@ export function readAppearanceExtra(source: unknown): AppearanceExtra {
   const sidebarThreadRow = Object.fromEntries(SIDEBAR_ROW_ITEMS.map(([id]) =>
     [id, oneOf(["top", "bottom", "off"], rowSource[id], d.sidebarThreadRow[id])])) as SidebarRowLayout;
   const customThemes = Array.isArray(s.customThemes)
-    ? s.customThemes.map(readCustomTheme).filter((theme): theme is CustomTheme => theme !== null).slice(0, 24) : [];
+    ? s.customThemes.map(readCustomTheme).filter((theme): theme is CustomTheme => theme !== null).slice(0, 20) : [];
   const customThemeId = typeof s.customThemeId === "string" && customThemes.some(({ id }) => id === s.customThemeId)
     ? s.customThemeId : "";
   return {
@@ -222,7 +222,7 @@ export function writeStoredAppearanceExtra(
 export function appearanceExtraStyle(extra: AppearanceExtra): { properties: Record<string, string>; attributes: Record<string, string> } {
   return {
     properties: {
-      "--ui-contrast": String(extra.contrast / 100),
+      "--ui-contrast": String(Math.max(100, extra.contrast) / 100),
       "--glass-opacity": String(extra.glassOpacity / 100),
       "--ui-font-size": `${extra.uiFontSizePx}px`,
       "--mono-font-size": `${extra.monoFontSizePx}px`,

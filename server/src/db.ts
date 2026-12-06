@@ -1,3 +1,4 @@
+import { SETTINGS_V2_DEFAULTS } from "../../shared/settings-defaults.ts";
 import { randomUUID } from "node:crypto";
 import { chmodSync, closeSync, fstatSync, openSync, readSync, statSync, constants } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -29,7 +30,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   autoEnabledAgents: [],
   customGitHosts: [],
   sidebarGroupByProject: true,
-  providerInstances: [], defaultProjectWorkspaceMode: "local", autoDetectProjectIcons: true,
+  providerInstances: [],
   sidebarSeparateWorking: true,
   density: "comfortable",
   fontSize: "md",
@@ -51,80 +52,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   snoozePresets: [60, 240, 1440], threadTagsCatalog: [], mergeMethod: "merge",
   branchNamingTemplate: "", worktreeAutoPrune: false, worktreeSetupScript: "", keybindings: {},
   disabledSkills: [], labs: {},
-  contrast: 100,
-  glassOpacity: 80,
-  htmlPreviewWidth: "match-chat",
-  narrowChat: false,
-  threadDetails: ["workspace", "editor", "scripts", "branch", "linked-pr", "commit-push", "changes", "lineage", "previous-agents", "tags"],
-  sidebarThreadRow: { project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "off", tags: "off" },
-  effortDisplay: "word",
-  uiFontSizePx: 15,
-  monoFontSizePx: 13,
-  customThemes: [],
-  customThemeId: "",
-
-  richTextComposer: true,
-  showSkillsInSlashMenu: true,
-  followUpBehavior: "steer",
-  subagentOpenTarget: "side-panel",
-  toolCallVisibility: "all",
-  screenReaderAnnouncements: "status",
-  screenReaderWindowTitle: false,
-
-  diffIgnoreWhitespace: true,
-  diffDefaultFileState: "collapsed",
-  diffColorScheme: "red-green",
-  prAutoOpenPanels: false,
-  prOpenInApp: true,
-
-  addProjectBaseDirectory: "",
-  cloneIntoHostFolders: false,
-  defaultModelId: null,
-  fallbackModelId: null,
-  fallbackReasoningEffort: "medium",
-  defaultWorkspaceMode: "local",
-  snoozeOptions: [
-    { id: "default-1h", kind: "relative", amount: 1, unit: "hours" },
-    { id: "default-3h", kind: "relative", amount: 3, unit: "hours" },
-    { id: "default-evening", kind: "today", time: "18:00" },
-    { id: "default-tomorrow", kind: "tomorrow", time: "09:00" },
-  ],
-  resumeAfterUsageLimits: false,
-  snoozeUntilUsageReset: false,
-  textGenerationAgentId: null,
-  textGenerationModelId: null,
-  textGenerationReasoningEffort: "medium",
-
-  autoPull: false,
-  stripAgentCredits: false,
-  mergeMethodPreference: "last-selected",
-  gitEnabled: true,
-  sourceControlProviders: { github: true, gitlab: false, bitbucket: false, forgejo: false, "azure-devops": false },
-  issueTrackers: { "github-issues": true, linear: false },
-  commitWritingStyle: "repository",
-  reviewGuides: false,
-  followPrTemplates: true,
-  sourceControlWriterModelEnabled: false,
-  sourceControlWriterModel: null,
-
-  worktreeLocation: "",
-  worktreeStartFromRemote: true,
-  worktreeBranchNaming: "static-prefix",
-  worktreeCleanupDeletedThreads: false,
-  worktreeCleanupMerged: false,
-  worktreeCleanupUnchanged: false,
-  worktreeCleanupInactiveDays: null,
-  worktreeCleanupSettledDays: null,
-  worktreeKeepLocalChanges: "uncommitted",
-
-  providerUpdateChecks: true,
-  resumeThreadsAfterRestart: true,
-  keepAwakeWhileWorking: true,
-  backgroundActivity: "balanced",
-  browserArtifactRetentionDays: null,
-  rotatedLogRetentionDays: null,
-  maintenanceLastRun: null,
-  scheduledTasks: [],
+  ...SETTINGS_V2_DEFAULTS,
 };
 
 const FIVE_HOURS = 5 * 60 * 60 * 1000;
@@ -414,6 +342,15 @@ export class AppStore {
       this.db.prepare("DELETE FROM secrets WHERE key GLOB 'env.agent.acp:gemini.*'").run();
       if (saved) {
         const settings = { ...structuredClone(DEFAULT_SETTINGS), sidebarGroupByProject: false, ...saved };
+        if (saved.snoozePresets && (!saved.snoozeOptions ||
+            (JSON.stringify(saved.snoozeOptions) === JSON.stringify(DEFAULT_SETTINGS.snoozeOptions) &&
+             JSON.stringify(saved.snoozePresets) !== JSON.stringify(DEFAULT_SETTINGS.snoozePresets)))) {
+          settings.snoozeOptions = [...new Set(saved.snoozePresets)].filter(minutes => Number.isInteger(minutes) && minutes > 0)
+            .sort((a, b) => a - b).slice(0, 20).map(minutes => {
+              const unit = minutes % 1440 === 0 ? "days" : minutes % 60 === 0 ? "hours" : "minutes";
+              return { id: `preset-${minutes}`, kind: "relative", amount: minutes / (unit === "days" ? 1440 : unit === "hours" ? 60 : 1), unit };
+            });
+        }
         settings.defaultAgentId = canonicalAgentId(settings.defaultAgentId);
         settings.fallbackAgentId = settings.fallbackAgentId && canonicalAgentId(settings.fallbackAgentId);
         settings.enabledAgents = [...new Set(settings.enabledAgents.map(canonicalAgentId))];

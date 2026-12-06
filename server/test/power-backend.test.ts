@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import type { AgentAuthSession, AgentStatus, AppSettings, DelegateTaskResult, FileWriteResult, GitHubIssueDetail, GitHubPullRequestDetail,
   ProviderInstanceConfig, QueuedTurnItem, SidebarDiffStats, TerminalSession, Thread, TimelineItem, WorkspaceFile } from "../../shared/protocol.ts";
+import { SETTINGS_V2_DEFAULTS } from "../../shared/settings-defaults.ts";
 import { fixture, git, until } from "./platform-fixture.ts";
 
 test("raw WS input and real resize reach the foreground PTY", { skip: process.platform === "win32" }, async t => {
@@ -129,6 +130,8 @@ test("project defaults and goal mode persist, and diff stats use the effective w
   const second = await json<{ defaultWorkspaceMode: string; icon: string | null }>("/projects", "POST", { path: directory }, 201);
   assert.equal(second.defaultWorkspaceMode, "worktree");
   assert.equal(second.icon, null);
+  const reset = await json<AppSettings>("/settings", "PATCH", SETTINGS_V2_DEFAULTS);
+  for (const [key, value] of Object.entries(SETTINGS_V2_DEFAULTS)) assert.deepEqual(reset[key as keyof AppSettings], value, key);
   const thread = await json<Thread>("/threads", "POST", { projectId: project.id, workspaceMode: "worktree", branch: "ac/stats" }, 201);
   await json("/threads/" + thread.id, "PATCH", { goalMode: true, goalSummary: "Dokumenter kodeflyten" });
   const db = new DatabaseSync(dbPath, { readOnly: true });
@@ -146,6 +149,24 @@ test("project defaults and goal mode persist, and diff stats use the effective w
   await writeFile(join(cwd, "tracked.txt"), "new\n");
   assert.deepEqual((await json<SidebarDiffStats>("/projects/diff-stats"))[project.id], stats[project.id]);
   await until(async () => (await json<SidebarDiffStats>("/projects/diff-stats"))[project.id].additions === 1, 6500);
+});
+
+test("provider config enforces credential ownership through existing parents", { skip: process.platform === "win32" }, async t => {
+  const { root, json } = await fixture(t);
+  const previousHome = process.env.HOME;
+  process.env.HOME = root;
+  t.after(() => { if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome; });
+  await mkdir(join(root, ".claude"));
+  await symlink(join(root, ".claude"), join(root, "alias"));
+  await json("/settings", "PATCH", { agentConfigs: { "acp:codex": { shadowHomePath: join(root, "alias", "future") } } }, 400);
+  for (const dir of [".codex", ".claude", ".antigravity", ".cursor", ".opencode", ".copilot", ".t3"]) {
+    await json("/settings", "PATCH", { agentConfigs: { pi: { homePath: "~/" + dir } } }, 400);
+  }
+  await json("/settings", "PATCH", { customAgents: [{ id: "my_agent", command: "my-acp", name: "ACP" }], enabledAgents: ["my_agent"] });
+  await json("/settings", "PATCH", { agentConfigs: {
+    "acp:codex": { homePath: join(root, "account") }, pi: { homePath: join(root, "account", "subdir") },
+  } }, 400);
+  await json("/secrets/env.agent.pi.HOME", "PUT", { value: root }, 400);
 });
 
 test("GitHub details, merges and failed checks are scoped to the repository and PR head", { skip: process.platform === "win32" }, async t => {
@@ -252,7 +273,11 @@ else if (${JSON.stringify(binary)}==="pi" && !args.length) {
     assert.equal(instance.env, undefined);
     return instance;
   };
-  const codex = await create("codex", "acp:codex", "codex", { OPENAI_API_KEY: "codex-instance-key", DBUS_SESSION_BUS_ADDRESS: "mock", XDG_RUNTIME_DIR: root, HOME: root });
+  for (const key of ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "CLAUDE_CONFIG_DIR", "PI_CODING_AGENT_DIR"]) {
+    await json("/agents/instances", "POST", { id: "inst:codex:invalid", name: "invalid", baseAgentId: "acp:codex", env: { [key]: root } }, 400);
+    await json("/settings", "PATCH", { agentConfigs: { "acp:codex": { envVars: { [key]: root } } } }, 400);
+  }
+  const codex = await create("codex", "acp:codex", "codex", { OPENAI_API_KEY: "codex-instance-key" });
   const claude = await create("claude", "acp:claude", "claude");
   const pi = await create("pi", "pi", "pi");
   const agy = await create("antigravity", "acp:antigravity", "agy");
@@ -403,7 +428,12 @@ test("provider profiles support a symlinked data directory, startup sweeps and p
   assert.equal(created.usageAccess, true);
   assert.ok(!JSON.stringify(created).includes("fixture-clone-key"));
   await json("/agents/instances/" + id, "PATCH", { enabled: false, accentColor: null, env: { REGION: "test" } });
+  await json("/agents/instances/" + id, "PATCH", { envPatch: { ONE: "old", TWO: "kept" } });
+  await json("/agents/instances/" + id, "PATCH", { envPatch: { REGION: null, ONE: "new" }, antigravityAuthMethod: "vertex-ai", gcpProject: "office", binaryPath: "" });
   const publicSettings = await json<AppSettings>("/settings");
+  assert.equal(publicSettings.secretMetadata?.[`env.instance.${id}.REGION`], undefined);
+  assert.ok(publicSettings.secretMetadata?.[`env.instance.${id}.TWO`]?.configured);
+  assert.ok(publicSettings.secretMetadata?.[`env.instance.${id}.ONE`]?.configured);
   assert.ok(!publicSettings.enabledAgents.includes(id));
   assert.ok(publicSettings.secretMetadata?.["env.instance." + id + ".ANTIGRAVITY_API_KEY"]?.configured);
   assert.ok(!JSON.stringify(publicSettings).includes("fixture-clone-key"));
@@ -426,7 +456,8 @@ test("maintenance removes tombstones and eligible clean worktrees, preserving di
   const run = await json<NonNullable<AppSettings["maintenanceLastRun"]>>("/maintenance/cleanup", "POST");
   assert.ok(run.removed >= 2);
   assert.ok(run.kept >= 1);
-  assert.ok(run.items?.includes(clean.worktreePath!));
+  assert.ok(run.items?.includes("Fjernet: " + clean.worktreePath));
+  assert.ok(run.items?.includes("Beholdt: " + dirty.worktreePath));
   assert.deepEqual((await json<AppSettings>("/settings")).maintenanceLastRun, run);
   assert.ok(await git(cwd, "rev-parse", "refs/heads/ac/clean"));
   await assert.rejects(stat(tombstone), { code: "ENOENT" });

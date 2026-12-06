@@ -135,7 +135,7 @@ test("viste snarveier gjøres om til akkordformen i hurtigtastene", () => {
   assert.equal(pure.shortcutChord("Alt+1"), "Alt+1");
 });
 
-test("valgene samsvarer med det serveren godtar, og app-valgene lagres i labs", () => {
+test("valgene samsvarer med det serveren godtar, og standard arbeidsområde brukes eksplisitt", () => {
   const settingsPatch = source("../../server/src/http/settings-patch.ts");
   const projectsRoutes = source("../../server/src/http/projects-git-routes.ts");
   const sortValues = pure.PROJECT_SORT_CHOICES.map(([value]) => `"${value}"`).join(", ");
@@ -145,7 +145,12 @@ test("valgene samsvarer med det serveren godtar, og app-valgene lagres i labs", 
   }
   for (const [mode] of pure.PROJECT_PERMISSION_CHOICES) assert.ok(projectsRoutes.includes(`"${mode}"`));
   for (const [mode] of [...pure.PROJECT_WORKSPACE_CHOICES, ...pure.DEFAULT_WORKSPACE_CHOICES]) assert.ok(projectsRoutes.includes(`"${mode}"`));
-  assert.deepEqual(Object.values(pure.PROJECT_LAB_KEYS), ["projectsDefaultWorktree", "projectsAutoIcons"]);
+  assert.match(component, /save\(\{ defaultProjectWorkspaceMode: mode \}\)/);
+  assert.match(component, /save\(\{ autoDetectProjectIcons: value \}\)/);
+  assert.match(component, /onClick=\{\(\) => void run\("workspace-all", \(\) => updateMany/);
+  assert.doesNotMatch(component, /projectsDefaultWorktree|projectsAutoIcons/);
+  assert.match(component, /threadCount=\{threads.filter\(thread => thread.projectId === selected.id\).length\}/);
+  assert.match(component, /\{threadCount\}.*kontrollpunkter og vedlegg slettes permanent/);
   for (const [, color] of pure.PROJECT_COLOR_CHOICES) assert.match(color, /^#[0-9a-f]{6}$/);
 });
 

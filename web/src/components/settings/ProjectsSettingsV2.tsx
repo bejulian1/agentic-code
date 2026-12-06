@@ -2,8 +2,6 @@
  * Innstillinger › Prosjekter, laget etter T3 Code: legg til/importer øverst, «Gjelder for»-velger, standardvalg for
  * alle prosjekter, handlinger, og en prosjektliste der hvert prosjekt åpnes i en full redigeringsvisning på stedet.
  *
- * Bare felter serveren allerede godtar lagres. App-nivå-valg uten eget felt i AppSettings ligger som boolske
- * nøkler i `settings.labs` (se PROJECT_LAB_KEYS), og «alle prosjekter»-handlinger skrives til hvert aktive prosjekt.
  */
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent as ReactKeyboardEvent } from "react";
@@ -34,14 +32,6 @@ import type { ActionResult, RenderAgentIcon } from "../SettingsPrimitives.tsx";
 export const ALL_PROJECTS = "all";
 /** Samme verdi som prosjektdialogen bruker for «Ingen reserveagent». */
 export const NO_FALLBACK_AGENT = "none";
-
-/** App-nivå-valg uten eget AppSettings-felt; serveren godtar vilkårlige boolske nøkler i `labs`. */
-export const PROJECT_LAB_KEYS = {
-  /** true: nye prosjekter starter i et nytt arbeidstre. */
-  defaultWorktree: "projectsDefaultWorktree",
-  /** true (standard): finn stack-ikon automatisk når et prosjekt legges til. */
-  autoIcons: "projectsAutoIcons",
-} as const;
 
 export const PROJECT_PERMISSION_CHOICES = [
   ["ask", "Spør først"], ["auto", "Automatisk"], ["full", "Full tilgang"],
@@ -303,10 +293,9 @@ export function ProjectsSettingsV2({
   const { active, archived } = useMemo(() => orderProjects(projects ?? []), [projects]);
   const counts = useMemo(() => countActiveThreads(threads), [threads]);
   const selected = scope === ALL_PROJECTS ? undefined : projects?.find(({ id }) => id === scope);
-  const labs = settings.labs ?? {};
   const appPermission: PermissionMode = settings.defaultPermissionMode ?? "ask";
-  const appWorkspace: WorkspaceMode = labs[PROJECT_LAB_KEYS.defaultWorktree] ? "worktree" : "local";
-  const autoIcons = labs[PROJECT_LAB_KEYS.autoIcons] ?? true;
+  const appWorkspace: WorkspaceMode = settings.defaultProjectWorkspaceMode ?? "local";
+  const autoIcons = settings.autoDetectProjectIcons ?? true;
   const working = busy || pending !== null;
 
   useEffect(() => {
@@ -399,7 +388,7 @@ export function ProjectsSettingsV2({
         {scopeBar}
         {status}
         <ProjectDetail key={selected.id} project={selected} agents={agents} appDefaultAgentId={settings.defaultAgentId}
-          threadCount={counts.get(selected.id) ?? 0} disabled={working} pending={pending} renderAgentIcon={renderAgentIcon}
+          threadCount={threads.filter(thread => thread.projectId === selected.id).length} disabled={working} pending={pending} renderAgentIcon={renderAgentIcon}
           run={run} update={(patch) => update(selected.id, patch)} keybindings={settings.keybindings}
           onOpenFull={onOpenProjectSettings && (() => onOpenProjectSettings(selected.id))}
           onDelete={onDeleteProject && (() => removeProject(selected.id))} />
@@ -431,13 +420,13 @@ export function ProjectsSettingsV2({
         <SettingRow label="Standard arbeidsområde"
           detail={differingWorkspace.length
             ? `Gjelder nye prosjekter. ${differingWorkspace.length} aktive prosjekter bruker et annet valg.`
-            : "Gjelder nye prosjekter og alle aktive prosjekter. Hvert prosjekt kan overstyre valget."}>
+            : "Gjelder nye prosjekter."}>
           <PanelSegments label="Standard arbeidsområde" options={DEFAULT_WORKSPACE_CHOICES} value={appWorkspace} disabled={working}
-            onChange={(mode) => void run("workspace", async () => {
-              await save({ labs: { ...labs, [PROJECT_LAB_KEYS.defaultWorktree]: mode === "worktree" } });
-              await updateMany(active.filter((project) => project.defaultWorkspaceMode !== mode)
-                .map(({ id }) => ({ id, patch: { defaultWorkspaceMode: mode } })));
-            })} />
+            onChange={(mode) => void run("workspace", async () => { await save({ defaultProjectWorkspaceMode: mode }); })} />
+          <button type="button" className={outlineButtonClass} disabled={working || !differingWorkspace.length}
+            onClick={() => void run("workspace-all", () => updateMany(differingWorkspace.map(({ id }) => ({ id, patch: { defaultWorkspaceMode: appWorkspace } }))))}>
+            Bruk på alle
+          </button>
         </SettingRow>
         <SettingRow label="Standard tillatelser"
           detail={`Appstandarden er «${PROJECT_PERMISSION_CHOICES.find(([id]) => id === appPermission)?.[1]}». ${differingPermission.length
@@ -482,7 +471,7 @@ export function ProjectsSettingsV2({
             </button>
           )}
           <PanelSwitch label="Gjenkjenn prosjektikoner automatisk" checked={autoIcons} disabled={working}
-            onChange={(value) => void run("icons", async () => { await save({ labs: { ...labs, [PROJECT_LAB_KEYS.autoIcons]: value } }); })} />
+            onChange={(value) => void run("icons", async () => { await save({ autoDetectProjectIcons: value }); })} />
         </SettingRow>
       </SettingsCard>
 
@@ -721,7 +710,7 @@ function ProjectDetail({
               {project.pinned && <Pin size={13} aria-hidden="true" className="shrink-0 text-muted" />}
               {project.archived && <span className="t3-tag">Arkivert</span>}
             </p>
-            <p className="t3-muted">{threadCountLabel(threadCount)}</p>
+            <p className="t3-muted">{threadCount} {threadCount === 1 ? "tråd" : "tråder"}</p>
           </div>
         </div>
         <SettingRow label="Prosjektnavn" htmlFor={`${id}-name`}>
@@ -881,7 +870,7 @@ function ProjectDetail({
           <div className="grid gap-2 rounded-lg border border-border bg-raised p-3" data-escape-scope=""
             onKeyDown={(event) => { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setConfirmDelete(false); } }}>
             <p className="text-sm font-medium" role="status">
-              Vil du fjerne «{project.name}» fra Agentic Code? Mappen på disken blir ikke slettet.
+              Vil du fjerne «{project.name}» fra Agentic Code? {threadCount} {threadCount === 1 ? "tråd" : "tråder"} med kontrollpunkter og vedlegg slettes permanent. Filene i prosjektmappen beholdes.
             </p>
             <div className="flex flex-wrap gap-2">
               <button type="button" className={outlineButtonClass} disabled={disabled} autoFocus onClick={() => setConfirmDelete(false)}>Avbryt</button>
