@@ -464,7 +464,12 @@ export type CreateThread = Pick<Thread, "projectId"> & UpdateThread & {
   parentThreadId?: string;
 };
 export interface LinkReviewRequest { url: string | null }
-export interface GitDiff { staged: string; unstaged: string }
+export interface GitDiff {
+  staged: string;
+  unstaged: string;
+  /** Present when a patch was cut at the server's size limit. */
+  truncated?: { staged: boolean; unstaged: boolean };
+}
 export interface CommitRequest { message: string }
 export interface CommitResult { sha: string }
 /** reasoningEffort, when given, is saved on the thread before the turn starts. */
@@ -567,7 +572,7 @@ export interface GitHubItem {
 /** `available: false` explains why the list is empty instead of failing the request. */
 export interface GitHubList {
   available: boolean;
-  reason?: "gh_missing" | "not_github" | "not_repo" | "gh_failed";
+  reason?: "gh_missing" | "not_github" | "not_repo" | "gh_auth" | "gh_failed";
   message?: string;
   repo?: string | null;
   items: GitHubItem[];

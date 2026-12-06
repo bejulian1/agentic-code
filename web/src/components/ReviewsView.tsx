@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, CircleDot, ExternalLink, GitBranch, GitPullRequest, GitPullRequestDraft, MessageSquarePlus, RefreshCw } from "lucide-react";
 import type { GitHubList } from "../../../shared/protocol.ts";
 import { useAppStore } from "../state/store.tsx";
@@ -22,23 +22,30 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, embedded
   mode: ReviewsMode; onModeChange?: (mode: ReviewsMode) => void; onBack?: () => void; onOpenThread: (id: string) => void; embedded?: boolean;
 }) {
   const { client, project, projects, threads, startDraftWith, thread } = useAppStore();
-  const [list, setList] = useState<GitHubList | null>(null);
-  const [error, setError] = useState("");
+  const threadId = thread?.projectId === project?.id ? thread?.id : undefined;
+  // The list and error belong to one project + mode; a response or row from another never renders, not even for
+  // the first frame after a switch (PR rows must never offer the issue-only «Start tråd fra sak»).
+  const key = `${project?.id ?? ""}/${threadId ?? ""}/${mode}`;
+  const [result, setResult] = useState<{ key: string; list: GitHubList | null; error: string } | null>(null);
   const [loading, setLoading] = useState(false);
   const [revision, setRevision] = useState(0);
-  const threadId = thread?.projectId === project?.id ? thread?.id : undefined;
+  const list = result?.key === key ? result.list : null;
+  const error = result?.key === key ? result.error : "";
+  const sequence = useRef(0);
 
   useEffect(() => {
     if (!project) return;
     const controller = new AbortController();
+    const request = ++sequence.current;
+    const current = () => !controller.signal.aborted && request === sequence.current;
     setLoading(true);
-    setError("");
-    const request = mode === "prs" ? client.listPullRequests : client.listIssues;
-    void request(project.id, threadId, controller.signal).then((value) => { if (!controller.signal.aborted) setList(value); })
-      .catch((failure) => { if (!controller.signal.aborted) { setList(null); setError(actionError(failure)); } })
-      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    setResult((previous) => previous?.key === key ? { ...previous, error: "" } : null);
+    const load = mode === "prs" ? client.listPullRequests : client.listIssues;
+    void load(project.id, threadId, controller.signal).then((value) => { if (current()) setResult({ key, list: value, error: "" }); })
+      .catch((failure) => { if (current()) setResult({ key, list: null, error: actionError(failure) }); })
+      .finally(() => { if (current()) setLoading(false); });
     return () => controller.abort();
-  }, [client, project?.id, threadId, mode, revision]);
+  }, [client, project?.id, threadId, mode, revision, key]);
 
   const linked = threads.filter((entry) => entry.linkedReview && !entry.archived);
   const projectById = new Map(projects.map((entry) => [entry.id, entry]));
@@ -50,9 +57,9 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, embedded
         {onBack && <button type="button" className="t3-tool" onClick={onBack} aria-label="Tilbake"><ArrowLeft size={15} aria-hidden="true" /></button>}
         {!embedded && <h1>{title}</h1>}
         {onModeChange && <div role="tablist" aria-label="Visning" className="t3-segmented">
-          <button type="button" role="tab" aria-selected={mode === "prs"} aria-pressed={mode === "prs"} onClick={() => onModeChange("prs")}>
+          <button type="button" role="tab" aria-selected={mode === "prs"} onClick={() => onModeChange("prs")}>
             <GitPullRequest size={13} aria-hidden="true" /><span className="t3-seg-label">PR-er</span></button>
-          <button type="button" role="tab" aria-selected={mode === "issues"} aria-pressed={mode === "issues"} onClick={() => onModeChange("issues")}>
+          <button type="button" role="tab" aria-selected={mode === "issues"} onClick={() => onModeChange("issues")}>
             <CircleDot size={13} aria-hidden="true" /><span className="t3-seg-label">Saker</span></button>
         </div>}
         <span className="flex-1" />
@@ -66,7 +73,7 @@ export function ReviewsView({ mode, onModeChange, onBack, onOpenThread, embedded
       {list && !list.available && <div className="t3-reviews-note" role="status">
         <GitHostBrandIcon icon="github" size={16} />
         <div><p className="font-medium">{list.reason === "gh_missing" ? "GitHub CLI er ikke installert" : list.reason === "not_github" ? "Ikke et GitHub-repo"
-          : list.reason === "not_repo" ? "Ikke et Git-repo" : "Kunne ikke hente fra GitHub"}</p>
+          : list.reason === "not_repo" ? "Ikke et Git-repo" : list.reason === "gh_auth" ? "GitHub CLI er ikke logget inn" : "Kunne ikke hente fra GitHub"}</p>
         <p className="text-muted">{list.message}</p></div>
       </div>}
       {loading && !list && <p className="t3-surface-empty" role="status">Henter {mode === "prs" ? "pull requests" : "saker"}…</p>}

@@ -15,7 +15,8 @@ import { actionError } from "../SettingsPrimitives.tsx";
  */
 export function ThreadSurface({ threadId, active, onOpenThread }: { threadId: string; active: boolean; onOpenThread: (id: string) => void }) {
   const store = useAppStore();
-  const { client, threads, agents, reportError, updateThread } = store;
+  const { client, threads, agents, reportError, updateThread, preferences } = store;
+  const enterToSend = preferences.enterToSend;
   const thread = threads.find((entry) => entry.id === threadId) ?? null;
   const parent = thread?.parentThreadId ? threads.find((entry) => entry.id === thread.parentThreadId) ?? null : null;
   const [items, setItems] = useState<TimelineItem[]>([]);
@@ -126,11 +127,17 @@ export function ThreadSurface({ threadId, active, onOpenThread }: { threadId: st
       <form className="t3-mini-composer" onSubmit={(event) => { event.preventDefault(); void send(); }}>
         {error && <p role="alert" className="t3-surface-error">{error}</p>}
         <textarea ref={editor} value={text} rows={2} aria-label={`Melding til ${thread.title}`} data-shortcut-scope=""
-          placeholder="Spør om hva som helst. @ filer, $ ferdigheter, / kommandoer"
+          placeholder={`Skriv til underagenten (${enterToSend ? "Enter" : "Ctrl/⌘+Enter"} sender)`}
+          aria-keyshortcuts={enterToSend ? "Enter Control+Enter Meta+Enter" : "Control+Enter Meta+Enter"}
           onChange={(event) => setText(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(); }
-          }} autoFocus={active} />
+            // Same rule as the main composer: Ctrl/⌘+Enter always sends, plain Enter only with «Enter sender melding».
+            if (event.key !== "Enter" || event.shiftKey || event.altKey || event.nativeEvent.isComposing) return;
+            const modifier = event.metaKey || event.ctrlKey;
+            if (!modifier && !enterToSend) return;
+            event.preventDefault();
+            if (!event.repeat) void send();
+          }} />
         <div className="t3-mini-composer-bar">
           <span className="t3-mini-model" title={[agent?.name, model?.name, EFFORT_LABELS[effort]].filter(Boolean).join(" · ")}>
             {agent && <AgentBrandIcon brand={agent.brand} size={14} />}

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import {
   ArrowDown, ArrowDownToLine, ArrowUp, ArrowUpFromLine, ChevronDown, Copy, ExternalLink, FileCode, FolderGit2, GitBranch, GitCommitHorizontal,
   GitPullRequest, History, Link2, Monitor, Play, Plus, RefreshCw, SquarePen, Trash2, Unlink,
@@ -8,7 +8,9 @@ import { editorLink, editorShellCommand, openInEditorLabel } from "../../lib/set
 import { useAppStore } from "../../state/store.tsx";
 import { BranchPicker } from "../BranchToolbar.tsx";
 import { EditorBrandIcon, GitHostBrandIcon } from "../BrandIcons.tsx";
+import { ApiRequestError } from "../../lib/api.ts";
 import { AnsiOutput } from "./TerminalSurface.tsx";
+import { ConfirmStrip } from "./DiffSurface.tsx";
 import { EditorMenu } from "./FilesSurface.tsx";
 import { actionError } from "../SettingsPrimitives.tsx";
 import { formatAge } from "../Sidebar.tsx";
@@ -37,7 +39,8 @@ export function WorkspaceSurface({ project, thread, focus, notify, onOpenDiff, o
   const [log, setLog] = useState<GitCommit[]>([]);
   const [worktreeBranch, setWorktreeBranch] = useState("");
   const [showWorktreeForm, setShowWorktreeForm] = useState(false);
-  const [removing, setRemoving] = useState<string | null>(null);
+  /** The worktree being confirmed for deletion; `force` once the server reported uncommitted changes. */
+  const [removing, setRemoving] = useState<{ path: string; force: boolean } | null>(null);
   const [prForm, setPrForm] = useState<{ title: string; body: string; draft: boolean } | null>(null);
   const [outputs, setOutputs] = useState<Record<string, ProjectActionRunResult>>({});
   const root = useRef<HTMLDivElement>(null);
@@ -74,6 +77,29 @@ export function WorkspaceSurface({ project, thread, focus, notify, onOpenDiff, o
       return true;
     } catch (failure) { setError(actionError(failure)); return false; }
     finally { setPending(null); }
+  }
+
+  function focusRemoveTrigger(target: string) {
+    requestAnimationFrame(() => {
+      const trigger = root.current?.querySelector<HTMLButtonElement>(`[data-remove-trigger="${CSS.escape(target)}"]`);
+      (trigger?.isConnected ? trigger : root.current?.querySelector<HTMLElement>('[data-section="worktrees"] button:not(:disabled)'))?.focus({ preventScroll: true });
+    });
+  }
+
+  /** Deletes without --force first; only a «worktree_dirty» conflict offers the second, forced confirmation. */
+  async function removeWorktree(worktree: GitWorktree, name: string, force: boolean) {
+    setPending("remove-worktree");
+    setError("");
+    try {
+      await client.removeWorktree(project.id, { path: worktree.path, force });
+      setRemoving(null);
+      refreshGit();
+      notify(`Arbeidstreet ${name} er slettet`);
+      focusRemoveTrigger(worktree.path);
+    } catch (failure) {
+      if (!force && failure instanceof ApiRequestError && failure.code === "worktree_dirty") setRemoving({ path: worktree.path, force: true });
+      else { setRemoving(null); setError(actionError(failure)); focusRemoveTrigger(worktree.path); }
+    } finally { setPending(null); }
   }
 
   async function copy(value: string, text: string) {
@@ -169,7 +195,9 @@ export function WorkspaceSurface({ project, thread, focus, notify, onOpenDiff, o
       {gitStatus?.isRepo && <Section id="review" title="Pull request">
         {review ? <div className="t3-ws-review">
           <GitPullRequest size={14} aria-hidden="true" className="text-success" />
-          <a href={review.url} target="_blank" rel="noopener noreferrer" className="t3-ws-label">{review.label} {review.label === "MR" ? "!" : "#"}{review.number} · {review.repo}</a>
+          <a href={review.url} target="_blank" rel="noopener noreferrer" className="t3-ws-label">
+            {[`${review.label} ${review.label === "MR" ? "!" : "#"}${review.number}`, review.repo?.trim()].filter(Boolean).join(" · ")}
+          </a>
           <button type="button" className="t3-tool" aria-label="Fjern tilknytning" title="Fjern tilknytning" disabled={busy}
             onClick={() => thread && void run("unlink", () => linkReview(thread.id, null), "Tilknytningen er fjernet")}><Unlink size={13} aria-hidden="true" /></button>
         </div> : <div className="t3-ws-buttons">
@@ -213,17 +241,31 @@ export function WorkspaceSurface({ project, thread, focus, notify, onOpenDiff, o
           {gitStatus.worktrees.map((worktree) => {
             const name = worktree.branch ?? worktree.head?.slice(0, 8) ?? "Frakoblet HEAD";
             const main = worktree.path === project.path;
-            return <li key={worktree.path} className="t3-ws-row" data-current={worktree.path === path || undefined}>
+            const confirming = removing?.path === worktree.path ? removing : null;
+            return <Fragment key={worktree.path}><li className="t3-ws-row" data-current={worktree.path === path || undefined}>
               <FolderGit2 size={14} aria-hidden="true" />
               <span className="t3-ws-label font-mono" title={worktree.path}>{name}</span>
               <button type="button" className="t3-tool" disabled={busy} aria-label={`Ny tråd i arbeidstreet ${name}`} title="Ny tråd i arbeidstreet"
                 onClick={() => void run("open-worktree", () => onOpenWorktreeThread(worktree))}><SquarePen size={13} aria-hidden="true" /></button>
-              {!main && (removing === worktree.path
-                ? <button type="button" className="t3-chip-button t3-danger" disabled={busy}
-                  onClick={() => { setRemoving(null); void run("remove-worktree", () => client.removeWorktree(project.id, { path: worktree.path, force: true }), `Arbeidstreet ${name} er slettet`); }}>Slett?</button>
-                : <button type="button" className="t3-tool" disabled={busy} aria-label={`Slett arbeidstreet ${name}`} title="Slett arbeidstre"
-                  onClick={() => setRemoving(worktree.path)}><Trash2 size={13} aria-hidden="true" /></button>)}
-            </li>;
+              {!main && <button type="button" className="t3-tool" disabled={busy} aria-label={`Slett arbeidstreet ${name}`} title="Slett arbeidstre"
+                data-remove-trigger={worktree.path} aria-expanded={!!confirming}
+                onClick={() => setRemoving(confirming ? null : { path: worktree.path, force: false })}><Trash2 size={13} aria-hidden="true" /></button>}
+            </li>
+            {confirming && <li className="list-none">
+              <ConfirmStrip key={confirming.force ? "force" : "plain"} label={`Slett arbeidstreet ${name}`} busy={busy}
+                confirmLabel={confirming.force ? "Slett likevel" : "Slett"}
+                onCancel={() => { setRemoving(null); focusRemoveTrigger(worktree.path); }}
+                onConfirm={() => void removeWorktree(worktree, name, confirming.force)}>
+                {confirming.force ? <>
+                  <p>Arbeidstreet «{name}» har endringer som ikke er committet.</p>
+                  <p>«Slett likevel» forkaster dem permanent. Dette kan ikke angres.</p>
+                </> : <>
+                  <p>Mappen <code className="font-mono">{worktree.path}</code> fjernes. Grenen beholdes.</p>
+                  <p>Har arbeidstreet endringer som ikke er committet, blir du spurt én gang til.</p>
+                </>}
+              </ConfirmStrip>
+            </li>}
+            </Fragment>;
           })}
         </ul>
         {showWorktreeForm && <form className="t3-ws-commit" onSubmit={(event) => {

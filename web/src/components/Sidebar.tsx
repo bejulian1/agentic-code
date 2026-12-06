@@ -1,7 +1,7 @@
 import { shortcutHint } from "../lib/keybindings.ts";
 import {
   useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore,
-  type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
+  type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type ReactNode,
 } from "react";
 import {
   AlarmClock, AlarmClockOff, ArchiveRestore, ArrowLeft, ArrowRight, Bot, CalendarClock, ChartNoAxesColumn, Check, ChevronDown, ChevronRight,
@@ -18,6 +18,8 @@ import { ModalFrame, outlineButtonClass, primaryButtonClass } from "./SettingsPr
 const narrowQuery = "(width < 860px)";
 /** Smaller, quieter icon triggers for the top chrome. */
 const quietButton = "inline-grid size-6.5 shrink-0 place-items-center rounded-md text-faint hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground focus-visible:outline-2 focus-visible:outline-ring";
+/** Compact hover actions on a thread card: 20 px tall so they sit inside the top metadata row. */
+const quickAction = "inline-grid h-5 w-6 shrink-0 place-items-center rounded text-muted hover:bg-hover hover:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
 const iconButton = "inline-grid size-7 shrink-0 place-items-center rounded-md text-muted hover:bg-hover hover:text-foreground aria-pressed:bg-raised aria-pressed:text-foreground aria-expanded:bg-raised aria-expanded:text-foreground";
 const sidebarSurface = "h-dvh max-w-[calc(100vw-2rem)] overflow-hidden border-r border-border bg-sidebar text-foreground";
 const WIDTH_KEY = "agentic.sidebar.width";
@@ -251,14 +253,18 @@ export function ThreadCard({
         </span>
       </button>
       {(onSettle || onSnooze || onOpenMenu) && (
-        <div className={`pointer-events-none absolute top-1.5 right-1.5 flex gap-0.5 rounded-md p-0.5 opacity-0 transition-opacity group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 ${selected ? "bg-raised" : "bg-sidebar"}`}>
-          {onSnooze && <button type="button" onClick={(event) => onSnooze(event.currentTarget)} className={iconButton} aria-haspopup="menu"
-            title="Slumre …" aria-label={`Slumre ${title}`}><Clock3 size={13} aria-hidden="true" /></button>}
-          {onSettle && <button type="button" onClick={onSettle} className={iconButton}
-            title="Marker som ferdig" aria-label={`Marker ${title} som ferdig`}><Check size={14} aria-hidden="true" /></button>}
-          {onOpenMenu && <button type="button" aria-haspopup="menu" aria-expanded={!!menuOpen} className={iconButton} title="Flere valg"
+        // Pinned to the top metadata row (h-5) so the title on row 2 is never covered; a short fade on the left keeps
+        // the clipped metadata from ending in a hard edge.
+        <div className={`pointer-events-none absolute top-1.5 right-1.5 flex h-5 items-center gap-0.5 rounded opacity-0 transition-opacity duration-150 before:pointer-events-none before:absolute before:inset-y-0 before:-left-4 before:w-4 before:bg-linear-to-l before:to-transparent ${selected ? "before:from-raised" : "before:from-(--quick-bg)"} group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 has-[[aria-expanded=true]]:pointer-events-auto has-[[aria-expanded=true]]:opacity-100 ${selected ? "bg-raised" : "bg-(--quick-bg)"}`}
+          /* The row is hover/70 over the sidebar while the actions show; match it with a solid colour. */
+          style={{ "--quick-bg": "color-mix(in srgb, var(--hover) 70%, var(--sidebar))" } as CSSProperties}>
+          {onSnooze && <button type="button" onClick={(event) => onSnooze(event.currentTarget)} className={quickAction} aria-haspopup="menu"
+            title="Slumre …" aria-label={`Slumre ${title}`}><Clock3 size={12} aria-hidden="true" /></button>}
+          {onSettle && <button type="button" onClick={onSettle} className={quickAction}
+            title="Marker som ferdig" aria-label={`Marker ${title} som ferdig`}><Check size={13} aria-hidden="true" /></button>}
+          {onOpenMenu && <button type="button" aria-haspopup="menu" aria-expanded={!!menuOpen} className={quickAction} title="Flere valg"
             aria-label={`Flere valg for ${title}`} onClick={(event) => onOpenMenu(menuPoint(event), event.currentTarget)}>
-            <Ellipsis size={14} aria-hidden="true" /></button>}
+            <Ellipsis size={13} aria-hidden="true" /></button>}
         </div>
       )}
     </li>
@@ -500,6 +506,9 @@ export function Sidebar({
   const [width, setWidth] = useState(readSidebarWidth);
   const [refreshing, setRefreshing] = useState(false);
   const drag = useRef<{ x: number; width: number } | null>(null);
+  /** Ends a resize drag; also runs on pointercancel and lost capture so `data-resizing` never sticks. */
+  const endDrag = () => { drag.current = null; delete document.documentElement.dataset.resizing; };
+  useEffect(() => endDrag, []);
   const newThreadKeys = shortcutHint("new-thread", settings.keybindings);
   const paletteKeys = shortcutHint("palette", settings.keybindings);
   const groupByProject = settings.sidebarGroupByProject;
@@ -923,7 +932,9 @@ export function Sidebar({
         document.documentElement.dataset.resizing = "col";
       }}
       onPointerMove={(event) => { if (drag.current) resize(drag.current.width + event.clientX - drag.current.x); }}
-      onPointerUp={() => { drag.current = null; delete document.documentElement.dataset.resizing; }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
       onDoubleClick={() => resize(SIDEBAR_WIDTH.default)}
       onKeyDown={(event) => {
         const next = separatorKey(event.key, event.shiftKey, width, SIDEBAR_WIDTH, 1);

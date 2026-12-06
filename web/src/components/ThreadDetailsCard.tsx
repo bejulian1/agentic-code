@@ -41,6 +41,7 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
   const [details, setDetails] = useState<ThreadDetails | null>(null);
   const [diffTotals, setDiffTotals] = useState<{ additions: number; deletions: number } | null>(null);
   const [error, setError] = useState("");
+  const [pollError, setPollError] = useState("");
   const [pending, setPending] = useState<string | null>(null);
   const [branchPicker, setBranchPicker] = useState(false);
   const [editorMenu, setEditorMenu] = useState(false);
@@ -57,19 +58,34 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
   const agent = agents.find((entry) => entry.id === thread.agentId);
   const branch = gitStatus?.branch ?? thread.branch ?? null;
 
+  // Polls one request at a time (the next starts 4 s after the previous settles), drops responses for an earlier
+  // thread, and keeps its own error so a successful poll clears a stale failure without hiding action errors.
   useEffect(() => {
     let alive = true;
-    const load = () => client.getThreadDetails(thread.id).then((value) => { if (alive) setDetails(value); }).catch((failure) => { if (alive) setError(actionError(failure)); });
+    let timer = 0;
+    const load = async () => {
+      try {
+        const value = await client.getThreadDetails(thread.id);
+        if (!alive) return;
+        setDetails(value);
+        setPollError("");
+      } catch (failure) {
+        if (alive) setPollError(actionError(failure));
+      } finally {
+        if (alive) timer = window.setTimeout(() => void load(), 4000);
+      }
+    };
     void load();
-    const timer = setInterval(load, 4000);
-    return () => { alive = false; clearInterval(timer); };
+    return () => { alive = false; window.clearTimeout(timer); };
   }, [client, thread.id, thread.updatedAt]);
+
+  useEffect(() => { setDetails(null); setPollError(""); }, [thread.id]);
 
   useEffect(() => {
     if (!gitStatus?.isRepo) { setDiffTotals(null); return; }
     const controller = new AbortController();
     void client.getGitDiff(project.id, thread.id, controller.signal)
-      .then((diff) => setDiffTotals(totals(parsePatch(`${diff.unstaged}\n${diff.staged}`))))
+      .then((diff) => { if (!controller.signal.aborted) setDiffTotals(totals(parsePatch(`${diff.unstaged}\n${diff.staged}`))); })
       .catch(() => {});
     return () => controller.abort();
   }, [client, project.id, thread.id, gitStatus]);
@@ -123,14 +139,19 @@ export function ThreadDetailsCard({ project, thread, onClose, onOpenDiff, onOpen
 
   const usage = details?.usage;
   return (
-    <aside ref={card} className="t3-details-card" aria-label="Tråddetaljer og lineage" tabIndex={-1} data-overflow=""
-      onKeyDown={(event) => { if (event.key === "Escape" && !event.defaultPrevented) { event.preventDefault(); onClose(); } }}>
+    <aside ref={card} className="t3-details-card" aria-label="Tråddetaljer og lineage" tabIndex={-1} data-shortcut-scope=""
+      onKeyDown={(event) => {
+        // The card owns Escape: it closes the card and never reaches the composer (stop) or an approval (deny).
+        if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
+        event.stopPropagation();
+        if (!event.defaultPrevented) { event.preventDefault(); onClose(); }
+      }}>
       <header className="t3-details-head">
         {agent && <AgentBrandIcon brand={agent.brand} size={15} />}
         <h2 title={thread.title}>{thread.title || "Ny tråd"}</h2>
         <button type="button" className="t3-tool" aria-label="Lukk tråddetaljer" title="Lukk" onClick={onClose}><X size={14} aria-hidden="true" /></button>
       </header>
-      {error && <p role="alert" className="t3-surface-error">{error}</p>}
+      {(error || pollError) && <p role="alert" className="t3-surface-error">{error || pollError}</p>}
 
       <Section title="Arbeidsområde" icon={thread.worktreePath ? <FolderGit2 size={12} aria-hidden="true" /> : <Laptop size={12} aria-hidden="true" />}>
         <button type="button" className="t3-details-row" title={`${path} · kopier sti`} onClick={() => void copy(path, "Mappestien er kopiert")}>

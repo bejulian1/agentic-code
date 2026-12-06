@@ -28,14 +28,38 @@ export function FilesSurface({ projectId, threadId, onOpenFile }: { projectId: s
   const [searching, setSearching] = useState(false);
   const tree = useRef<HTMLUListElement>(null);
 
+  // Directory listings race when the user switches thread or refreshes: every request has its own controller
+  // and a generation, so a late response from an earlier tree never lands in the current one.
+  const generation = useRef(0);
+  const requests = useRef(new Map<string, AbortController>());
+  const cancelLoads = useCallback(() => {
+    generation.current += 1;
+    for (const controller of requests.current.values()) controller.abort();
+    requests.current.clear();
+  }, []);
+
   const load = useCallback((path: string) => {
-    setChildren((current) => ({ ...current, [path]: "loading" }));
-    void client.listWorkspaceFiles(projectId, path, threadId).then((entries) => {
-      setChildren((current) => ({ ...current, [path]: sortEntries(entries) }));
-    }).catch((failure) => setChildren((current) => ({ ...current, [path]: { error: actionError(failure) } })));
+    const started = generation.current;
+    requests.current.get(path)?.abort();
+    const controller = new AbortController();
+    requests.current.set(path, controller);
+    const current = () => !controller.signal.aborted && started === generation.current;
+    setChildren((value) => ({ ...value, [path]: "loading" }));
+    void client.listWorkspaceFiles(projectId, path, threadId, controller.signal).then((entries) => {
+      if (current()) setChildren((value) => ({ ...value, [path]: sortEntries(entries) }));
+    }).catch((failure) => { if (current()) setChildren((value) => ({ ...value, [path]: { error: actionError(failure) } })); })
+      .finally(() => { if (requests.current.get(path) === controller) requests.current.delete(path); });
   }, [client, projectId, threadId]);
 
-  useEffect(() => { setChildren({}); setExpanded(new Set()); load(""); }, [load]);
+  useEffect(() => {
+    cancelLoads();
+    setChildren({});
+    setExpanded(new Set());
+    setQuery("");
+    setResults(null);
+    load("");
+    return cancelLoads;
+  }, [load, cancelLoads]);
 
   useEffect(() => {
     const term = query.trim();
@@ -115,11 +139,14 @@ export function FilesSurface({ projectId, threadId, onOpenFile }: { projectId: s
           <Search size={13} aria-hidden="true" />
           <input type="search" value={query} placeholder="Søk etter filer" aria-label="Søk etter filer" spellCheck={false}
             onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={(event) => { if (event.key === "Escape" && query) { event.preventDefault(); event.stopPropagation(); setQuery(""); } }} />
+            onKeyDown={(event) => {
+              // Escape clears the search first; only an empty field lets Escape through to close the panel.
+              if (event.key === "Escape" && query && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); setQuery(""); }
+            }} />
           {searching && <LoaderCircle size={13} aria-label="Søker" className="motion-safe:animate-spin" />}
           {query && !searching && <button type="button" aria-label="Tøm søket" onClick={() => setQuery("")}><X size={13} aria-hidden="true" /></button>}
         </label>
-        <button type="button" className="t3-tool" title="Oppdater" aria-label="Oppdater filtreet" onClick={() => { setChildren({}); load(""); [...expanded].forEach(load); }}>
+        <button type="button" className="t3-tool" title="Oppdater" aria-label="Oppdater filtreet" onClick={() => { cancelLoads(); setChildren({}); load(""); [...expanded].forEach(load); }}>
           <RefreshCw size={14} aria-hidden="true" />
         </button>
       </header>

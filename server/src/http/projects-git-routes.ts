@@ -6,7 +6,7 @@ import { constants } from "node:os";
 import type { Project, ProjectAction, ProjectActionRunResult, UpdateProject, WsServerEvent } from "../../../shared/protocol.ts";
 import type { AppStore } from "../db.ts";
 import {
-  GitConflictError, GitInputError, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
+  GitConflictError, GitInputError, GitWorktreeDirtyError, githubRepoArgument, checkoutGitBranch, commitStaged, createGitWorktree, createPullRequest, discardGitChanges,
   getGitDiff, getGitStatus, gitLog, listGitBranches, listGitHubItems, removeGitWorktree, stageFiles, syncGit, unstageFiles,
 } from "../git.ts";
 import { workspaceFor } from "./workspace.ts";
@@ -324,7 +324,8 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
         } else {
           const hostname = new URL(host.remoteWebUrl).hostname;
           const token = store.secrets.get(`git.${hostname}.token`);
-          sendJson(res, 200, { ...await listGitHubItems(cwd, operation, token, host.hostId === "github-enterprise"), repo });
+          sendJson(res, 200, { ...await listGitHubItems(cwd, operation, token, host.hostId === "github-enterprise", "gh",
+            githubRepoArgument(host.remoteWebUrl, host.repo)), repo });
         }
         return true;
       }
@@ -369,6 +370,7 @@ export async function handleProjectsAndGitRoute(ctx: ProjectsGitContext): Promis
     return true;
   } catch (error) {
     if (error instanceof InvalidProjectInput || error instanceof GitInputError) return fail(400, "invalid_input", error.message);
+    if (error instanceof GitWorktreeDirtyError) return fail(409, "worktree_dirty", error.message);
     if (error instanceof GitConflictError) return fail(409, "git_conflict", error.message);
     if (operation && operation !== "run" && typeof (error as { code?: unknown }).code === "number") {
       return fail(409, "git_failed", "Git kunne ikke fullføre handlingen i dette repoet.");

@@ -7,7 +7,7 @@
 ![React 19](https://img.shields.io/badge/react-19-149eca.svg)
 ![Status: preview](https://img.shields.io/badge/status-preview-f59e0b.svg)
 
-Agentic Code runs the coding agents you already have installed (Claude Code, Codex, OpenCode, Cursor, GitHub Copilot, Antigravity and more) behind one calm interface. Each agent runs as a local process on your machine. Most agents connect over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Codex and Claude Code can also run through their official `codex` and `claude` CLIs. A small Node.js server binds to loopback, keeps your threads in a local SQLite file and streams every turn to a React UI in the browser or an optional Electron window.
+Agentic Code runs the coding agents you already have installed (Antigravity, Claude Code, Codex, OpenCode, Cursor, GitHub Copilot and more) behind one calm interface. Each agent runs as a local process on your machine. Most agents connect over the [Agent Client Protocol](https://agentclientprotocol.com) (ACP). Codex and Claude Code can also run through their official `codex` and `claude` CLIs. A small Node.js server binds to loopback, keeps your threads in a local SQLite file and streams every turn to a React UI in the browser or an optional Electron window.
 
 > The interface is in Norwegian Bokmål. The code, protocol and documentation are in English.
 
@@ -35,25 +35,41 @@ Agentic Code runs the coding agents you already have installed (Claude Code, Cod
 
 - **17 agents.** 16 ACP adapters plus Pi. The six most common come first, and the rest are one click away. A built-in demo agent works without installing or signing in.
 - **Native Codex and Claude Code.** When the ACP adapter is not installed, turns run through the official `codex` and `claude` CLIs. Sign in with ChatGPT or with your Claude account from the setup wizard. Codex supports a custom `CODEX_HOME` and a separate *Skyggemappe* (shadow home), which keeps `auth.json` per account and shares the rest.
-- **Google sign-in for Antigravity.** The wizard opens Google's sign-in page and gives you a field to paste the authorization code back in.
+- **Antigravity first.** Google Antigravity is the primary provider in the setup wizard. It can download and verify its own runtime, and signs in with a Google account, Gemini Enterprise, a Gemini API key or Vertex AI. For a Google account, the wizard opens Google's sign-in page and gives you a field to paste the authorization code back in.
+- **Strict official-harness isolation.** Every provider runs through its own official CLI or ACP adapter with a filtered environment and its own profile directory. Antigravity gets a private home with file-based token storage and auto-update turned off, so credentials and settings never leak between providers or into your shell profile.
 - **ACP registry and your own ACP commands.** The setup wizard lists the supported ACP registry agents with search. You can also add any local ACP agent with its command, arguments and environment variables. Built-in providers accept a binary path, start arguments and environment variables too.
 - **Ready on first launch.** Installed CLIs are detected in the background at startup. A newly detected agent that answers a session handshake is enabled automatically. If you turn it off later, it stays off.
 - **Automatic fallback.** When a provider hits a rate or usage limit before it has produced any output, the turn retries on your fallback agent.
 - **Rich answers.** Assistant messages render GFM tables, task lists and GitHub-style callouts (`> [!NOTE]`, `[!TIP]`, `[!WARNING]` …), KaTeX maths (`$…$`, `$$…$$`, `\[…\]`, bundled offline, and `$100` stays money), links with their GitHub, GitLab, MDN, npm or localhost mark (bare PR and MR links become `PR #128` and `!42` pills), code blocks with file-type icons, syntax colours, *Kopier* and a *Forhåndsvis | Kode* toggle that runs HTML and SVG in a sandboxed frame with no network access (the frame gets theme variables such as `--background`, `--card` and `--accent`, so inline charts match the app), and ` ```mermaid ` diagrams drawn as SVG in the active theme with a *Diagram | Kode* toggle. Mermaid loads on first use and runs with `securityLevel: "strict"`. While an answer streams, finished blocks are not parsed or rendered again. *Innstillinger › Utseende › Vis matematikk (LaTeX)* turns maths off.
-- **Approvals that stay out of the way.** Tool and command permissions appear inline. Press `Enter` to allow or `Esc` to deny. Permission modes and plan mode are set per project or per thread.
+- **Sandboxed HTML and SVG previews.** HTML and SVG from code blocks or an agent's `html_preview` render in a static frame by default: `sandbox=""`, `script-src 'none'` and a CSP that blocks every network request. Links, forms, `<meta http-equiv>` refreshes, `<base>`, nested frames and plugins are stripped. A page's scripts only run after you click *Kjør skript* for that preview, and even then the frame has no network access and an opaque origin.
+- **Approvals that stay out of the way.** Tool and command permissions appear inline. Press `Enter` to allow or `Esc` to deny. These keys only act on the chat you can see. They never fire from the right panel, the terminal, the details card or a dialog, or while the right panel is maximized. Permission modes and plan mode are set per project or per thread.
+- **Find, rewind and fork.** `Ctrl/⌘+F` searches the open thread and expands folded work steps around each hit. *Rediger herfra* rewinds a thread to an earlier prompt and can restore files from that turn's checkpoint. *Forgren tråd herfra* starts a new thread from any answer.
+
+### Subagents and lineage
+
+- **Cross-harness subagents.** An agent can delegate a task to any other enabled agent and model through the thread bridge, for example Claude Code to Antigravity or Codex to Claude. Each subagent runs either in the same workspace or in its own Git worktree. Delegation is limited to three levels.
+- **Lineage.** Subagent cards in the timeline show live status and open the child in the right panel. The floating *Tråddetaljer* card (thread details) shows the parent and the children with their status, the diff totals and the thread's tags.
 
 ### Settings
 
-- **11 sections in four groups.** *App* (General, Appearance, Chat and timeline, Shortcuts), *Agenter* (Providers, Threads and defaults), *Kode* (Projects, Source control and Git, Worktrees) and *System* (Storage and data, About).
-- **Searchable.** Press `/` to search every setting.
+- **16 searchable sections.** General, Appearance, Chat, Diff and review, Keyboard shortcuts, Providers, Tools and MCP, Threads, Archive, Projects, Source control and Git, Worktrees, Storage and data, Diagnostics, Experiments and About. Press `/` to search every setting.
+- **10 themes.** Obsidian, Papir (paper), T3 Chat, Skog, Hav, Glør, Iris, Midnatt, Nord and Høy kontrast, with dark, light or system mode and your own accent colour and fonts.
+- **Editable keybindings.** Every shortcut (command palette, sidebar, right panel, diff, files, terminal, find, pin, settle, model picker, permissions) can be rebound or unassigned. Conflicts are flagged. `Mod` means `⌘` on macOS and `Ctrl` everywhere else.
 - **Preferences that apply live.** Theme, density, font size, composer style, auto-folding of work steps, `Enter` to send, completion notifications, default agent, model, reasoning effort and permission mode, default editor (VS Code, Cursor, Zed or terminal) and the worktree branch prefix.
 - **Storage you can see.** *Lagring og data* shows the real database size and thread counts. Export every thread as JSON or Markdown, without API keys or environment variables, and clear out archived threads.
 
 ### Git, worktrees and reviews
 
-- **Local Git built in.** Stage, unstage, review diffs and commit from the Git panel. Threads can run in their own Git worktree and branch.
-- **Workspace card.** A floating card next to the thread shows the branch, the linked review, changed files, *Commit og push*, worktrees and an *Open in editor* action. One click switches it to a full diff view.
-- **Åpne en flate.** The right panel opens on a calm launcher: *Arbeidsområde* (W), *Diff* (D), *Endringer & commit* (C), *Arbeidstrær* (T), *Prosjektskript* (S) and *Knytt til PR/MR* (P). Surfaces that the project or thread cannot use are muted.
+- **Local Git built in.** Stage, unstage, review diffs and commit from the right panel. Threads can run in their own Git worktree and branch.
+- **A tabbed right panel per thread.** Surfaces open as tabs that stay mounted while you switch between them. Tabs, width and maximize state are saved per thread, so nothing carries over to another thread. *Åpne en flate* launches them with one key:
+  - *Diff* (D): stacked or split view, the working tree, staged changes or any turn's checkpoint, with a file tree, test files hidden on request, unmerged-file badges and a calm notice when a large diff is cut. Discarding asks in a separate confirm strip that says when staged changes or untracked files will be lost.
+  - *Filer* (F): a file explorer with search and a file preview, plus *Open in editor* and an action that attaches the file to the prompt with `@`.
+  - *Terminal* (X): a persistent shell per thread with ANSI colours, project scripts and *Tøm utdata*. It stays open through reloads and thread switches.
+  - *Arbeidsområde og Git* (W): branch, sync, commit and push, the linked pull request and worktrees. Removing a worktree with uncommitted changes asks a second time before it forces the removal.
+  - *Prosjektskript* (S) runs the project's saved actions, and *PR-er og saker* (P) lists pull requests and issues.
+  - A *Underagent* tab follows a subagent's stream and lets you answer it from a small composer.
+- **Pull requests and GitHub issues.** A full view lists open pull requests and issues for the repository in the header through the GitHub CLI (`gh -R owner/repo`, so forks and extra remotes list the right repository). You can start a thread from an issue.
+- **Project stack icons and link marks.** Projects get a stack icon (React, Rust, Go, Python …) detected from their files, and links in answers show the site's mark. All marks are bundled offline and readable in dark and light themes.
 - **9 Git hosts.** GitHub, GitLab, Bitbucket, Codeberg, Azure DevOps and Gitea/Forgejo, plus GitHub Enterprise, GitLab Self-Managed and Gerrit for self-hosted setups. Link a pull request (`#128`), merge request (`!42`) or change to a thread and open the compare view in one click.
 - **Built-in MCP thread bridge.** Each turn gets a short-lived, token-protected MCP endpoint, so an agent can list, search, read and message other threads in the same project.
 - **Project actions.** Save commands such as `npm test` per project and run them from the Git panel. Each run has a time limit.
@@ -107,7 +123,7 @@ agentic-code/
 
 - **Server** (`server/src`): `index.ts` serves the API and static UI on `127.0.0.1` and rejects API requests whose `Host` is not loopback. `runner.ts` drives one session per turn and handles fallback and approvals. `acp-client.ts` speaks JSON-RPC over the agent's stdio. `agents/` holds runtime detection, the native `codex` and `claude` drivers and the sign-in sessions. `http/` holds the route handlers, including storage stats and export. `git.ts` wraps the Git CLI. `mcp-bridge.ts` exposes the thread tools.
 - **Protocol** (`shared/protocol.ts`): the REST route table and the WebSocket event contract shared by server and UI.
-- **UI** (`web/src`): a single store (`state/store.tsx`) follows server events and keeps the sidebar, timeline, composer, workspace card and overlays in sync.
+- **UI** (`web/src`): a single store (`state/store.tsx`) follows server events and keeps the sidebar, timeline, composer, right panel and overlays in sync. `state/right-panel.ts` holds the per-thread tab state, `components/surfaces/` the right-panel surfaces, `lib/html-preview.ts` the sandboxed preview document and `lib/shortcut-scope.ts` the rules that keep keyboard shortcuts inside the area that has focus.
 
 ## Status
 

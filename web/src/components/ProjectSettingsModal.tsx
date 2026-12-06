@@ -116,7 +116,7 @@ function ProjectSettingsForm({
               onClick={() => setIcon(null)}>
               <ProjectIcon project={{ name: project.name, color, icon: null }} size={20} />
             </button>
-            {PROJECT_ICON_CHOICES.map((name) => <button key={name} type="button" role="radio" aria-checked={icon === name} className="t3-icon-choice"
+            {PROJECT_ICON_CHOICES.map((name) => <button key={name} type="button" role="radio" aria-checked={icon === name} className="t3-icon-choice text-foreground"
               title={name} aria-label={name} onClick={() => setIcon(name)}>
               <SiteOrStackIcon name={name} size={20} />
             </button>)}

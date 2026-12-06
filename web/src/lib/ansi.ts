@@ -16,7 +16,9 @@ export interface AnsiStyle {
 
 export interface AnsiSegment { text: string; style: AnsiStyle }
 
-const sequence = /\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g;
+// CSI, OSC, charset designation (`ESC ( B` from `tput sgr0`), keypad/cursor-save escapes, other two-byte
+// escapes and stray C0 controls. Only CSI `m` (SGR) is interpreted; everything else is dropped.
+const sequence = /\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()*+\-./][ -/]*[0-~]|\x1b[78=>]|\x1b[@-Z\\-_]|[\x00-\x08\x0b\x0c\x0e-\x1a\x1c-\x1f\x7f]/g;
 
 /** The 16 basic colours as CSS variables, so the palette follows the light or dark theme. */
 export function basicColor(index: number) {
@@ -69,10 +71,10 @@ function applySgr(style: AnsiStyle, params: number[]): AnsiStyle {
   return next;
 }
 
-/** Parses terminal output into lines of styled segments. Only SGR is interpreted; other control codes are removed. */
-export function parseAnsi(input: string): AnsiSegment[][] {
+/** Parses `input` starting from `initial` style; returns the lines and the SGR style in effect at the end. */
+export function parseAnsiFrom(input: string, initial: AnsiStyle = {}): { lines: AnsiSegment[][]; style: AnsiStyle } {
   const lines: AnsiSegment[][] = [[]];
-  let style: AnsiStyle = {};
+  let style: AnsiStyle = initial;
   const push = (text: string) => {
     const parts = text.replace(/\r\n/g, "\n").split("\n");
     parts.forEach((part, index) => {
@@ -94,7 +96,83 @@ export function parseAnsi(input: string): AnsiSegment[][] {
     }
   }
   if (last < input.length) push(input.slice(last));
-  return lines;
+  return { lines, style };
+}
+
+/** Parses terminal output into lines of styled segments. Only SGR is interpreted; other control codes are removed. */
+export function parseAnsi(input: string): AnsiSegment[][] {
+  return parseAnsiFrom(input).lines;
+}
+
+/**
+ * Incremental ANSI parser state for a live terminal. Complete lines are parsed once and kept (as stable
+ * objects, so a memoized renderer can skip them); only the trailing, unterminated line is re-parsed when
+ * more output arrives. `style` is the SGR style in effect where `partial` starts.
+ */
+export interface AnsiStream {
+  lines: readonly AnsiSegment[][];
+  /** Complete lines dropped from the front by the line cap (keeps line keys stable). */
+  dropped: number;
+  partial: string;
+  style: AnsiStyle;
+}
+
+export const ANSI_STREAM_MAX_LINES = 5000;
+const PARTIAL_LIMIT = 200_000;
+
+export const emptyAnsiStream: AnsiStream = { lines: [], dropped: 0, partial: "", style: {} };
+
+/** Appends output to a stream. Equivalent to `parseAnsi` over all output, but only touches the new text. */
+export function appendAnsi(stream: AnsiStream, data: string, maxLines = ANSI_STREAM_MAX_LINES): AnsiStream {
+  if (!data) return stream;
+  const text = stream.partial + data;
+  const newline = text.lastIndexOf("\n");
+  let { lines, dropped, style } = stream;
+  let partial = text;
+  if (newline >= 0) {
+    // Parse through the newline so a `\r\n` pair is never split; the final (empty) line is the new partial.
+    const parsed = parseAnsiFrom(text.slice(0, newline + 1), style);
+    const complete = parsed.lines.slice(0, -1);
+    lines = lines.concat(complete);
+    style = parsed.style;
+    partial = text.slice(newline + 1);
+    if (lines.length > maxLines) {
+      dropped += lines.length - maxLines;
+      lines = lines.slice(-maxLines);
+    }
+  }
+  // Progress bars redraw with `\r` and never end the line: fold everything before the last redraw into the
+  // starting style. A trailing `\r` is kept, because it may be the first half of a `\r\n` pair.
+  const redraw = partial.slice(0, -1).lastIndexOf("\r");
+  if (redraw >= 0) {
+    style = parseAnsiFrom(partial.slice(0, redraw + 1), style).style;
+    partial = partial.slice(redraw + 1);
+  }
+  if (partial.length > PARTIAL_LIMIT) partial = partial.slice(-PARTIAL_LIMIT);
+  return { lines, dropped, partial, style };
+}
+
+/** All lines to render: the complete lines followed by the current, unterminated line. */
+export function ansiStreamLines(stream: AnsiStream): AnsiSegment[][] {
+  return [...stream.lines, parseAnsiFrom(stream.partial, stream.style).lines[0] ?? []];
+}
+
+/** Raw output kept to recognise where the user cleared the terminal when the server replays its buffer. */
+export const CLEAR_MARKER_LENGTH = 512;
+
+/** The new tail of raw output after `data` arrived (`replay` replaces it, since the server resends its buffer). */
+export function nextOutputTail(tail: string, data: string, replay = false) {
+  return (replay ? data : tail + data).slice(-CLEAR_MARKER_LENGTH);
+}
+
+/**
+ * Drops the part of a replayed buffer the user already cleared («Tøm utdata»). `marker` is the raw output
+ * tail at the moment of clearing; when it is no longer in the replay, everything replayed is newer.
+ */
+export function afterClearMarker(replay: string, marker: string | undefined) {
+  if (!marker) return replay;
+  const at = replay.lastIndexOf(marker);
+  return at < 0 ? replay : replay.slice(at + marker.length);
 }
 
 /** Plain text without escape sequences, for copying or searching terminal output. */

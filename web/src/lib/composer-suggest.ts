@@ -79,3 +79,65 @@ export function rankByQuery<T>(items: readonly T[], query: string, text: (item: 
   }).filter((entry) => entry.score >= 0);
   return scored.sort((a, b) => a.score - b.score || a.index - b.index).slice(0, limit).map((entry) => entry.item);
 }
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Attachment validation. Mirrors the server's content sniffing (server/src/attachments.ts) so a file the server
+ * would refuse is rejected when it is queued, with a message that names the file.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+/** Largest file the composer uploads as an attachment (the server accepts 10 MiB). */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+/** Most attachments one message can carry. */
+export const MAX_ATTACHMENTS = 12;
+
+export type AttachmentKind = "image" | "pdf" | "text";
+
+const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp"]);
+
+/** Classifies file bytes the same way the server does, or `null` when the server would refuse them. */
+export function classifyAttachmentBytes(bytes: Uint8Array, declaredType = ""): AttachmentKind | null {
+  if (!bytes.length) return null;
+  const ascii = (start: number, end: number) => String.fromCharCode(...bytes.subarray(start, end));
+  const png = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (png.every((value, index) => bytes[index] === value)) return "image";
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image";
+  if (/^GIF8[79]a/.test(ascii(0, 6))) return "image";
+  if (ascii(0, 4) === "RIFF" && ascii(8, 12) === "WEBP") return "image";
+  if (ascii(0, 2) === "BM" && declaredType === "image/bmp") return "image";
+  if (ascii(0, 5) === "%PDF-") return "pdf";
+  if (IMAGE_TYPES.has(declaredType) || declaredType === "application/pdf" || bytes.includes(0)) return null;
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return "text";
+  } catch {
+    return null;
+  }
+}
+
+export interface AttachmentCandidate { name: string; size: number; type: string }
+
+/**
+ * Checks what can be known without reading the file: emptiness, size and the per-message limit.
+ * Returns a Norwegian reason that names the file, or `undefined` when the file may be queued.
+ * `queued` is how many attachments are already waiting.
+ */
+export function attachmentProblem(file: AttachmentCandidate, queued: number): string | undefined {
+  const name = file.name || "Innlimt fil";
+  if (queued >= MAX_ATTACHMENTS) return `«${name}» ble ikke lagt ved: en melding kan ha opptil ${MAX_ATTACHMENTS} vedlegg.`;
+  if (file.size === 0) return `«${name}» er tom og ble ikke lagt ved.`;
+  if (file.size > MAX_ATTACHMENT_BYTES) return `«${name}» er større enn 10 MB og ble ikke lagt ved.`;
+  return undefined;
+}
+
+/** The reason shown when the bytes are not an image, a PDF or UTF-8 text. */
+export function unsupportedAttachment(name: string) {
+  return `«${name || "Innlimt fil"}» ble ikke lagt ved: velg et bilde, en PDF eller en UTF-8-tekstfil.`;
+}
+
+/**
+ * Whether a paste should insert text rather than attach files. Office apps and browsers often put a rendered
+ * image of the selection next to its text; the text wins unless the clipboard holds only files.
+ */
+export function pasteAsText(types: readonly string[], text: string) {
+  return types.includes("text/plain") && text.trim().length > 0;
+}

@@ -42,10 +42,14 @@ test("Git branches, sync, log, discard and worktree deletion are scoped to the w
   await json(path + "worktree", "DELETE", { path: cwd, force: true }, 409);
   const manual = join(root, "project-worktrees", "manual");
   await git(cwd, "worktree", "add", "-b", "manual", manual);
-  await json(path + "worktree", "DELETE", { path: manual, force: true }, 409);
+  const unmanaged = await json<{ error: { code: string } }>(path + "worktree", "DELETE", { path: manual, force: true }, 409);
+  assert.equal(unmanaged.error.code, "git_conflict");
   await git(cwd, "worktree", "remove", manual);
   await writeFile(join(work.worktreePath!, "dirty.txt"), "dirty\n");
-  await json(inThread("worktree"), "DELETE", { path: work.worktreePath }, 409);
+  // Without force a dirty worktree is refused with its own code, so the UI can offer a second, forced confirm.
+  const dirty = await json<{ error: { code: string; message: string } }>(inThread("worktree"), "DELETE", { path: work.worktreePath }, 409);
+  assert.equal(dirty.error.code, "worktree_dirty");
+  assert.match(dirty.error.message, /ikke er committet/);
   await json(inThread("worktree"), "DELETE", { path: work.worktreePath, force: true }, 204);
   const [detached] = await json<Thread[]>("/threads?projectId=" + project.id);
   assert.equal(detached.worktreePath, null);

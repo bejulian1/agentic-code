@@ -3,12 +3,12 @@
  * Pure functions so the transitions can be tested without React. One panel exists per workspace key:
  * `thread/<id>` for saved threads and `draft/<projectId>` for drafts.
  */
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useState } from "react";
 
 export type SurfaceKind = "workspace" | "diff" | "files" | "file" | "terminal" | "thread" | "reviews";
 
 export interface Surface {
-  /** Stable identity: `diff`, `files`, `workspace`, `reviews`, `file:<path>`, `terminal:<scope>`, `thread:<id>`. */
+  /** Stable identity: `diff`, `files`, `workspace`, `reviews`, `terminal`, `file:<path>`, `thread:<id>`. */
   id: string;
   kind: SurfaceKind;
   /** File path, child thread ID or terminal scope. */
@@ -24,7 +24,9 @@ export interface PanelState {
 }
 
 export const SURFACE_KINDS: readonly SurfaceKind[] = ["workspace", "diff", "files", "file", "terminal", "thread", "reviews"];
-const SINGLETONS = new Set<SurfaceKind>(["workspace", "diff", "files", "reviews"]);
+// The terminal is one persistent session per thread, so it is a singleton too: without a resource it must survive
+// `sanitizePanel` on reload and thread switches instead of being dropped as an incomplete tab.
+const SINGLETONS = new Set<SurfaceKind>(["workspace", "diff", "files", "reviews", "terminal"]);
 export const PANEL_WIDTH = { min: 320, max: 1100, default: 460 } as const;
 export const MAX_SURFACES = 12;
 
@@ -34,10 +36,19 @@ export function surfaceId(kind: SurfaceKind, resource?: string) {
   return SINGLETONS.has(kind) || !resource ? kind : `${kind}:${resource}`;
 }
 
-export function clampPanelWidth(width: number, viewport = Number.POSITIVE_INFINITY) {
-  // Keep at least 360 px for the chat column so the panel never swallows the conversation.
-  const max = Math.max(PANEL_WIDTH.min, Math.min(PANEL_WIDTH.max, viewport - 360));
-  return Math.round(Math.min(max, Math.max(PANEL_WIDTH.min, Number.isFinite(width) ? width : PANEL_WIDTH.default)));
+/** Space the chat column keeps next to the right panel. */
+export const CHAT_MIN_WIDTH = 360;
+
+/**
+ * Clamps the panel width. `available` is the width of the row the panel shares with the chat column (the window
+ * minus the sidebar), so at least {@link CHAT_MIN_WIDTH} px stay for the conversation. When the row is too narrow
+ * for both, the chat column wins and the panel may go below its usual minimum.
+ */
+export function clampPanelWidth(width: number, available = Number.POSITIVE_INFINITY) {
+  const room = Number.isFinite(available) ? Math.max(0, available - CHAT_MIN_WIDTH) : Number.POSITIVE_INFINITY;
+  const max = Math.min(PANEL_WIDTH.max, room);
+  const wanted = Math.max(PANEL_WIDTH.min, Number.isFinite(width) ? width : PANEL_WIDTH.default);
+  return Math.round(Math.max(0, Math.min(max, wanted)));
 }
 
 /** Opens a surface, or focuses the tab that already shows the same resource. New tabs land after the active one. */
@@ -150,38 +161,48 @@ function writePanelWidth(width: number) {
 
 export type PanelController = ReturnType<typeof useRightPanel>;
 
+/** Stored state for `key`; a fresh thread inherits its draft's tabs (`adopt`) when it has none of its own yet. */
+export function loadPanel(key: string, adopt?: string | null): PanelState {
+  if (adopt && adopt !== key && !hasPanel(key)) {
+    const inherited = readPanel(adopt);
+    writePanel(key, inherited);
+    return inherited;
+  }
+  return readPanel(key);
+}
+
 /**
  * Panel state for the given workspace key. A draft's tabs move to the thread it becomes when `adopt`
  * names that draft key, so the panel does not jump closed on the first send.
+ *
+ * The state is derived synchronously when the key changes (during render, not in an effect), so the first frame
+ * after a thread switch never shows the previous thread's tabs. The panel component is also keyed by the same
+ * key, so per-surface state (commit messages, PR forms, armed confirms, terminal sessions) never crosses threads.
  */
 export function useRightPanel(key: string, adopt?: string | null) {
-  const [state, setState] = useState<PanelState>(() => readPanel(key));
+  const [entry, setEntry] = useState<{ key: string; state: PanelState }>(() => ({ key, state: loadPanel(key, adopt) }));
   const [width, setWidthState] = useState(readPanelWidth);
-  const current = useRef(key);
-
-  useEffect(() => {
-    if (current.current === key) return;
-    current.current = key;
-    if (adopt && !hasPanel(key)) {
-      const inherited = readPanel(adopt);
-      writePanel(key, inherited);
-      setState(inherited);
-    } else setState(readPanel(key));
-  }, [key, adopt]);
+  let current = entry;
+  if (entry.key !== key) {
+    current = { key, state: loadPanel(key, adopt) };
+    setEntry(current);
+  }
 
   const update = useCallback((change: (state: PanelState) => PanelState) => {
-    setState((previous) => {
-      const next = change(previous);
-      if (next !== previous) writePanel(current.current, next);
-      return next;
+    setEntry((previous) => {
+      const next = change(previous.state);
+      if (next === previous.state) return previous;
+      writePanel(previous.key, next);
+      return { key: previous.key, state: next };
     });
   }, []);
 
-  const setWidth = useCallback((value: number) => {
-    const next = clampPanelWidth(value, typeof window === "undefined" ? undefined : window.innerWidth);
+  const setWidth = useCallback((value: number, available?: number) => {
+    const next = clampPanelWidth(value, available ?? (typeof window === "undefined" ? undefined : window.innerWidth));
     setWidthState(next);
     writePanelWidth(next);
   }, []);
+  const state = current.state;
 
   return {
     state, width, setWidth,

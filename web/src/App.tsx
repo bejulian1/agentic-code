@@ -222,10 +222,12 @@ export function App() {
         event.preventDefault();
         go(event.key === "ArrowLeft" ? -1 : 1);
       } else if (event.key === "Escape" && !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !store.pendingApproval && !drawer
-        && !document.querySelector('[aria-haspopup="dialog"][aria-expanded="true"], [aria-haspopup="menu"][aria-expanded="true"], [data-overflow]')
+        && !document.querySelector('[aria-haspopup="dialog"][aria-expanded="true"], [aria-haspopup="menu"][aria-expanded="true"], [data-overflow], [aria-modal="true"]')
         && !target?.closest("[data-shortcut-scope], .t3-terminal-surface, [role=search]")) {
+        // The right panel and the details card are their own shortcut scopes and close themselves on Escape (bubble
+        // phase, after inner inputs such as the file search had a chance to clear first). From the main column,
+        // Escape closes the details card; it never reaches Composer's stop() because it is prevented here.
         if (detailsOpen) { event.preventDefault(); setDetailsOpen(false); document.getElementById("details-toggle")?.focus(); }
-        else if (panelOpen && target?.closest(".t3-right-panel")) { event.preventDefault(); closePanel(); }
       }
     }
     window.addEventListener("keydown", shortcut, true);
@@ -303,7 +305,8 @@ export function App() {
 
   const liveChildren = thread ? threads.filter((entry) => entry.parentThreadId === thread.id && (entry.running || entry.awaitingApproval)).length : 0;
 
-  const notification = <div role="status" aria-live="polite" className="pointer-events-none fixed top-14 right-4 z-50 max-w-[min(26rem,calc(100%-2rem))]">
+  // Above the narrow sheet (z 60/61) so toasts and their «Angre» button stay readable and clickable.
+  const notification = <div role="status" aria-live="polite" className="pointer-events-none fixed top-14 right-4 z-[70] max-w-[min(26rem,calc(100%-2rem))]">
     {toast && <div className="flex items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-sm shadow-popover">
       {toast.failed ? <CircleAlert size={15} className="mt-0.5 shrink-0 text-[var(--danger)]" />
         : <Check size={15} className="mt-0.5 shrink-0 text-accent" />}
@@ -352,7 +355,7 @@ export function App() {
                 onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand} />}
             </div>
           </div>}
-          {detailsOpen && thread && project && !usage && !reviews && <ThreadDetailsCard project={project} thread={thread} notify={notify}
+          {detailsOpen && thread && project && !usage && !reviews && <ThreadDetailsCard key={thread.id} project={project} thread={thread} notify={notify}
             onClose={() => { setDetailsOpen(false); document.getElementById("details-toggle")?.focus(); }}
             onOpenDiff={() => panel.open({ kind: "diff" })}
             onOpenWorkspace={openWorkspace}
@@ -360,7 +363,7 @@ export function App() {
             onOpenThread={(id) => { setDetailsOpen(false); openThread(id); }}
             onDelegate={() => show({ kind: "details", id: thread.id })} />}
         </main>
-        {panelOpen && project && <RightPanel controller={panel} project={project} thread={thread} narrow={narrow}
+        {panelOpen && project && <RightPanel key={panelKey} controller={panel} project={project} thread={thread} narrow={narrow}
           context={surfaceContext} onClose={closePanel} workspaceFocus={workspaceFocus} />}
       </div>
     </div>

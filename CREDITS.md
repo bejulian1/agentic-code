@@ -44,6 +44,16 @@ Agentic Code was built with AI coding agents working under the author's directio
 |---|---|
 | **Claude Opus 5.5** (Anthropic) | Mermaid diagrams loaded on first use with a *Diagram \| Kode* toggle and a calm fallback for invalid syntax, block-level memoisation for streaming answers, the *Vis matematikk (LaTeX)* setting, theme variables in the sandboxed preview, local file-type icons for code blocks, file chips and diffs, the calmer sidebar top and the *Åpne en flate* launcher in the right panel. Tests and a dark and light check in headless Chrome. |
 
+### T3 Code parity, Antigravity primary setup and cross-harness orchestration
+
+| Model | Contribution |
+|---|---|
+| **GPT 6.2 Sol** (OpenAI Codex) | The Antigravity-first backend platform: runtime download and verification, the isolated Antigravity profile with file-based token storage, attachments, turn checkpoints, the terminal, file and Git routes, and the hardening of checkpoints, sessions and provider permissions. |
+| **GPT 6.2 Astra** (OpenAI Codex) | Cross-harness delegation between agents (shared workspace or own worktree, depth limit and rollback), the desktop settings, the 16-section searchable settings with 10 themes and editable keybindings, and the setup wizard with Antigravity as the primary provider. |
+| **Claude Opus 5.5** (Anthropic) | The T3-style workspace: the tabbed right panel with Diff (stacked and split, turn checkpoints), Filer, Terminal, Arbeidsområde og Git, Prosjektskript, PR-er og saker and the subagent inspector, the floating *Tråddetaljer* card with lineage, find, rewind and fork, project stack icons and offline link marks. The hardening pass after the audits: static-by-default HTML previews with an opt-in *Kjør skript*, keyboard-shortcut isolation, separate destructive confirm strips, per-thread panel state, the incremental terminal, diff parser fixes, attachment validation, stale-response guards, `gh -R`, theme-aware brand marks, tests and this documentation. |
+| **Claude Fable 5.2** (Anthropic) | The high-effort audit of the workspace surfaces that found the script-running HTML previews, Enter and Escape leaking from the right panel and terminal to approvals and *Stopp*, double-click deletes, panel state leaking between threads, the dropped terminal tab, the diff parser gaps and the stale async responses. The Playwright visual QA of 15 screenshots in dark and light themes that found the low-contrast monochrome marks, the overflowing tab strip, the sidebar hover actions over thread titles, the clipped HTML preview toolbar at 430 px and the dark *Lyst* and *Papir* previews. |
+| **Gemini 4 Neon** (Google) | Planning and coordination of the parity waves, merging the stacked branches and verification between waves. |
+
 ## Upstream
 
 - The Git host parser is adapted from [Agentic Desktop](https://github.com/bejulian1/agentic-desktop), the author's MIT-licensed desktop app.
@@ -54,12 +64,15 @@ Agentic Code was built with AI coding agents working under the author's directio
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.
 
-The Google Antigravity brand mark comes from [SVGL](https://svgl.app/library/antigravity.svg).
-
 ### Offline editor, MCP, project and site marks
 
-The VS Code, Zed, Neovim, Antigravity and Model Context Protocol marks are sourced from [SVGL](https://svgl.app/). The existing Cursor mark is shared with the provider catalog.
+All marks below are sourced from [SVGL](https://svgl.app/) and bundled locally in `web/src/components/brand-marks.ts`. The existing Cursor mark is shared with the provider catalog. Monochrome marks (Rust, Vercel, OpenAI, Anthropic, Notion and Next.js) are drawn with `currentColor`, and Go, Docker and SQLite use brand colours that stay readable on dark and light themes.
 
+- [Google Antigravity](https://svgl.app/library/antigravity.svg)
+- [Visual Studio Code](https://svgl.app/library/vscode.svg)
+- [Zed](https://svgl.app/?search=zed)
+- [Neovim](https://svgl.app/?search=neovim)
+- [Model Context Protocol](https://svgl.app/?search=model%20context%20protocol)
 - [TypeScript](https://svgl.app/library/typescript.svg)
 - [Vite](https://svgl.app/library/vite.svg)
 - [Python](https://svgl.app/library/python.svg)

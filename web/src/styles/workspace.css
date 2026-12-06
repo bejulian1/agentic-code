@@ -135,7 +135,10 @@ html[data-resizing="col"], html[data-resizing="col"] * { cursor: col-resize !imp
   position: relative; display: flex; flex-direction: column; flex: none; min-width: 0; height: 100%;
   border-left: 1px solid var(--border); background: var(--surface);
 }
+/* Inside its flex row (window minus sidebar) the panel always leaves 360 px for the chat column. */
+.t3-right-panel:not([data-maximized]):not([data-sheet]) { max-width: calc(100% - 360px); }
 .t3-right-panel[data-maximized] { flex: 1 1 auto; width: auto; }
+.t3-right-panel:focus { outline: none; }
 .t3-right-panel[data-sheet] {
   position: fixed; inset: auto 0 0 0; height: min(88dvh, 100%); width: 100%; border-left: 0; border-top: 1px solid var(--border);
   border-radius: 1rem 1rem 0 0; box-shadow: var(--elev-popover); z-index: 61;
@@ -159,14 +162,19 @@ html[data-resizing="col"], html[data-resizing="col"] * { cursor: col-resize !imp
   position: sticky; top: 0; z-index: 4; display: flex; align-items: center; gap: 0.2rem; height: 2.6rem; flex: none;
   padding: 0 0.4rem; border-bottom: 1px solid var(--border); background: var(--sidebar);
 }
-.t3-tabs { display: flex; align-items: stretch; gap: 0.15rem; min-width: 0; overflow-x: auto; scrollbar-width: none; height: 100%; padding-top: 0.35rem; }
+.t3-tabs {
+  display: flex; flex: 0 1 auto; align-items: stretch; gap: 0.15rem; min-width: 0; overflow-x: auto; overflow-y: hidden;
+  scrollbar-width: none; overscroll-behavior-x: contain; height: 100%; padding-top: 0.35rem;
+}
 .t3-tabs::-webkit-scrollbar { display: none; }
 .t3-tab {
-  position: relative; display: flex; align-items: center; flex: none; max-width: 12.5rem; min-width: 0;
+  position: relative; display: flex; align-items: center; flex: 0 0 auto; flex-shrink: 0; max-width: 175px; min-width: 0;
   border: 1px solid transparent; border-bottom: 0; border-radius: 0.5rem 0.5rem 0 0; color: var(--muted);
 }
 .t3-tab:hover { color: var(--text); background: var(--hover); }
-.t3-tab[data-active] { color: var(--text); background: var(--surface); border-color: var(--border); }
+.t3-tab[data-active] { color: var(--text); background: var(--surface); border-color: var(--border); min-width: 6.5rem; }
+/* The title never collapses to a bare icon: it keeps a few characters before it truncates. */
+.t3-tab > [role="tab"] > .truncate { min-width: 2.5rem; }
 .t3-tab[data-active]::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 1px; background: var(--surface); }
 .t3-tab > [role="tab"] {
   display: flex; align-items: center; gap: 0.4rem; min-width: 0; height: 100%; padding: 0 0.15rem 0 0.6rem;
@@ -547,8 +555,17 @@ button.t3-details-row:hover, a.t3-details-row:hover { background: var(--hover); 
   background: hsl(var(--mono-hue, 220) 70% 50% / 16%); color: color-mix(in oklab, hsl(var(--mono-hue, 220) 65% 50%) 70%, var(--text));
   font-size: 0.7em; font-weight: 700; line-height: 1; font-style: normal;
 }
-.md-html-card { margin-block: 0.75rem; }
+.md-html-card { margin-block: 0.75rem; container-type: inline-size; }
 .md-html-card .md-preview { min-height: 120px; }
+/* The toolbar wraps under the title instead of clipping at phone widths, and drops labels to icons when narrow. */
+.md-html-head { flex-wrap: wrap; row-gap: 0.25rem; }
+.md-html-head .md-codeblock-lang { min-width: 0; flex: 1 1 6rem; }
+.md-html-actions { flex-wrap: wrap; justify-content: flex-end; min-width: 0; max-width: 100%; }
+.md-run-scripts[aria-pressed="true"] { color: var(--warning, #b45309); background: color-mix(in oklab, var(--warning, #b45309) 14%, transparent); }
+@container (max-width: 34rem) {
+  .md-html-card .md-btn-label { display: none; }
+  .md-html-card .md-copy, .md-html-card .md-segmented button { padding-inline: 0.4rem; }
+}
 .md-html-dialog {
   width: min(1100px, calc(100vw - 2rem)); height: min(86vh, 900px); max-width: none; max-height: none; margin: auto; padding: 0;
   border: 1px solid var(--border); border-radius: 0.9rem; background: var(--surface); color: var(--text); box-shadow: var(--elev-popover);

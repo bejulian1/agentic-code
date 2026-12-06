@@ -6,6 +6,7 @@ import {
 import type { AgentStatus, ApprovalResponse, Thread, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
 import { findHits, formatElapsed } from "../lib/navigation.ts";
 import { paintFindHighlights, ThreadFindBar } from "./ThreadFindBar.tsx";
+import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
 import { actionError, ModalFrame, outlineButtonClass, primaryButtonClass } from "./SettingsPrimitives.tsx";
 import { getPendingApproval, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
@@ -218,21 +219,27 @@ function FoldedWork({ items, durationMs, agent, defaultOpen = false, reveal, chi
   items: readonly TimelineItem[]; durationMs: number; agent?: TurnAgent | null; defaultOpen?: boolean; reveal?: string | null; children: ReactNode;
 }) {
   const [open, setOpen] = useState(defaultOpen);
+  const [dismissed, setDismissed] = useState<string | null>(null);
   const contains = !!reveal && items.some((item) => item.id === reveal);
-  // Find opens the fold that holds the active match.
+  // Find opens the fold that holds the active match during render, so the first frame already contains the hit
+  // to highlight and scroll to. The effect only keeps it open after find moves on; a click can still fold it.
+  const expanded = open || (contains && dismissed !== reveal);
   useEffect(() => { if (contains) setOpen(true); }, [contains, reveal]);
   const listId = useId();
   const tools = items.filter((item) => item.type === "tool").length;
   return (
     <div>
-      <button type="button" aria-expanded={open} aria-controls={listId} onClick={() => setOpen(!open)}
+      <button type="button" aria-expanded={expanded} aria-controls={listId} onClick={() => {
+        if (expanded && contains) setDismissed(reveal ?? null);
+        setOpen(!expanded);
+      }}
         title={[agent?.label, tools ? `${tools} verktøytrinn` : ""].filter(Boolean).join(" · ") || undefined}
         className="flex w-full items-center gap-1.5 border-b border-border pb-2 text-left text-[0.8125rem] text-muted hover:text-foreground">
         {agent && <TurnMark agent={agent} />}
         <span>{formatWorkedFor(durationMs)}</span>
-        <ChevronRight size={13} aria-hidden="true" className={`shrink-0 transition-transform ${open ? "rotate-90" : ""}`} />
+        <ChevronRight size={13} aria-hidden="true" className={`shrink-0 transition-transform ${expanded ? "rotate-90" : ""}`} />
       </button>
-      <div id={listId} hidden={!open} className="mt-2 space-y-2 opacity-90">{open && children}</div>
+      <div id={listId} hidden={!expanded} className="mt-2 space-y-2 opacity-90">{expanded && children}</div>
     </div>
   );
 }
@@ -377,8 +384,8 @@ function RewindDialog({ item, hasCheckpoint, onClose, onConfirm }: {
         </label> : <p className="text-xs text-muted">Det finnes ikke et filsjekkpunkt for denne turen, så bare samtalen spoles tilbake.</p>}
         {error && <p role="alert" className="text-danger">{error}</p>}
         <div className="flex justify-end gap-2">
-          <button type="button" className={outlineButtonClass} onClick={onClose}>Avbryt</button>
-          <button type="button" data-modal-initial className={primaryButtonClass} disabled={pending} onClick={async () => {
+          <button type="button" data-modal-initial className={outlineButtonClass} onClick={onClose}>Avbryt</button>
+          <button type="button" className={primaryButtonClass} disabled={pending} onClick={async () => {
             setPending(true);
             setError("");
             try { await onConfirm(restore); onClose(); }
@@ -410,6 +417,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   const latestTurn = timeline.findLast(({ turnId }) => turnId !== null)?.turnId ?? null;
   const approval = getPendingApproval(timeline);
   const scroller = useRef<HTMLDivElement>(null);
+  const root = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
   const previousThread = useRef<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
@@ -432,6 +440,8 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   }, [findRequest, source]);
 
   useEffect(() => {
+    // Highlights live in one global registry: a side-panel subagent timeline must never clear the main thread's.
+    if (source) return;
     if (!find.open) { paintFindHighlights(null, "", null, 0); return; }
     const frame = requestAnimationFrame(() => {
       const active = paintFindHighlights(scroller.current, find.query, activeHit?.itemId ?? null, activeHit?.occurrence ?? 0);
@@ -443,9 +453,9 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       if (rect.top < outer.top + 48 || rect.bottom > outer.bottom - 24) box.scrollTop += rect.top - outer.top - outer.height / 2;
     });
     return () => cancelAnimationFrame(frame);
-  }, [find.open, find.query, activeHit?.itemId, activeHit?.occurrence, timeline]);
+  }, [source, find.open, find.query, activeHit?.itemId, activeHit?.occurrence, timeline]);
 
-  useEffect(() => () => { paintFindHighlights(null, "", null, 0); }, []);
+  useEffect(() => () => { if (!source) paintFindHighlights(null, "", null, 0); }, [source]);
   useEffect(() => { setFind((current) => current.open ? { ...current, open: false, query: "", index: 0 } : current); }, [threadId]);
 
   useEffect(() => {
@@ -487,7 +497,9 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       if (!approval || event.defaultPrevented || event.repeat || event.isComposing || event.shiftKey
         || event.altKey || event.metaKey || event.ctrlKey || !["Enter", "Escape"].includes(event.key)) return;
       const target = event.target instanceof Element ? event.target : null;
-      if (document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])') || target?.closest("[data-shortcut-scope]")) return;
+      // Never approve or deny from the right panel, the terminal, a modal, or while the timeline itself is hidden
+      // (for example behind a maximized right panel).
+      if (documentShortcutBlocked(target, root.current)) return;
       if (target?.closest('input, textarea, select, [contenteditable="true"]') && !target.matches("[data-composer-input]")) return;
       if (event.key === "Enter" && target?.closest("button, a[href], summary, [role=button]")) return;
       event.preventDefault();
@@ -596,7 +608,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   }
 
   return (
-    <div className={`relative flex min-h-0 flex-1 flex-col ${className}`}>
+    <div ref={root} className={`relative flex min-h-0 flex-1 flex-col ${className}`}>
     {find.open && <ThreadFindBar query={find.query} count={hits.length} index={Math.min(find.index, Math.max(0, hits.length - 1))} focusRequest={find.focus}
       onQuery={(query) => setFind((current) => ({ ...current, query, index: 0 }))}
       onStep={(delta) => setFind((current) => ({ ...current, index: (Math.min(current.index, hits.length - 1) + delta + hits.length) % hits.length }))}

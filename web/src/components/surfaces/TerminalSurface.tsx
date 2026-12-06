@@ -1,12 +1,12 @@
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { memo, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import { Eraser, FolderClosed, Play, Plus, RotateCw, Square, SquareTerminal, X } from "lucide-react";
 import type { ProjectAction, TerminalSession } from "../../../../shared/protocol.ts";
 import { openEventStream } from "../../lib/api.ts";
-import { parseAnsi, type AnsiStyle } from "../../lib/ansi.ts";
+import {
+  afterClearMarker, appendAnsi, emptyAnsiStream, nextOutputTail, parseAnsi, parseAnsiFrom, type AnsiSegment, type AnsiStream, type AnsiStyle,
+} from "../../lib/ansi.ts";
 import { useAppStore } from "../../state/store.tsx";
 import { actionError } from "../SettingsPrimitives.tsx";
-
-const BUFFER_LIMIT = 200_000;
 
 function styleFor(style: AnsiStyle): CSSProperties | undefined {
   if (!Object.keys(style).length) return undefined;
@@ -18,12 +18,37 @@ function styleFor(style: AnsiStyle): CSSProperties | undefined {
   };
 }
 
+/** One rendered line. Complete lines keep their array identity in the stream, so memo skips them on new output. */
+const AnsiLine = memo(function AnsiLine({ line }: { line: readonly AnsiSegment[] }) {
+  return <div className="t3-term-line">
+    {line.length ? line.map((segment, at) => <span key={at} style={styleFor(segment.style)}>{segment.text}</span>) : "\u200b"}
+  </div>;
+});
+
 /** Renders ANSI output as styled text spans. Output is never parsed as HTML. */
 export function AnsiOutput({ text }: { text: string }) {
   const lines = useMemo(() => parseAnsi(text), [text]);
-  return <>{lines.map((line, index) => <div key={index} className="t3-term-line">
-    {line.length ? line.map((segment, at) => <span key={at} style={styleFor(segment.style)}>{segment.text}</span>) : "​"}
-  </div>)}</>;
+  return <>{lines.map((line, index) => <AnsiLine key={index} line={line} />)}</>;
+}
+
+/** Renders an incremental stream: cached complete lines plus the re-parsed trailing line. */
+function AnsiStreamOutput({ stream }: { stream: AnsiStream }) {
+  const tail = useMemo(() => parseAnsiFrom(stream.partial, stream.style).lines[0] ?? [], [stream.partial, stream.style]);
+  return <>
+    {stream.lines.map((line, index) => <AnsiLine key={stream.dropped + index} line={line} />)}
+    <AnsiLine key="partial" line={tail} />
+  </>;
+}
+
+// Where the user cleared each session («Tøm utdata»): the raw output tail at that moment. Kept per tab session
+// (module + sessionStorage), so a server replay after a remount, reconnect or reload does not bring it back.
+const CLEARED_KEY = "agentic.terminal.cleared";
+const clearedMarkers: Map<string, string> = (() => {
+  try { return new Map(Object.entries(JSON.parse(globalThis.sessionStorage?.getItem(CLEARED_KEY) ?? "{}") as Record<string, string>)); }
+  catch { return new Map<string, string>(); }
+})();
+function saveClearedMarkers() {
+  try { globalThis.sessionStorage?.setItem(CLEARED_KEY, JSON.stringify(Object.fromEntries([...clearedMarkers].slice(-32)))); } catch { /* storage unavailable */ }
 }
 
 /**
@@ -36,7 +61,7 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
   const { client } = useAppStore();
   const [sessions, setSessions] = useState<TerminalSession[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
-  const [buffers, setBuffers] = useState<Record<string, string>>({});
+  const [revision, setRevision] = useState(0);
   const [command, setCommand] = useState("");
   const [history, setHistory] = useState<string[]>([]);
   const [historyAt, setHistoryAt] = useState(-1);
@@ -47,11 +72,39 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
   const output = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
   const stick = useRef(true);
+  // Parsed output and raw tails live outside React state: output chunks update them in place and only a
+  // coalesced revision bump re-renders, and not at all while the tab is hidden.
+  const streams = useRef(new Map<string, AnsiStream>());
+  const tails = useRef(new Map<string, string>());
+  const visible = useRef(active);
+  const dirty = useRef(false);
+  const frame = useRef(0);
+  const autoStarted = useRef(false);
+  const scope = `${projectId}/${threadId ?? ""}`;
+  const scopeRef = useRef(scope);
+  scopeRef.current = scope;
   const session = sessions.find((entry) => entry.id === selected) ?? null;
+
+  function repaint() {
+    if (!visible.current) { dirty.current = true; return; }
+    if (frame.current) return;
+    frame.current = requestAnimationFrame(() => { frame.current = 0; dirty.current = false; setRevision((value) => value + 1); });
+  }
+
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
+
+  useEffect(() => {
+    visible.current = active;
+    if (active && dirty.current) { dirty.current = false; setRevision((value) => value + 1); }
+  }, [active]);
 
   useEffect(() => {
     let alive = true;
     setLoaded(false);
+    setSessions([]);
+    setSelected(null);
+    setError("");
+    autoStarted.current = false;
     void client.listTerminals(threadId).then((list) => {
       if (!alive) return;
       const mine = list.filter((entry) => entry.projectId === projectId && entry.threadId === (threadId ?? null));
@@ -67,7 +120,11 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
     const id = selected;
     const stream = openEventStream({ onStatus: () => {}, onEvent: (event) => {
       if (event.type === "terminal.output" && event.sessionId === id) {
-        setBuffers((current) => ({ ...current, [id]: (event.replay ? event.data : (current[id] ?? "") + event.data).slice(-BUFFER_LIMIT) }));
+        const base = event.replay ? emptyAnsiStream : streams.current.get(id) ?? emptyAnsiStream;
+        const data = event.replay ? afterClearMarker(event.data, clearedMarkers.get(id)) : event.data;
+        tails.current.set(id, nextOutputTail(tails.current.get(id) ?? "", event.data, event.replay));
+        streams.current.set(id, appendAnsi(base, data));
+        repaint();
       } else if (event.type === "terminal.exit" && event.sessionId === id) {
         setSessions((current) => current.map((entry) => entry.id === id ? { ...entry, exited: true, exitCode: event.exitCode, signal: event.signal } : entry));
       }
@@ -78,14 +135,13 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
 
   useEffect(() => {
     const node = output.current;
-    if (node && stick.current) node.scrollTop = node.scrollHeight;
-  }, [buffers, selected]);
+    if (node && active && stick.current) node.scrollTop = node.scrollHeight;
+  }, [revision, selected, active]);
 
   useEffect(() => { if (active && session && !session.exited) input.current?.focus({ preventScroll: true }); }, [active, session?.id]);
 
-  // Launching the Terminal surface opens a shell right away, like T3; only once per mount so closing the last
+  // Launching the Terminal surface opens a shell right away, like T3; only once per thread so closing the last
   // session leaves the «Åpne terminal» state instead of respawning.
-  const autoStarted = useRef(false);
   useEffect(() => {
     if (!loaded || !active || autoStarted.current || sessions.length || error) return;
     autoStarted.current = true;
@@ -100,16 +156,26 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
     finally { setPending(false); }
   }
 
+  /** Creates a shell; a response that arrives after the user switched thread or project is dropped. */
   async function create(initial?: string) {
+    const requested = scopeRef.current;
     const created = await client.createTerminal({ projectId, ...(threadId && { threadId }), ...(initial && { command: initial }) });
-    setSessions((current) => [...current, created]);
+    if (scopeRef.current !== requested) return null;
+    setSessions((current) => current.some((entry) => entry.id === created.id) ? current : [...current, created]);
     setSelected(created.id);
     return created;
   }
 
   async function send(text: string, target = session) {
     const live = target && !target.exited ? target : await create();
-    await client.terminalInput(live.id, text);
+    if (live) await client.terminalInput(live.id, text);
+  }
+
+  function clear(id: string) {
+    clearedMarkers.set(id, tails.current.get(id) ?? "");
+    saveClearedMarkers();
+    streams.current.set(id, emptyAnsiStream);
+    setRevision((value) => value + 1);
   }
 
   async function close(entry: TerminalSession) {
@@ -119,14 +185,16 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
       if (selected === entry.id) setSelected(rest.at(-1)?.id ?? null);
       return rest;
     });
-    setBuffers(({ [entry.id]: _removed, ...rest }) => rest);
+    streams.current.delete(entry.id);
+    tails.current.delete(entry.id);
+    if (clearedMarkers.delete(entry.id)) saveClearedMarkers();
   }
 
-  const text = selected ? buffers[selected] ?? "" : "";
+  const view = selected ? streams.current.get(selected) ?? emptyAnsiStream : emptyAnsiStream;
   const cwdName = session?.cwd.split(/[\\/]/).filter(Boolean).at(-1) ?? "";
 
   return (
-    <section className="t3-terminal-surface" aria-label="Terminal">
+    <section className="t3-terminal-surface" aria-label="Terminal" data-shortcut-scope="">
       <header className="t3-surface-toolbar">
         <div role="tablist" aria-label="Terminaløkter" className="t3-term-tabs">
           {sessions.map((entry, index) => <span key={entry.id} className="t3-term-tab" data-active={entry.id === selected || undefined}>
@@ -160,7 +228,7 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
         <button type="button" className="t3-tool" title="Avbryt (Ctrl+C)" aria-label="Avbryt kommandoen" disabled={!session || session.exited || pending}
           onClick={() => session && void run(() => client.interruptTerminal(session.id))}><Square size={12} aria-hidden="true" /></button>
         <button type="button" className="t3-tool" title="Tøm utdata" aria-label="Tøm utdata" disabled={!selected}
-          onClick={() => selected && setBuffers((current) => ({ ...current, [selected]: "" }))}><Eraser size={13} aria-hidden="true" /></button>
+          onClick={() => selected && clear(selected)}><Eraser size={13} aria-hidden="true" /></button>
         <button type="button" className="t3-tool" title="Start på nytt" aria-label="Start terminalen på nytt" disabled={!session || pending}
           onClick={() => session && void run(async () => { await close(session); await create(); })}><RotateCw size={13} aria-hidden="true" /></button>
       </header>
@@ -175,7 +243,7 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
         <div ref={output} className="t3-term-output" role="log" aria-label="Terminalutdata" aria-live="off" tabIndex={0}
           onScroll={(event) => { const node = event.currentTarget; stick.current = node.scrollHeight - node.scrollTop - node.clientHeight < 40; }}
           onClick={() => { if (!window.getSelection()?.toString()) input.current?.focus({ preventScroll: true }); }}>
-          <AnsiOutput text={text} />
+          <AnsiStreamOutput stream={view} />
           {session.exited && <p className="t3-term-status">Terminalen er avsluttet{session.exitCode !== null ? ` med kode ${session.exitCode}` : ""}.</p>}
         </div>
         {!session.exited && <form className="t3-term-input" onSubmit={(event) => {
@@ -196,7 +264,7 @@ export function TerminalSurface({ projectId, threadId, actions, active }: {
                 void run(() => client.interruptTerminal(session.id));
               } else if (event.ctrlKey && event.key.toLowerCase() === "l") {
                 event.preventDefault();
-                setBuffers((current) => ({ ...current, [session.id]: "" }));
+                clear(session.id);
               } else if (event.key === "ArrowUp" && history.length) {
                 event.preventDefault();
                 const next = historyAt < 0 ? history.length - 1 : Math.max(0, historyAt - 1);

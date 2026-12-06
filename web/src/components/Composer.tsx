@@ -5,7 +5,11 @@ import {
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
-import { applySuggestion, findTrigger, mentionFor, rankByQuery, SLASH_COMMANDS, type SlashCommand } from "../lib/composer-suggest.ts";
+import {
+  applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery,
+  SLASH_COMMANDS, unsupportedAttachment, type SlashCommand,
+} from "../lib/composer-suggest.ts";
+import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
 import { filterModelsGlobally, modelKey, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { BranchToolbar } from "./BranchToolbar.tsx";
@@ -333,10 +337,14 @@ interface ComposerProps {
   onSlashCommand?: (id: SlashCommand["id"]) => void;
 }
 
-/** Largest file the composer uploads as an attachment (the server accepts 10 MiB). */
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+/** How many project files the `@` menu shows before anything is typed. */
+const EMPTY_MENTION_LIMIT = 10;
 
-interface PendingAttachment { key: string; file: File; error?: string }
+/**
+ * A queued attachment. `uploaded` caches the server ID once the file is uploaded to a thread, so a retry after a
+ * failed turn start reuses it instead of uploading a duplicate.
+ */
+interface PendingAttachment { key: string; file: File; uploaded?: { threadId: string; id: string } }
 
 type Suggestion =
   | { kind: "command"; key: string; command: SlashCommand }
@@ -365,12 +373,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   const [activeSuggestion, setActiveSuggestion] = useState(0);
   const [fileResults, setFileResults] = useState<{ query: string; entries: WorkspaceEntry[] } | null>(null);
   const [skills, setSkills] = useState<{ projectId: string; list: Skill[] } | null>(null);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  // Queued attachments live per draft or thread (like the draft text), so switching threads or a failed send
+  // that created a thread from a draft never drops them.
+  const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, PendingAttachment[]>>({});
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const suggestId = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
   const [needsProject, setNeedsProject] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const attach = useRef<HTMLInputElement>(null);
   const pickerId = useId();
@@ -382,21 +394,30 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   const sendHintId = useId();
   const sendKeys = enterToSend ? "Enter" : "Ctrl/⌘+Enter";
   const locked = running || submitting;
-  const ready = attachments.filter((entry) => !entry.error);
+  const attachmentKey = thread ? `thread/${thread.id}` : `draft/${project?.id ?? ""}`;
+  const attachments = attachmentsByKey[attachmentKey] ?? [];
+  const updateAttachments = (key: string, update: (current: PendingAttachment[]) => PendingAttachment[]) =>
+    setAttachmentsByKey((all) => {
+      const next = update(all[key] ?? []);
+      const { [key]: _removed, ...rest } = all;
+      return next.length ? { ...rest, [key]: next } : rest;
+    });
+  const ready = attachments;
   const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !locked);
   const showProjectHint = needsProject && !project;
   const trigger$ = findTrigger(draftText, caret);
   const triggerOpen = trigger$ && trigger$.start !== dismissed ? trigger$ : null;
 
-  // `@` searches files in the workspace (debounced); `$` lists skills once per project.
+  // `@` searches files in the workspace (debounced); an empty `@` lists the top project files at once.
+  // `$` lists skills once per project.
   useEffect(() => {
-    if (triggerOpen?.char !== "@" || !project || !triggerOpen.query.trim()) return;
+    if (triggerOpen?.char !== "@" || !project) return;
     const controller = new AbortController();
     const query = triggerOpen.query.replace(/^"/, "");
     const timer = setTimeout(() => {
       void client.searchWorkspaceFiles(project.id, query, thread?.id, controller.signal)
         .then((entries) => setFileResults({ query: triggerOpen.query, entries })).catch(() => {});
-    }, 140);
+    }, query.trim() ? 140 : 0);
     return () => { clearTimeout(timer); controller.abort(); };
   }, [client, project?.id, thread?.id, triggerOpen?.char, triggerOpen?.query]);
 
@@ -414,13 +435,14 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       .map((command) => ({ kind: "command", key: command.id, command }));
     if (triggerOpen.char === "$") return rankByQuery(skills?.list ?? [], triggerOpen.query, (skill) => skill.name)
       .map((skill) => ({ kind: "skill", key: skill.id, skill }));
-    if (!triggerOpen.query.trim()) return [];
-    return (fileResults?.entries ?? []).slice(0, 8).map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
+    if (fileResults?.query !== triggerOpen.query) return [];
+    return fileResults.entries.slice(0, triggerOpen.query.trim() ? 8 : EMPTY_MENTION_LIMIT)
+      .map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
   }, [triggerOpen?.char, triggerOpen?.query, thread, skills, fileResults]);
   const suggestOpen = !!triggerOpen && !pendingApproval && !!project;
 
   useEffect(() => { setActiveSuggestion(0); }, [triggerOpen?.char, triggerOpen?.query]);
-  useEffect(() => { setAttachments([]); }, [thread?.id, project?.id]);
+  useEffect(() => { setAttachmentError(null); }, [attachmentKey]);
 
   useEffect(() => { if (project) setNeedsProject(false); }, [project?.id]);
 
@@ -456,8 +478,8 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     if (!canStop || stopping || pendingApproval) return;
     function escape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || event.repeat || event.isComposing) return;
-      const target = event.target instanceof Element ? event.target : null;
-      if (document.querySelector('dialog[open], [aria-modal="true"]:not([hidden])') || target?.closest("[data-shortcut-scope]")) return;
+      // Never stop a turn from the right panel, the terminal, a modal or while the chat column is hidden.
+      if (documentShortcutBlocked(event.target, root.current ?? undefined)) return;
       event.preventDefault();
       void stop().catch(reportError);
     }
@@ -477,31 +499,62 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     if (!canSend) return;
     const queued = ready;
     if (!queued.length) { void send().catch(reportError); return; }
-    let uploaded = false;
+    const origin = attachmentKey;
+    const keys = new Set(queued.map((entry) => entry.key));
+    let target = origin;
+    let started = false;
     void send(async (threadId) => {
+      // A draft that just became a thread hands its attachments to that thread, so a failure keeps them there.
+      const destination = `thread/${threadId}`;
+      if (destination !== origin) {
+        const moving = queued;
+        setAttachmentsByKey((all) => {
+          const { [origin]: left = [], ...rest } = all;
+          const stay = left.filter((entry) => !keys.has(entry.key));
+          return { ...rest, ...(stay.length && { [origin]: stay }), [destination]: [...(all[destination] ?? []), ...moving] };
+        });
+        target = destination;
+      }
       const ids: string[] = [];
       for (const entry of queued) {
+        if (entry.uploaded?.threadId === threadId) { ids.push(entry.uploaded.id); continue; }
         const result = await client.uploadAttachment(threadId, {
           name: entry.file.name || "vedlegg", mimeType: entry.file.type || "application/octet-stream", data: await toBase64(entry.file),
         });
+        const uploaded = { threadId, id: result.id };
+        updateAttachments(target, (current) => current.map((item) => item.key === entry.key ? { ...item, uploaded } : item));
         ids.push(result.id);
       }
-      uploaded = true;
+      started = true;
       return ids;
     }, true).then(() => {
-      if (uploaded) setAttachments((current) => current.filter((entry) => !queued.includes(entry)));
+      if (started) updateAttachments(target, (current) => current.filter((entry) => !keys.has(entry.key)));
     }, reportError);
   }
 
-  /** Queues files as attachments; they upload when the message is sent (also for a draft without a thread yet). */
-  function attachFiles(files: FileList | File[] | null) {
+  /**
+   * Validates and queues files as attachments; they upload when the message is sent (also for a draft without a
+   * thread yet). Empty, oversized and unsupported files and files beyond the limit are refused with a message that
+   * names the file.
+   */
+  async function attachFiles(files: FileList | File[] | null) {
     if (!files?.length) return;
-    const added = [...files].map((file): PendingAttachment => ({
-      key: crypto.randomUUID(), file,
-      ...(file.size > MAX_UPLOAD_BYTES && { error: `Større enn ${formatBytes(MAX_UPLOAD_BYTES)}` }),
-    }));
-    setAttachments((current) => [...current, ...added].slice(0, 12));
+    const key = attachmentKey;
+    const list = [...files];
     editor.current?.focus({ preventScroll: true });
+    let count = attachments.length;
+    const accepted: PendingAttachment[] = [];
+    const problems: string[] = [];
+    for (const file of list) {
+      const problem = attachmentProblem(file, count);
+      if (problem) { problems.push(problem); continue; }
+      const kind = classifyAttachmentBytes(new Uint8Array(await file.arrayBuffer().catch(() => new ArrayBuffer(0))), file.type);
+      if (!kind) { problems.push(unsupportedAttachment(file.name)); continue; }
+      accepted.push({ key: crypto.randomUUID(), file });
+      count++;
+    }
+    if (accepted.length) updateAttachments(key, (current) => [...current, ...accepted]);
+    setAttachmentError(problems.length ? problems.join(" ") : null);
   }
 
   function placeCaret(position: number) {
@@ -575,7 +628,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }
 
   return (
-    <div className={`relative mx-auto w-full min-w-0 max-w-[var(--chat-width)] shrink-0 px-6 ${className}`}>
+    <div ref={root} className={`relative mx-auto w-full min-w-0 max-w-[var(--chat-width)] shrink-0 px-6 ${className}`}>
       {pickerOpen && <ModelPickerView id={pickerId} agents={agents} favorites={settings.favoriteModels}
         agentId={agentId} modelId={modelId} effort={reasoningEffort} permissionMode={permissionMode} planMode={planMode}
         onPick={pick} onToggleFavorite={(key) => { void toggleFavorite(key).catch(reportError); }}
@@ -586,6 +639,12 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       {error && <div role="alert" className="mb-2 flex min-w-0 items-start gap-2 rounded-lg border border-red-500/25 bg-surface px-3 py-2 text-xs">
         <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">{error}</p>
         <button type="button" onClick={clearError} className="rounded text-muted hover:text-foreground" aria-label="Lukk feilmeldingen">
+          <X size={14} aria-hidden="true" />
+        </button>
+      </div>}
+      {attachmentError && <div role="alert" className="mb-2 flex min-w-0 items-start gap-2 rounded-lg border border-border bg-surface px-3 py-2 text-xs">
+        <p className="min-w-0 flex-1 [overflow-wrap:anywhere]">{attachmentError}</p>
+        <button type="button" onClick={() => setAttachmentError(null)} className="rounded text-muted hover:text-foreground" aria-label="Lukk vedleggsfeilen">
           <X size={14} aria-hidden="true" />
         </button>
       </div>}
@@ -605,7 +664,7 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           </li>)}
         </ul>
         {!suggestions.length && <p className="t3-suggest-empty" role="status">
-          {triggerOpen.char === "@" ? triggerOpen.query.trim() ? fileResults?.query === triggerOpen.query ? "Ingen filer passer." : "Søker …" : "Skriv for å søke etter filer i arbeidsområdet."
+          {triggerOpen.char === "@" ? fileResults?.query === triggerOpen.query ? triggerOpen.query.trim() ? "Ingen filer passer." : "Ingen filer i arbeidsområdet." : "Søker …"
             : triggerOpen.char === "$" ? skills ? "Ingen ferdigheter passer." : "Henter ferdigheter …" : "Ingen kommandoer passer."}
         </p>}
       </div>}
@@ -617,15 +676,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           setDragging(false);
           if (!event.dataTransfer.files.length || locked) return;
           event.preventDefault();
-          attachFiles(event.dataTransfer.files);
+          void attachFiles(event.dataTransfer.files);
         }}>
         {attachments.length > 0 && <ul className="t3-attachments px-3 pt-2.5" aria-label="Vedlegg">
-          {attachments.map((entry) => <li key={entry.key} className="t3-attachment-chip" data-error={entry.error ? "" : undefined}
-            title={entry.error ? `${entry.file.name}: ${entry.error}` : `${entry.file.name} · ${formatBytes(entry.file.size)}`}>
+          {attachments.map((entry) => <li key={entry.key} className="t3-attachment-chip"
+            title={`${entry.file.name} · ${formatBytes(entry.file.size)}`}>
             <Paperclip size={12} aria-hidden="true" className="shrink-0" />
             <span>{entry.file.name || "Innlimt fil"}</span>
-            <span className="shrink-0 text-[0.6875rem] text-faint">{entry.error ?? formatBytes(entry.file.size)}</span>
-            <button type="button" aria-label={`Fjern vedlegget ${entry.file.name}`} onClick={() => setAttachments((current) => current.filter((item) => item !== entry))}>
+            <span className="shrink-0 text-[0.6875rem] text-faint">{formatBytes(entry.file.size)}</span>
+            <button type="button" aria-label={`Fjern vedlegget ${entry.file.name}`}
+              onClick={() => updateAttachments(attachmentKey, (current) => current.filter((item) => item.key !== entry.key))}>
               <X size={12} aria-hidden="true" /></button>
           </li>)}
         </ul>}
@@ -640,15 +700,17 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           onPaste={(event) => {
             const files = [...event.clipboardData.files];
             if (!files.length || locked) return;
+            // Office and browsers put an image of the selection next to its text: paste the text then.
+            if (pasteAsText([...event.clipboardData.types], event.clipboardData.getData("text/plain"))) return;
             event.preventDefault();
-            attachFiles(files);
+            void attachFiles(files);
           }}
           onKeyDown={handleEditorKey}
           rows={roomy ? 3 : 2} placeholder="Spør om hva som helst. @ filer, $ ferdigheter, / kommandoer"
           className={`block max-h-56 w-full flex-1 resize-none bg-transparent px-4 pt-3.5 pb-1 text-[0.875rem] leading-6 placeholder:text-faint focus:outline-none ${roomy ? "min-h-20" : "min-h-14"}`} />
         <div className="flex min-w-0 items-center gap-1 px-2.5 pb-2.5">
           <input ref={attach} type="file" multiple hidden tabIndex={-1}
-            onChange={(event) => { attachFiles(event.target.files); event.target.value = ""; }} />
+            onChange={(event) => { const picked = event.target.files ? [...event.target.files] : []; event.target.value = ""; void attachFiles(picked); }} />
           <button type="button" className={toolButton} title="Legg ved filer (eller lim inn / slipp dem her)" aria-label="Legg ved filer"
             disabled={locked} onClick={() => attach.current?.click()}>
             <Paperclip size={16} aria-hidden="true" />

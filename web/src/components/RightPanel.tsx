@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import type { GitWorktree, Project, Thread } from "../../../shared/protocol.ts";
 import { separatorKey } from "../lib/navigation.ts";
-import { PANEL_WIDTH, type PanelController, type Surface, type SurfaceKind } from "../state/right-panel.ts";
+import { clampPanelWidth, PANEL_WIDTH, type PanelController, type Surface, type SurfaceKind } from "../state/right-panel.ts";
 import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
@@ -107,9 +107,45 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
   const strip = useRef<HTMLDivElement>(null);
   useEffect(() => { if (workspaceFocus?.at) setFocusRequest(workspaceFocus); }, [workspaceFocus?.at]);
   const drag = useRef<{ x: number; width: number } | null>(null);
+  const aside = useRef<HTMLElement>(null);
   const id = useId();
   const active = state.surfaces.find((surface) => surface.id === state.activeId) ?? null;
   const root = thread?.worktreePath || project.path;
+  // The row the panel shares with the chat column (window minus sidebar). Re-measured on every resize, so the
+  // stored width is re-clamped and the chat column keeps its minimum width.
+  const [available, setAvailable] = useState<number | undefined>(undefined);
+  const shownWidth = clampPanelWidth(width, available);
+
+  useEffect(() => {
+    const row = aside.current?.parentElement;
+    if (!row || narrow) return;
+    const measure = () => setAvailable(row.getBoundingClientRect().width);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(row);
+    window.addEventListener("resize", measure);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", measure); };
+  }, [narrow]);
+
+  // Keep the active tab visible in an overflowing strip.
+  useEffect(() => {
+    strip.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.closest(".t3-tab")
+      ?.scrollIntoView?.({ inline: "nearest", block: "nearest" });
+  }, [state.activeId, state.surfaces.length]);
+
+  // The narrow bottom sheet is a modal dialog: move focus into it and give it back when it closes.
+  useEffect(() => {
+    if (!narrow) return;
+    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const node = aside.current;
+    if (node && !node.contains(document.activeElement)) {
+      (node.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]') ?? node).focus({ preventScroll: true });
+    }
+    return () => {
+      const current = document.activeElement;
+      if ((!current || current === document.body || !current.isConnected) && previous?.isConnected) previous.focus({ preventScroll: true });
+    };
+  }, [narrow]);
 
   function pick(entry: typeof LAUNCHER[number]) {
     setLauncher(false);
@@ -135,27 +171,57 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
   function startDrag(event: ReactPointerEvent<HTMLDivElement>) {
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    drag.current = { x: event.clientX, width };
+    drag.current = { x: event.clientX, width: shownWidth };
     document.documentElement.dataset.resizing = "col";
+  }
+
+  /** Ends a drag on pointerup, pointercancel or a lost capture, so `data-resizing` never sticks. */
+  function endDrag() {
+    drag.current = null;
+    delete document.documentElement.dataset.resizing;
+  }
+
+  function onPanelKey(event: ReactKeyboardEvent<HTMLElement>) {
+    if (event.key === "Tab" && narrow) {
+      // Keep keyboard focus inside the modal sheet.
+      const items = [...event.currentTarget.querySelectorAll<HTMLElement>(
+        'button:not(:disabled), [href], input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+      )].filter((element) => element.getClientRects().length > 0);
+      const first = items[0];
+      const last = items.at(-1);
+      if (first && last && event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+      else if (first && last && !event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+      return;
+    }
+    if (event.key !== "Escape" || event.defaultPrevented || event.nativeEvent.isComposing
+      || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    // Only close when no inner scope (terminal, find, a surface's own popover or input) owns the key.
+    const target = event.target instanceof Element ? event.target : null;
+    const scope = target?.closest("[data-shortcut-scope], [role=search], [data-overflow], .t3-terminal-surface");
+    if (scope && scope !== event.currentTarget) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onClose();
   }
 
   useEffect(() => () => { delete document.documentElement.dataset.resizing; }, []);
 
   const panel = (
-    <aside className="t3-right-panel" aria-label="Høyrepanel" data-maximized={state.maximized || undefined} data-sheet={narrow || undefined}
-      style={narrow || state.maximized ? undefined : { width }}
-      onKeyDown={(event) => {
-        if (event.key === "Escape" && narrow && !event.defaultPrevented) { event.preventDefault(); onClose(); }
-      }}>
+    <aside ref={aside} className="t3-right-panel" aria-label="Høyrepanel" data-shortcut-scope=""
+      data-maximized={state.maximized || undefined} data-sheet={narrow || undefined}
+      role={narrow ? "dialog" : undefined} aria-modal={narrow ? true : undefined} tabIndex={narrow ? -1 : undefined}
+      style={narrow || state.maximized ? undefined : { width: shownWidth }}
+      onKeyDown={onPanelKey}>
       {!narrow && !state.maximized && <div role="separator" aria-orientation="vertical" aria-label="Endre bredden på høyrepanelet"
-        aria-valuemin={PANEL_WIDTH.min} aria-valuemax={PANEL_WIDTH.max} aria-valuenow={width} tabIndex={0} className="t3-resize-handle t3-resize-left"
+        aria-valuemin={PANEL_WIDTH.min} aria-valuemax={clampPanelWidth(PANEL_WIDTH.max, available)} aria-valuenow={shownWidth} tabIndex={0}
+        className="t3-resize-handle t3-resize-left"
         onPointerDown={startDrag}
-        onPointerMove={(event) => { if (drag.current) controller.setWidth(drag.current.width + drag.current.x - event.clientX); }}
-        onPointerUp={() => { drag.current = null; delete document.documentElement.dataset.resizing; }}
-        onDoubleClick={() => controller.setWidth(PANEL_WIDTH.default)}
+        onPointerMove={(event) => { if (drag.current) controller.setWidth(drag.current.width + drag.current.x - event.clientX, available); }}
+        onPointerUp={endDrag} onPointerCancel={endDrag} onLostPointerCapture={endDrag}
+        onDoubleClick={() => controller.setWidth(PANEL_WIDTH.default, available)}
         onKeyDown={(event) => {
-          const next = separatorKey(event.key, event.shiftKey, width, PANEL_WIDTH, -1);
-          if (next !== null) { event.preventDefault(); controller.setWidth(next); }
+          const next = separatorKey(event.key, event.shiftKey, shownWidth, PANEL_WIDTH, -1);
+          if (next !== null) { event.preventDefault(); controller.setWidth(next, available); }
         }} />}
       <div className="t3-tab-strip" ref={strip}>
         <div role="tablist" aria-label="Flater" className="t3-tabs" onKeyDown={onTabKey}>

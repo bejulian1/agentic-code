@@ -220,6 +220,8 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
   .md-link:hover .md-link-text, .md-link:focus-visible .md-link-text { text-decoration-color: currentColor; }
   .md-link-icon { display: inline-block; vertical-align: -0.15em; margin-right: 0.3em; flex: none; }
   .md-link[data-link="github"] .md-link-icon, .md-ref[data-link="github"] .md-link-icon { color: var(--text); }
+  /* Monochrome brand and stack marks (currentColor) follow the body text, so they stay crisp on dark and light themes. */
+  .md-link-icon.md-brand-mark { color: var(--text); }
   .md-link-external { display: inline-block; vertical-align: 0.05em; margin-left: 0.18em; opacity: 0.6; }
   .md-ref {
     display: inline-flex; align-items: center; gap: 0.3em; vertical-align: baseline;
