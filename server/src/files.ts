@@ -126,15 +126,37 @@ export async function searchWorkspaceFiles(cwd: string, query: string, signal?: 
     throw error;
   });
   if (output !== undefined) {
-    const paths = [...new Set(output.split("\0").filter(Boolean))].map(path => ({ path, value: score(path.toLowerCase(), needle) }))
-      .filter(({ value }) => Number.isFinite(value))
-      .sort((a, b) => a.value - b.value || a.path.length - b.path.length || a.path.localeCompare(b.path, "nb"));
+    const filePaths = [...new Set(output.split("\0").filter(Boolean))];
+    const dirSet = new Set<string>();
+    for (const filePath of filePaths) {
+      let current = dirname(filePath);
+      while (current && current !== ".") {
+        if (dirSet.has(current)) break;
+        dirSet.add(current);
+        current = dirname(current);
+      }
+    }
+    const candidates: Array<{ path: string; kind: "dir" | "file"; value: number }> = [];
+    for (const path of dirSet) {
+      const value = score(path.toLocaleLowerCase("nb"), needle);
+      if (Number.isFinite(value)) candidates.push({ path, kind: "dir", value });
+    }
+    for (const path of filePaths) {
+      const value = score(path.toLocaleLowerCase("nb"), needle);
+      if (Number.isFinite(value)) candidates.push({ path, kind: "file", value });
+    }
+    candidates.sort((a, b) => a.value - b.value || a.path.length - b.path.length || a.path.localeCompare(b.path, "nb"));
     const result: WorkspaceEntry[] = [];
-    for (let i = 0; i < paths.length && result.length < 100; i += 32) {
+    for (let i = 0; i < candidates.length && result.length < 100; i += 32) {
       signal?.throwIfAborted();
-      const entries = await Promise.all(paths.slice(i, i + 32).map(async ({ path }) => {
+      const entries = await Promise.all(candidates.slice(i, i + 32).map(async ({ path, kind }) => {
         const resolved = await resolvePath(root, path).catch(() => undefined);
-        if (!resolved?.info.isFile()) return;
+        if (!resolved) return;
+        if (kind === "dir") {
+          if (!resolved.info.isDirectory()) return;
+          return { name: basename(path), relativePath: path, kind: "dir", size: resolved.info.size, mtime: resolved.info.mtimeMs } satisfies WorkspaceEntry;
+        }
+        if (!resolved.info.isFile()) return;
         const { size, mtimeMs } = resolved.info;
         const extension = extname(path).toLowerCase();
         if (size > 16 * 1024 ** 2 && (binaryTypes.has(extension) || imageTypes.has(extension))) return;
@@ -146,7 +168,6 @@ export async function searchWorkspaceFiles(cwd: string, query: string, signal?: 
   }
   const matches = [];
   for await (const entry of walk(root, "", 18, signal)) {
-    if (entry.kind !== "file") continue;
     const value = score(entry.relativePath.toLocaleLowerCase("nb"), needle);
     if (Number.isFinite(value)) matches.push({ entry, value });
     if (!needle && matches.length >= 100) break;

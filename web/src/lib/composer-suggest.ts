@@ -44,6 +44,63 @@ export function mentionFor(path: string) {
   return /\s/.test(path) ? `@"${path.replace(/"/g, '\\"')}"` : `@${path}`;
 }
 
+/** Inserts a workspace file or folder reference at the caret with clean surrounding whitespace. */
+export function insertPromptMention(text: string, caret: number, relativePath: string, kind: "file" | "dir") {
+  const safeCaret = Math.max(0, Math.min(caret, text.length));
+  const cleaned = relativePath.replace(/^\/+|\/+$/g, "");
+  const formatted = kind === "dir" ? (cleaned ? `${cleaned}/` : "./") : cleaned;
+  const token = mentionFor(formatted);
+  const before = text.slice(0, safeCaret);
+  const after = text.slice(safeCaret);
+  const leading = before.length > 0 && !/[\s([{]$/.test(before) ? " " : "";
+  const trailing = after.startsWith(" ") ? "" : " ";
+  const next = `${before}${leading}${token}${trailing}${after}`;
+  return { text: next, caret: before.length + leading.length + token.length + trailing.length };
+}
+
+const EXCLUDED_FOLDER_SEGMENTS = new Set([".git", "node_modules", ".hg", ".svn", ".ds_store"]);
+
+export interface FolderUploadSelection<T extends { name: string; webkitRelativePath?: string }> {
+  files: T[];
+  excludedCount: number;
+  truncatedCount: number;
+  notice: string | null;
+}
+
+/**
+ * Filters files selected via a folder picker (`webkitdirectory`): drops ignored VCS/dependency trees and caps at
+ * the remaining attachment budget so selecting a large folder never floods the composer with dozens of errors.
+ */
+export function filterFolderUploadFiles<T extends { name: string; webkitRelativePath?: string }>(
+  files: readonly T[],
+  remainingSlots: number,
+): FolderUploadSelection<T> {
+  const kept: T[] = [];
+  let excludedCount = 0;
+  for (const file of files) {
+    const raw = (file.webkitRelativePath || file.name || "").replace(/\\/g, "/");
+    const segments = raw.split("/").filter(Boolean);
+    if (segments.some((segment) => EXCLUDED_FOLDER_SEGMENTS.has(segment.toLowerCase()))) {
+      excludedCount++;
+      continue;
+    }
+    kept.push(file);
+  }
+  const budget = Math.max(0, remainingSlots);
+  const accepted = kept.slice(0, budget);
+  const truncatedCount = Math.max(0, kept.length - accepted.length);
+  const parts: string[] = [];
+  if (truncatedCount > 0) {
+    parts.push(budget === 0
+      ? `En melding kan ha opptil ${MAX_ATTACHMENTS} vedlegg.`
+      : `${truncatedCount} ekstra ${truncatedCount === 1 ? "fil" : "filer"} i mappen ble hoppet over (maks ${MAX_ATTACHMENTS} vedlegg per melding).`);
+  }
+  if (!accepted.length && excludedCount > 0) {
+    parts.push("Mappen inneholdt bare utelatte filer (.git, node_modules o.l.).");
+  }
+  return { files: accepted, excludedCount, truncatedCount, notice: parts.length ? parts.join(" ") : null };
+}
+
 export interface SlashCommand {
   id: "plan" | "clear" | "model" | "diff" | "files" | "terminal" | "settings" | "fork" | "details";
   label: string;

@@ -6,11 +6,13 @@ import {
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
 import {
-  applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery, slashMenuItems,
+  applySuggestion, attachmentProblem, classifyAttachmentBytes, filterFolderUploadFiles, findTrigger,
+  insertPromptMention, MAX_ATTACHMENTS, mentionFor, pasteAsText, rankByQuery, slashMenuItems,
   unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
 import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
 import { COMPOSER_SUBMIT_EVENT, composerEnterAction, followUpSend, planComposerCommand, planSubmittedCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
+import { AttachmentMenu } from "./AttachmentMenu.tsx";
 import { QueueSteerBar } from "./QueueSteerBar.tsx";
 import { useWorkspaceProbe, WorkspaceMissingCard } from "./WorkspaceMissingCard.tsx";
 import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
@@ -404,12 +406,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   const [dragging, setDragging] = useState(false);
   const suggestId = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [needsProject, setNeedsProject] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const attach = useRef<HTMLInputElement>(null);
+  const attachFolder = useRef<HTMLInputElement>(null);
+  const attachTrigger = useRef<HTMLButtonElement>(null);
   const pickerId = useId();
+  const attachMenuId = useId();
   const projectHintId = useId();
   const agent = agents.find((entry) => entry.id === agentId);
   const model = agent?.models.find((entry) => entry.id === modelId);
@@ -503,11 +509,29 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }, [pickerId, pickerOpen]);
 
   useEffect(() => {
+    if (!attachMenuOpen) return;
+    function outside(event: PointerEvent) {
+      const target = event.target as Node | null;
+      if (!document.getElementById(attachMenuId)?.contains(target) && !attachTrigger.current?.contains(target)) setAttachMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [attachMenuId, attachMenuOpen]);
+
+  useEffect(() => {
+    const node = attachFolder.current;
+    if (!node) return;
+    node.setAttribute("webkitdirectory", "");
+    node.setAttribute("directory", "");
+  }, []);
+
+  useEffect(() => {
     if (locked && pickerOpen) {
       setPickerOpen(false);
       editor.current?.focus({ preventScroll: true });
     }
-  }, [locked, pickerOpen]);
+    if (locked && attachMenuOpen) setAttachMenuOpen(false);
+  }, [locked, pickerOpen, attachMenuOpen]);
 
   useEffect(() => {
     if (!canStop || stopping || pendingApproval) return;
@@ -632,10 +656,13 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
    * thread yet). Empty, oversized and unsupported files and files beyond the limit are refused with a message that
    * names the file.
    */
-  async function attachFiles(files: FileList | File[] | null) {
-    if (!files?.length) return;
+  async function attachFiles(files: FileList | File[] | null, extraNotice?: string | null) {
+    const list = files ? [...files] : [];
+    if (!list.length) {
+      if (extraNotice) setAttachmentError(extraNotice);
+      return;
+    }
     const key = attachmentKey;
-    const list = [...files];
     editor.current?.focus({ preventScroll: true });
     let count = attachments.length;
     const accepted: PendingAttachment[] = [];
@@ -649,7 +676,22 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       count++;
     }
     if (accepted.length) updateAttachments(key, (current) => [...current, ...accepted]);
+    if (extraNotice) problems.push(extraNotice);
     setAttachmentError(problems.length ? problems.join(" ") : null);
+  }
+
+  async function attachFolderFiles(files: FileList | File[] | null) {
+    if (!files?.length) return;
+    const selection = filterFolderUploadFiles([...files], MAX_ATTACHMENTS - attachments.length);
+    await attachFiles(selection.files, selection.notice);
+  }
+
+  function insertWorkspaceMention(relativePath: string, kind: "file" | "dir") {
+    const next = insertPromptMention(draftText, caret, relativePath, kind);
+    setAttachMenuOpen(false);
+    setDraftText(next.text);
+    setDismissed(null);
+    placeCaret(next.caret);
   }
 
   function placeCaret(position: number) {
@@ -680,7 +722,9 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       if (plan) runCommand(plan);
       return;
     }
-    const insert = suggestion.kind === "file" ? mentionFor(suggestion.entry.relativePath) : `$${suggestion.skill.name}`;
+    const insert = suggestion.kind === "file"
+      ? mentionFor(suggestion.entry.kind === "dir" ? `${suggestion.entry.relativePath}/` : suggestion.entry.relativePath)
+      : `$${suggestion.skill.name}`;
     const next = applySuggestion(draftText, triggerOpen, insert);
     setDraftText(next.text);
     placeCaret(next.caret);
@@ -833,10 +877,27 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
         <div className="flex min-w-0 items-center gap-1 px-2.5 pb-2.5">
           <input ref={attach} type="file" multiple hidden tabIndex={-1}
             onChange={(event) => { const picked = event.target.files ? [...event.target.files] : []; event.target.value = ""; void attachFiles(picked); }} />
-          <button type="button" className={toolButton} title="Legg ved filer (eller lim inn / slipp dem her)" aria-label="Legg ved filer"
-            disabled={locked} onClick={() => attach.current?.click()}>
-            <Paperclip size={16} aria-hidden="true" />
-          </button>
+          <input ref={attachFolder} type="file" multiple hidden tabIndex={-1}
+            onChange={(event) => { const picked = event.target.files ? [...event.target.files] : []; event.target.value = ""; void attachFolderFiles(picked); }} />
+          <span className="relative inline-flex">
+            {attachMenuOpen && <AttachmentMenu
+              id={attachMenuId}
+              client={client}
+              project={project}
+              threadId={thread?.id}
+              onPickDiskFiles={() => { setAttachMenuOpen(false); attach.current?.click(); }}
+              onPickDiskFolder={() => { setAttachMenuOpen(false); attachFolder.current?.click(); }}
+              onSelectWorkspaceEntry={insertWorkspaceMention}
+              onAddProject={() => { setAttachMenuOpen(false); onAddProject(); }}
+              onClose={() => { setAttachMenuOpen(false); attachTrigger.current?.focus(); }}
+            />}
+            <button ref={attachTrigger} type="button" className={toolButton}
+              aria-haspopup="dialog" aria-expanded={attachMenuOpen} aria-controls={attachMenuOpen ? attachMenuId : undefined}
+              title="Legg ved filer eller mapper (eller lim inn / slipp dem her)" aria-label="Legg ved filer eller mapper"
+              disabled={locked} onClick={() => { setPickerOpen(false); setAttachMenuOpen((open) => !open); }}>
+              <Paperclip size={16} aria-hidden="true" />
+            </button>
+          </span>
           <div className="ml-auto flex min-w-0 items-center gap-1">
             {!enterToSend && <span id={sendHintId} className="hidden shrink-0 text-[0.6875rem] text-faint @md:inline" title="Endres under Innstillinger › Chat">
               <kbd className="font-sans">Ctrl/⌘+Enter</kbd> sender
