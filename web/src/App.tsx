@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import { Check, CircleAlert, X } from "lucide-react";
 import { AddProjectModal } from "./components/AddProjectModal.tsx";
 import { AgentBrandIcon, GitHostBrandIcon } from "./components/BrandIcons.tsx";
+import { BottomTerminalDrawer, readDrawerOpen, writeDrawerOpen } from "./components/BottomTerminalDrawer.tsx";
 import { CommandPalette, type PaletteActionId } from "./components/CommandPalette.tsx";
 import { Composer } from "./components/Composer.tsx";
 import { DraftHero } from "./components/DraftHero.tsx";
+import { ProjectPickerModal } from "./components/ProjectPickerModal.tsx";
 import { LinkReviewModal } from "./components/LinkReviewModal.tsx";
 import { ProjectSettingsModal } from "./components/ProjectSettingsModal.tsx";
 import { dangerButtonClass, ModalFrame, outlineButtonClass, SettingsModal, type RenderAgentIcon, type RenderGitHostIcon } from "./components/SettingsModal.tsx";
-import { AddProviderWizardV2, providerKindForAgentId } from "./components/settings/AddProviderWizardV2.tsx";
+import { AddProviderWizardV2, CATALOG_REGISTRY_AGENTS, providerKindForAgentId } from "./components/settings/AddProviderWizardV2.tsx";
 import { legacyOverridesV2 } from "./components/settings/keybindings-v2-model.ts";
 import { Sidebar, useNarrowSidebar } from "./components/Sidebar.tsx";
 import { Timeline } from "./components/Timeline.tsx";
@@ -18,6 +20,7 @@ import { ThreadDetailsPanel } from "./components/ThreadDetailsPanel.tsx";
 import { ThreadDetailsCard } from "./components/ThreadDetailsCard.tsx";
 import { RightPanel, type SurfaceContext } from "./components/RightPanel.tsx";
 import { ReviewsView, type ReviewsMode } from "./components/ReviewsView.tsx";
+import { FileLinks, workspaceRelativePath, type OpenFileReference } from "./components/RichMarkdown.tsx";
 import type { CommandId } from "./lib/keybindings.ts";
 import { commandForV2, threadJumpIndex, type ShortcutContext } from "./lib/keybindings-v2-dispatch.ts";
 import { applyLiveAppearance } from "./lib/live-appearance.ts";
@@ -25,16 +28,22 @@ import { createProviderFromDraft, wireInstanceToDraft } from "./lib/provider-ins
 import { editorLink, resolvePreferences, type SettingsSectionId } from "./lib/settings-compat.ts";
 import { canTravel, emptyHistory, travel, visit } from "./lib/navigation.ts";
 import { detectProjectIcon } from "./lib/project-icon.ts";
-import type { SlashCommand } from "./lib/composer-suggest.ts";
+import type { SlashCommandIdV2 } from "./lib/follow-up.ts";
 import { useCompletionNotifier } from "./lib/notify.ts";
+import { COMPOSER_SUBMIT_EVENT } from "./lib/composer-commands.ts";
+import { installUnloadGuard } from "./lib/dirty-files.ts";
+import { EXTERNAL_LINK_ERROR_EVENT, openExternal } from "./lib/external-link.ts";
+import { autoOpenPanelsAfterTurn } from "./lib/pr-detail.ts";
+import { adoptTerminalScope, terminalScopeKey } from "./lib/terminal-sessions.ts";
 import { useRightPanel, type SurfaceKind } from "./state/right-panel.ts";
 import { useAppStore } from "./state/store.tsx";
 
 import type { AuthView } from "./components/ProviderSettings.tsx";
 
 type Overlay = { kind: "palette" | "add" }
+  | { kind: "projects"; from?: "palette" }
   | { kind: "settings"; section?: SettingsSectionId; agentId?: string; session?: AuthView }
-  | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" }
+  | { kind: "project" | "review" | "delete" | "details"; id: string; focus?: "icon" | "folder" }
   | { kind: "setup"; agentId?: string };
 
 const renderAgentIcon: RenderAgentIcon = (brand, size) => <AgentBrandIcon brand={brand} size={size} />;
@@ -56,6 +65,8 @@ export function App() {
   const [usage, setUsage] = useState(false);
   const [reviews, setReviews] = useState<ReviewsMode | null>(null);
   const [detailsOpen, setDetailsOpen] = useState(false);
+  const [bottomTerminal, setBottomTerminal] = useState(readDrawerOpen);
+  const toggleBottomTerminal = (open = !bottomTerminal) => { setBottomTerminal(open); writeDrawerOpen(open); };
   const [workspaceFocus, setWorkspaceFocus] = useState<{ focus: "scripts" | "commit" | null; at: number }>({ focus: null, at: 0 });
   const openWorkspace = (focus: "scripts" | "commit" | null) => { panel.open({ kind: "workspace" }); if (focus) setWorkspaceFocus({ focus, at: Date.now() }); };
   const [history, setHistory] = useState(emptyHistory);
@@ -66,6 +77,11 @@ export function App() {
   const previousKey = useRef(panelKey);
   const adopt = thread && previousKey.current === `draft/${thread.projectId}` && Date.now() - thread.createdAt < 30_000 ? previousKey.current : null;
   const panel = useRightPanel(panelKey, adopt);
+  // The draft's shells move with its tabs (idempotent; in render so the thread's terminal views see them at once).
+  if (adopt && thread) {
+    adoptTerminalScope(terminalScopeKey(thread.projectId), terminalScopeKey(thread.projectId, thread.id),
+      (id) => store.client.adoptTerminal(id, thread.id));
+  }
   useEffect(() => { previousKey.current = panelKey; }, [panelKey]);
   const panelOpen = !!project && panel.state.open;
   const activeKind = panel.state.surfaces.find((surface) => surface.id === panel.state.activeId)?.kind ?? null;
@@ -83,6 +99,8 @@ export function App() {
   const settingsProject = overlay?.kind === "project" ? projects.find(p => p.id === overlay.id) : null;
   const targetThread = overlay?.kind === "delete" || overlay?.kind === "review" ? threads.find(t => t.id === overlay.id) : null;
   const notify = (message: string) => setToast({ message });
+  /** «Generer tittel på nytt» from the top-bar title menu and the sidebar thread menu. */
+  const regenerateTitle = async (t: { id: string }) => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); };
   useCompletionNotifier(threads, store.threadId, store.preferences.notifyOnComplete);
   useEffect(() => {
     if (!settings.screenReaderWindowTitle || !thread) return;
@@ -93,6 +111,35 @@ export function App() {
     return () => { document.title = original; };
   }, [settings.screenReaderWindowTitle, thread?.id, thread?.title, thread?.running, thread?.awaitingApproval, thread?.lastStatus]);
   const legacyKeybindings = legacyOverridesV2(settings.keybindings);
+  // «Åpne paneler automatisk» (Diffs → Pull requests): when a turn in the open thread finishes with ≥3 changed
+  // files the diff opens, and with a linked PR the details card does. Diff stats refresh just after the turn.
+  const turnWatch = useRef<{ id: string | null; running: boolean }>({ id: null, running: false });
+  const latestTurn = useRef({ stats: store.diffStats, thread });
+  latestTurn.current = { stats: store.diffStats, thread };
+  useEffect(() => {
+    const previous = turnWatch.current;
+    turnWatch.current = { id: thread?.id ?? null, running: !!thread?.running };
+    if (!settings.prAutoOpenPanels || !thread || previous.id !== thread.id || !previous.running || thread.running) return;
+    const id = thread.id;
+    const timer = setTimeout(() => {
+      const current = latestTurn.current;
+      if (current.thread?.id !== id) return;
+      const plan = autoOpenPanelsAfterTurn({
+        enabled: true, filesChanged: current.stats[id]?.files ?? 0, linkedPr: !!current.thread.linkedReview,
+      });
+      if (plan.diff) panel.open({ kind: "diff" });
+      if (plan.details) setDetailsOpen(true);
+    }, 1600);
+    return () => clearTimeout(timer);
+  }, [thread?.id, thread?.running, settings.prAutoOpenPanels]);
+  // Unsaved file edits live in memory; the browser asks before a reload or close would drop them.
+  useEffect(() => installUnloadGuard(), []);
+  // Links the system refused to open (e.g. «Åpne i Antigravity» without the editor installed) show as an error toast.
+  useEffect(() => {
+    const failed = (event: Event) => reportError(new Error(String((event as CustomEvent<string>).detail)));
+    window.addEventListener(EXTERNAL_LINK_ERROR_EVENT, failed);
+    return () => window.removeEventListener(EXTERNAL_LINK_ERROR_EVENT, failed);
+  }, [reportError]);
 
   // Settings V2 appearance and diff colours apply live to <html>: contrast, glass, font sizes, narrow chat, HTML
   // preview width, effort display, the active custom theme and the diff colour scheme.
@@ -123,6 +170,16 @@ export function App() {
     store.selectThread(next.entries[next.index]);
     navigateWorkspace();
   }
+  const deepLinked = useRef(false);
+  useEffect(() => {
+    if (deepLinked.current || !threads.length) return;
+    const requested = new URLSearchParams(window.location.search).get("thread");
+    if (!requested) { deepLinked.current = true; return; }
+    if (threads.some((entry) => entry.id === requested)) {
+      deepLinked.current = true;
+      store.selectThread(requested);
+    }
+  }, [threads, store]);
   useEffect(() => {
     if (overlay?.kind === "project" && !settingsProject ||
         (overlay?.kind === "delete" || overlay?.kind === "review") && !targetThread) setOverlay(null);
@@ -211,7 +268,7 @@ export function App() {
   }
 
   /** Keybindings V2 commands that the legacy command list does not have. Returns false when nothing happened. */
-  function runCommandV2(action: string): boolean {
+  function runCommandV2(action: string, event?: KeyboardEvent): boolean {
     const jump = threadJumpIndex(action);
     if (jump) {
       const target = jumpTargets()[jump - 1];
@@ -222,7 +279,8 @@ export function App() {
       case "nav-back": go(-1); return true;
       case "nav-forward": go(1); return true;
       case "new-local-thread": newDraft(project?.id); store.patchDraft({ workspaceMode: "local" }); return true;
-      case "right-panel-close": if (!panelOpen) return false; closePanel(); return true;
+      // Always consumed while bound, even with the panel closed: Mod+W must never fall through to closing the window.
+      case "right-panel-close": if (panelOpen) closePanel(); return true;
       case "right-panel-new": if (!project) return false; panel.open({ kind: "terminal" }); return true;
       case "file-picker": case "project-search": if (!project) return false; panel.open({ kind: "files" }); return true;
       case "archive-thread": runCommand("settle-thread"); return !!thread;
@@ -230,7 +288,8 @@ export function App() {
         const target = thread?.worktreePath ?? project?.path;
         const link = target ? editorLink(target, resolvePreferences(settings).defaultEditor) : undefined;
         if (!link) return false;
-        window.location.href = link;
+        // Through the desktop bridge in Electron (the navigation guard would swallow a deep link), else the OS.
+        openExternal(link, undefined, reportError);
         return true;
       }
       case "pr-copy-number": {
@@ -254,15 +313,17 @@ export function App() {
         return true;
       }
       case "composer-steer-inverse": {
-        if (!store.running || !thread || !store.draftText.trim()) return false;
-        const inverse = (settings.followUpBehavior ?? "steer") === "queue" ? "steer" : "queue";
-        void store.send(undefined, false, inverse).catch(reportError);
+        // The composer owns ⌘/Ctrl+Enter itself (attachments, `/commands`, «Enter sender melding», the approval
+        // lock); a rebound chord is handed to it as an inverted submit instead of sending from here.
+        if (!event || event.key === "Enter" || !store.running || !thread) return false;
+        window.dispatchEvent(new CustomEvent(COMPOSER_SUBMIT_EVENT, { detail: { invert: true } }));
         return true;
       }
       default: return false;
     }
   }
 
+  const settling = useRef<string | null>(null);
   function runCommand(action: CommandId) {
     switch (action) {
       case "palette": return show({ kind: "palette" });
@@ -276,8 +337,10 @@ export function App() {
       case "find-thread": if (thread) { setUsage(false); setReviews(null); setFindRequest(value => value + 1); } return;
       case "pin-thread": if (thread) void store.updateThread(thread.id, { pinned: !thread.pinned }).catch(reportError); return;
       case "settle-thread":
-        if (thread && !thread.archived && !store.running) {
-          void store.updateThread(thread.id, { archived: true, unread: false }).then(() => {
+        // One settle per thread at a time: Ctrl+Shift+S (or «Arkiver tråd» on the same chord) never archives twice.
+        if (thread && !thread.archived && !store.running && settling.current !== thread.id) {
+          settling.current = thread.id;
+          void store.updateThread(thread.id, { archived: true, unread: false }).finally(() => { settling.current = null; }).then(() => {
             setToast({ message: "Tråden er arkivert.", undo: () => {
               setToast(null);
               void store.updateThread(thread.id, { archived: false, unread: thread.unread }).catch(reportError);
@@ -302,7 +365,7 @@ export function App() {
       const scope = target?.closest("[data-shortcut-scope]");
       const typing = !!target?.closest("input, textarea, select, [contenteditable=true]");
       const context: ShortcutContext = {
-        typing, enterToSend: settings.enterToSend, modalOpen: !!(overlay || modal || document.querySelector('[aria-modal="true"]')),
+        typing, enterToSend: resolvePreferences(settings).enterToSend, modalOpen: !!(overlay || modal || document.querySelector('[aria-modal="true"]')),
         menuOpen: !!document.querySelector("[data-overflow]"), shortcutScope: !!scope,
         scope: scope?.matches(".t3-right-panel") ? "rightPanelOpen"
           : scope?.matches('[aria-label="Velg modell og tenkeinnsats"]') ? "modelPickerOpen" : scope ? "shortcutScope" : undefined,
@@ -327,7 +390,7 @@ export function App() {
       if (command && !blocked && legacy) {
         event.preventDefault();
         runCommand(legacy);
-      } else if (command && !blocked && runCommandV2(command)) {
+      } else if (command && !blocked && runCommandV2(command, event)) {
         event.preventDefault();
       } else if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey && !typing && (event.key === "ArrowLeft" || event.key === "ArrowRight")) {
         event.preventDefault();
@@ -348,6 +411,7 @@ export function App() {
   function paletteAction(action: PaletteActionId) {
     switch (action) {
       case "setup": return show({ kind: "setup" });
+      case "projects": return show({ kind: "projects", from: "palette" });
       case "usage": return openUsage();
       case "details": if (thread) setDetailsOpen(true); return;
       case "workspace": if (project) openWorkspace(null); return;
@@ -403,8 +467,16 @@ export function App() {
     openProjectSettings: () => { if (project) show({ kind: "project", id: project.id }); },
   };
 
-  function slashCommand(id: SlashCommand["id"]) {
+  /** `src/app.ts:42` in a message opens that file in the right panel and marks the line. */
+  const openFileReference: OpenFileReference | null = project ? (reference) => {
+    const relative = workspaceRelativePath(reference.path, thread?.worktreePath || project.path);
+    if (!relative) { notify("Filen ligger utenfor arbeidsområdet."); return; }
+    panel.open({ kind: "file", resource: relative, line: reference.line, endLine: reference.endLine });
+  } : null;
+
+  function slashCommand(id: SlashCommandIdV2) {
     switch (id) {
+      case "find": return runCommand("find-thread");
       case "diff": case "files": case "terminal": if (project) panel.open({ kind: id }); return;
       case "details": if (thread) setDetailsOpen(true); return;
       case "settings": return show({ kind: "settings" });
@@ -437,37 +509,54 @@ export function App() {
       onOpenProjectSettings={p => show({ kind: "project", id: p.id })} onOpenCommandPalette={() => show({ kind: "palette" })}
       usageOpen={usage} onOpenReviews={openReviews} reviewsOpen={reviews}
       history={{ canBack: canTravel(history, -1, threadExists), canForward: canTravel(history, 1, threadExists), back: () => go(-1), forward: () => go(1) }}
-      onDeleteThread={t => show({ kind: "delete", id: t.id })} />
+      onDeleteThread={t => show({ kind: "delete", id: t.id })} notify={notify} onRegenerateTitle={regenerateTitle} />
     <div className="flex min-w-0 flex-1 flex-col">
       <TopBar sidebarOpen={sidebarOpen} usageOpen={usage} onToggleSidebar={() => narrow ? setDrawer(!drawer) : setDesktopSidebar(!desktopSidebar)}
         gitPanelOpen={panelOpen} onToggleGitPanel={() => panelOpen ? closePanel() : panel.setOpen(true)}
         detailsOpen={detailsOpen} onToggleDetails={() => setDetailsOpen(!detailsOpen)} liveChildren={liveChildren}
         onRunProjectAction={runProjectAction} runningActionId={runningActionId}
         onOpenLinkReview={t => show({ kind: "review", id: t.id })} onDeleteThread={t => show({ kind: "delete", id: t.id })}
-        onRegenerateTitle={async t => { await store.regenerateTitle(t.id); notify("Trådtittelen er oppdatert"); }}
-        onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined} />
+        onRegenerateTitle={regenerateTitle}
+        onNewThread={() => newDraft(project?.id)} onOpenProjectSettings={project ? () => show({ kind: "project", id: project.id }) : undefined}
+        onOpenSnoozeSettings={() => show({ kind: "settings", section: "threads" })}
+        bottomTerminalOpen={bottomTerminal && !!project} onToggleBottomTerminal={() => toggleBottomTerminal()} notify={notify}
+        onFindInThread={() => runCommand("find-thread")}
+        onNewThreadOnBranch={(source, branch) => {
+          if (branch && !source.worktreePath) {
+            void store.createThread({ projectId: source.projectId, workspaceMode: "local", branch })
+              .then((created) => openThread(created.id), reportError);
+          } else newDraft(source.projectId);
+        }} />
       <div className="flex min-h-0 flex-1">
         <main ref={main} tabIndex={-1} className="@container relative flex min-w-0 flex-1 flex-col" hidden={panelOpen && panel.state.maximized && !narrow}>
           {usage ? <div className="min-h-0 flex-1 overflow-auto">
             <UsageView usage={store.usage} agents={agents} renderAgentIcon={renderAgentIcon} onBack={navigateWorkspace} />
           </div> : reviews ? <div className="min-h-0 flex-1 overflow-auto">
-            <ReviewsView mode={reviews} onModeChange={setReviews} onBack={navigateWorkspace} onOpenThread={openThread}
+            <ReviewsView mode={reviews} onModeChange={setReviews} onBack={navigateWorkspace} onOpenThread={openThread} onNotify={notify}
+              onOpenFile={project ? (path) => panel.open({ kind: "file", resource: path }) : undefined}
               onAddProject={() => show({ kind: "add" })} />
           </div> : <div className={thread ? "flex min-h-0 flex-1 flex-col" : "flex min-h-0 flex-1 flex-col overflow-y-auto"}>
             <div className={thread ? "contents" : "my-auto w-full py-8"}>
-              {thread ? <Timeline findRequest={findRequest} onOpenThread={openThread}
+              {thread ? <FileLinks onOpen={openFileReference}><Timeline findRequest={findRequest} onOpenThread={openThread}
                 onOpenDiff={project ? () => panel.open({ kind: "diff" }) : undefined}
                 onOpenSubagent={(id, title) => panel.open({ kind: "thread", resource: id, title })}
                 onRewound={(text) => { store.setDraftText(text); notify("Tråden er spolt tilbake"); focusAfterNavigation(); }}
-                onForked={(created) => { notify("Tråden er forgrenet"); openThread(created.id); }} />
+                onForked={(created) => { notify("Tråden er forgrenet"); openThread(created.id); }} /></FileLinks>
                 : <DraftHero onOpenSetup={agentId => show({ kind: "setup", agentId })}
-                  onOpenProjects={() => show({ kind: "add" })} onOpenProjectSettings={p => show({ kind: "project", id: p.id })} />}
+                  onOpenProjectPicker={() => show({ kind: "projects" })} />}
               {(thread || (!store.loading && store.data)) && <Composer className={thread ? "pt-2 pb-5" : ""}
                 onAddProject={() => show({ kind: "add" })} onOpenSetup={() => show({ kind: "setup" })}
-                onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand} />}
+                onOpenGitPanel={project ? () => panel.open({ kind: "diff" }) : undefined} onSlashCommand={slashCommand}
+                // The affected project's settings, with the missing folder explained there (M8).
+                onChangeProjectFolder={project ? () => show({ kind: "project", id: project.id, focus: "folder" }) : undefined}
+                onOpenMcpSettings={() => show({ kind: "settings", section: "tools" })} />}
             </div>
           </div>}
+          {bottomTerminal && project && !usage && !reviews && <BottomTerminalDrawer key={`bottom/${panelKey}`} projectId={project.id}
+            threadId={thread?.id} actions={project.actions}
+            onClose={() => { toggleBottomTerminal(false); document.getElementById("bottom-terminal-toggle")?.focus(); }} />}
           {detailsOpen && thread && project && !usage && !reviews && <ThreadDetailsCard key={thread.id} project={project} thread={thread} notify={notify}
+            onOpenFile={(path) => panel.open({ kind: "file", resource: path })}
             onClose={() => { setDetailsOpen(false); document.getElementById("details-toggle")?.focus(); }}
             onOpenDiff={() => panel.open({ kind: "diff" })}
             onOpenWorkspace={openWorkspace}
@@ -490,6 +579,10 @@ export function App() {
         setUsage(false);
         void store.chooseModel(id, null).catch(reportError);
       }} />
+    {overlay?.kind === "projects" && <ProjectPickerModal open projects={projects} currentProjectId={project?.id}
+      sortOrder={settings.sidebarProjectSortOrder} onClose={closeOverlay}
+      onBack={overlay.from === "palette" ? () => show({ kind: "palette" }) : undefined}
+      onSelect={id => { setUsage(false); newDraft(id); }} onAddProject={() => show({ kind: "add" })} />}
     {overlay?.kind === "add" && <AddProjectModal onClose={closeOverlay} onCreate={async path => {
       const created = await store.createProject({ path, defaultWorkspaceMode: settings.defaultProjectWorkspaceMode ?? "local" });
       setUsage(false);
@@ -521,6 +614,7 @@ export function App() {
       }}
       onDataChanged={store.refresh} />}
     {overlay?.kind === "setup" && <AddProviderWizardV2 agents={agents} renderAgentIcon={renderAgentIcon} onClose={closeOverlay}
+      registryAgents={CATALOG_REGISTRY_AGENTS}
       initialKind={overlay.agentId ? providerKindForAgentId(overlay.agentId) ?? undefined : undefined}
       existingInstances={[...(settings.customAgents ?? []).map(agent => ({ instanceId: agent.id, kind: "acp-local" as const })),
         ...(settings.providerInstances ?? []).map(instance =>
@@ -540,6 +634,7 @@ export function App() {
         setOverlay({ kind: "settings", section: "providers", agentId: created.id, session });
       }} />}
     {settingsProject && <ProjectSettingsModal project={settingsProject} agents={agents} appDefaultAgentId={settings.defaultAgentId}
+      focus={overlay?.kind === "project" ? overlay.focus : undefined} onAddProjectFromFolder={() => show({ kind: "add" })}
       renderAgentIcon={renderAgentIcon} onClose={closeOverlay} onUpdateProject={patch => store.updateProject(settingsProject.id, patch)}
       onDeleteProject={async () => { await store.deleteProject(settingsProject.id); notify("Prosjektet er fjernet"); }} />}
     {overlay?.kind === "review" && targetThread && <LinkReviewModal customGitHosts={settings.customGitHosts}

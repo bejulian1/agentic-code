@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowRight, Bot, Brain, Check, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FileDiff, GitBranch, GitFork, ListChecks, LoaderCircle,
+  ArrowRight, Bot, Brain, Check, ChevronDown, ChevronRight, Circle, CircleAlert, Copy, ExternalLink, FileDiff, GitBranch, GitFork, ListChecks, LoaderCircle,
   PanelRight, Paperclip, RotateCcw, ShieldAlert, Terminal, X,
 } from "lucide-react";
 import type { AgentStatus, ApprovalResponse, Thread, ThreadUsage, TimelineItem } from "../../../shared/protocol.ts";
@@ -13,10 +13,22 @@ import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { api } from "../lib/api.ts";
 import { formatTimestamp } from "../lib/themes.ts";
 import { HtmlTimelinePreview, Markdown, MarkdownSettings, renderInline } from "./RichMarkdown.tsx";
+import { showScrollToEnd, summarizeSteps } from "../lib/timeline-steps.ts";
+import {
+  clusterSubagents, filterToolCalls, minimapEntries, sameMinimapEntries, subagentOpenTarget, type MinimapEntry, type SubagentItem,
+} from "../lib/timeline-minimap.ts";
+import { SubagentCluster, SubagentWaitingLine } from "./SubagentCluster.tsx";
+import { TimelineMinimap } from "./TimelineMinimap.tsx";
+import { CiteSelectionButton } from "./CiteSelectionButton.tsx";
+
+export {
+  clusterSubagents, filterToolCalls, fisheyeFactor, fisheyeWidths, minimapEntries, subagentClusterSummary, subagentOpenTarget,
+} from "../lib/timeline-minimap.ts";
 
 type Approval = Extract<TimelineItem, { type: "approval" }>;
 type Step = Extract<TimelineItem, { type: "thinking" | "tool" }>;
 type Row = { item: Exclude<TimelineItem, Step> } | { steps: Step[] };
+type DisplayRow = Row | { cluster: SubagentItem[] };
 
 const codeStyle = "overflow-x-auto rounded-lg border border-border bg-surface px-3 py-2.5 font-mono text-xs leading-relaxed";
 
@@ -64,13 +76,14 @@ function StepGroup({ steps, reveal }: { steps: Step[]; reveal?: string | null })
   const failed = steps.some((step) => step.type === "tool" && step.status === "error");
   const revealed = !!reveal && steps.some((step) => step.id === reveal);
   const Icon = thinking ? Brain : Terminal;
+  // T3's compact line: brain + «Tenkte», or «Kjørte 1 kommando, leste 2 filer», «Oppgaver 2/6 …», then ›.
+  const summary = summarizeSteps(steps);
   return (
-    <details open={active || revealed || undefined} className="group">
-      <summary className="flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden">
+    <details open={active || revealed || undefined} className="group t3-step-group">
+      <summary className="t3-step-summary flex w-fit max-w-full cursor-pointer list-none items-center gap-2 rounded-md py-1 pr-2 text-[0.78125rem] text-muted hover:text-foreground [&::-webkit-details-marker]:hidden"
+        title={thinking ? "Tankegang" : steps.map((step) => step.type === "tool" ? step.name : "").filter(Boolean).join(", ")}>
         <Icon size={13} className="shrink-0" aria-hidden="true" />
-        <span className="min-w-0 truncate">
-          {thinking ? "Tankegang" : steps.length === 1 && steps[0].type === "tool" ? steps[0].name : `${steps.length} verktøytrinn`}
-        </span>
+        <span className="min-w-0 truncate whitespace-nowrap">{summary}</span>
         {active && <LoaderCircle size={12} aria-label="Pågår" className="shrink-0 motion-safe:animate-spin" />}
         {failed && <CircleAlert size={12} aria-label="Et trinn feilet" className="shrink-0 text-danger" />}
         <ChevronRight size={12} className="shrink-0 opacity-70 group-open:rotate-90" aria-hidden="true" />
@@ -323,9 +336,12 @@ function CopyAction({ text }: { text: string }) {
 
 const subagentStatus = { running: "Kjører", done: "Ferdig", error: "Feilet", stopped: "Stoppet" } as const;
 
-function SubagentCard({ item, child, agents, now, onOpenSubagent, onOpenThread }: {
+/** A click on a subagent: «Åpne underagent i» decides plain clicks; Ctrl/⌘- and middle-click open the main view. */
+type OpenSubagent = (item: SubagentItem, event: { ctrlKey?: boolean; metaKey?: boolean; button?: number }) => void;
+
+function SubagentCard({ item, child, agents, now, onOpenSubagent, onOpenThread, onOpen }: {
   item: Extract<TimelineItem, { type: "subagent" }>; child?: Thread; agents: AgentStatus[]; now: number;
-  onOpenSubagent?: (id: string, title: string) => void; onOpenThread?: (id: string) => void;
+  onOpenSubagent?: (id: string, title: string) => void; onOpenThread?: (id: string) => void; onOpen?: OpenSubagent;
 }) {
   const provider = agents.find((agent) => agent.id === item.agentId);
   const model = provider?.models.find((entry) => entry.id === item.modelId);
@@ -341,7 +357,11 @@ function SubagentCard({ item, child, agents, now, onOpenSubagent, onOpenThread }
           {live && <span aria-hidden="true" className="t3-live-dot" />}
         </span>
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[0.8125rem] font-medium text-foreground" title={item.title}>{item.title}</p>
+          {onOpen && child ? <button type="button" className="t3-subagent-open" title={`${item.title} · Ctrl/⌘-klikk åpner hele tråden`}
+            onClick={(event) => onOpen(item, event)}
+            onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+            onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); onOpen(item, event); } }}>{item.title}</button>
+            : <p className="truncate text-[0.8125rem] font-medium text-foreground" title={item.title}>{item.title}</p>}
           <p className="flex min-w-0 items-center gap-1.5 text-[0.71875rem] text-muted">
             <span role="status" className={waiting ? "text-warning" : item.status === "error" ? "text-danger" : live ? "text-accent-fg" : ""}>{status}</span>
             {item.role && <span className="t3-pill">{item.role}</span>}
@@ -419,9 +439,29 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   const scroller = useRef<HTMLDivElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const follow = useRef(true);
+  // «⌄ Rull til bunnen»: shown once the reader is more than 160 px above the end (also when new output arrives).
+  const [awayFromEnd, setAwayFromEnd] = useState(false);
+  const measureEnd = () => { const box = scroller.current; if (box) setAwayFromEnd(showScrollToEnd(box)); };
+  function scrollToEnd() {
+    const box = scroller.current;
+    if (!box) return;
+    follow.current = true;
+    const smooth = typeof matchMedia !== "function" || !matchMedia("(prefers-reduced-motion: reduce)").matches;
+    box.scrollTo({ top: box.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    setAwayFromEnd(false);
+  }
   const previousThread = useRef<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const liveSubagents = timeline.some((item) => item.type === "subagent" && item.status === "running");
+  // Previews are cached per answer and an unchanged list keeps its identity, so streaming ticks stay cheap.
+  const minimapRef = useRef<MinimapEntry[]>([]);
+  const minimap = useMemo(() => {
+    const next = source ? [] : minimapEntries(timeline);
+    if (sameMinimapEntries(minimapRef.current, next)) return minimapRef.current;
+    minimapRef.current = next;
+    return next;
+  }, [source, timeline]);
+  const toolVisibility = settings.toolCallVisibility ?? "all";
 
   const [find, setFind] = useState<{ open: boolean; query: string; index: number; focus: number }>({ open: false, query: "", index: 0, focus: 0 });
   const restoreFocus = useRef<HTMLElement | null>(null);
@@ -489,6 +529,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
     }
     // While find is open the view stays where the user is reading.
     if (follow.current && !find.open && scroller.current) scroller.current.scrollTop = scroller.current.scrollHeight;
+    measureEnd();
   }, [threadId, timeline, find.open]);
 
   useEffect(() => {
@@ -526,8 +567,34 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
   const reveal = activeHit?.itemId ?? null;
   const canEdit = !source && !running && !!threadId;
 
-  function renderRow(row: Row, muted = false, finalAnswer: string | null = null): ReactNode {
+  /** A subagent still works while its item says so and its child thread (when loaded) has not finished. */
+  function subagentLive(item: SubagentItem) {
+    return item.status === "running" && (threads.find((entry) => entry.id === item.childThreadId)?.running ?? true);
+  }
+
+  const openSubagent: OpenSubagent = (item, event) => {
+    const mainView = subagentOpenTarget(settings.subagentOpenTarget, event) === "main-view";
+    if ((mainView || !onOpenSubagent) && onOpenThread) onOpenThread(item.childThreadId);
+    else onOpenSubagent?.(item.childThreadId, item.title);
+  };
+
+  function subagentCard(item: SubagentItem) {
+    return <SubagentCard key={item.id} item={item} child={threads.find((entry) => entry.id === item.childThreadId)} agents={agents} now={now}
+      onOpenSubagent={onOpenSubagent} onOpenThread={onOpenThread} onOpen={onOpenSubagent || onOpenThread ? openSubagent : undefined} />;
+  }
+
+  /** «Stopp» on the waiting line stops the running subagents themselves (their child threads), not the parent turn. */
+  async function stopSubagents(items: readonly SubagentItem[]) {
+    const running = items.filter(subagentLive).map((item) => item.childThreadId);
+    const results = await Promise.allSettled(running.map((id) => store.client.stopThread(id)));
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) reportError((failed as PromiseRejectedResult).reason);
+  }
+
+  function renderRow(row: DisplayRow, muted = false, finalAnswer: string | null = null): ReactNode {
     if ("steps" in row) return <StepGroup key={row.steps[0].id} steps={row.steps} reveal={reveal} />;
+    if ("cluster" in row) return <SubagentCluster key={`cluster-${row.cluster[0].id}`} items={row.cluster} agents={agents} now={now}
+      isRunning={subagentLive} reveal={reveal} renderCard={subagentCard} />;
     const { item } = row;
     switch (item.type) {
       case "user":
@@ -562,8 +629,7 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       case "html_preview":
         return <HtmlTimelinePreview key={item.id} html={item.html} title={item.title} height={item.height} />;
       case "subagent":
-        return <SubagentCard key={item.id} item={item} child={threads.find((entry) => entry.id === item.childThreadId)} agents={agents} now={now}
-          onOpenSubagent={onOpenSubagent} onOpenThread={onOpenThread} />;
+        return subagentCard(item);
       case "diff":
         return <Diff key={item.id} path={item.path} patch={item.patch} />;
       case "approval":
@@ -613,10 +679,13 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       onQuery={(query) => setFind((current) => ({ ...current, query, index: 0 }))}
       onStep={(delta) => setFind((current) => ({ ...current, index: (Math.min(current.index, hits.length - 1) + delta + hits.length) % hits.length }))}
       onClose={closeFind} />}
+    {!source && <TimelineMinimap entries={minimap} scroller={scroller} />}
     <div ref={scroller} aria-label="Tidslinje" className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain"
       onScroll={(event) => {
         const { scrollHeight, scrollTop, clientHeight } = event.currentTarget;
         follow.current = scrollHeight - scrollTop - clientHeight <= 80;
+        const away = showScrollToEnd({ scrollHeight, scrollTop, clientHeight });
+        if (away !== awayFromEnd) setAwayFromEnd(away);
       }}>
       <MarkdownSettings math={preferences.renderMath}>
       <div className="w-[100cqw] max-w-full">
@@ -627,8 +696,14 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
           {!timeline.length && source && <p className="text-[0.8125rem] text-muted" role="status">Ingen meldinger ennå.</p>}
           {splitTurns(timeline).map(({ turnId, items }, index) => {
             const live = running && turnId !== null && turnId === latestTurn;
-            const { visible, folded, diffs, durationMs } = foldTurn(items, live || turnId === null);
-            const rows = rowsFor(visible);
+            const turn = foldTurn(items, live || turnId === null);
+            const { diffs, durationMs } = turn;
+            // «Synlighet for verktøykall» hides steps after folding, so «Jobbet i …» still spans the whole turn.
+            const visible = filterToolCalls(turn.visible, toolVisibility);
+            const folded = filterToolCalls(turn.folded, toolVisibility);
+            const rows: DisplayRow[] = clusterSubagents(rowsFor(visible),
+              (row) => "item" in row && row.item.type === "subagent" ? row.item : undefined);
+            const cluster = rows.find((row): row is { cluster: SubagentItem[] } => "cluster" in row)?.cluster;
             const agent = live || turnId === null ? null : agentFor(turnId);
             const finalAnswer = live ? null : visible.findLast((item) => item.type === "assistant")?.id ?? null;
             const foldAt = Math.max(0, rows.findIndex((row) => !("item" in row && row.item.type === "user")));
@@ -648,6 +723,8 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
             );
             return <div key={turnId ?? `loose-${items[0].id}-${index}`} className="space-y-4">
               {nodes}
+              {cluster && <SubagentWaitingLine items={cluster} now={now} isRunning={subagentLive}
+                onStop={threadId ? () => stopSubagents(cluster) : undefined} />}
               {diffs.length > 0 && <DiffSummary diffs={diffs} onOpenDiff={onOpenDiff} />}
             </div>;
           })}
@@ -655,6 +732,11 @@ export function Timeline({ className = "", onOpenDiff, onOpenThread, onOpenSubag
       </div>
       </MarkdownSettings>
     </div>
+    {!source && <CiteSelectionButton container={scroller} />}
+    {awayFromEnd && timeline.length > 0 && <button type="button" className="t3-scroll-end" onClick={scrollToEnd}
+      aria-label="Rull til bunnen av tidslinjen" title="Rull til bunnen">
+      <ChevronDown size={14} aria-hidden="true" />Rull til bunnen
+    </button>}
     {rewinding && threadId && <RewindDialog item={rewinding} onClose={() => setRewinding(null)}
       hasCheckpoint={!!rewinding.turnId && checkpoints?.threadId === threadId && checkpoints.turns.has(rewinding.turnId)}
       onConfirm={async (restoreCheckpoint) => {

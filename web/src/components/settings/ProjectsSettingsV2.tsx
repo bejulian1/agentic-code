@@ -14,10 +14,10 @@ import type {
 } from "../../../../shared/protocol.ts";
 import { api } from "../../lib/api.ts";
 import { bindingFor, COMMANDS, eventChord, keyLabel } from "../../lib/keybindings.ts";
-import { detectProjectIcon, PROJECT_ICON_CHOICES } from "../../lib/project-icon.ts";
+import { detectProjectIcon } from "../../lib/project-icon.ts";
 import type { ExtendedSettings, SettingsPatch } from "../../lib/settings-compat.ts";
-import { SiteOrStackIcon } from "../BrandIcons.tsx";
 import { ProjectIcon } from "../ProjectIcon.tsx";
+import { ProjectIconDialog } from "../ProjectIconPicker.tsx";
 import {
   BrandBadge, Disclosure, Highlight, PanelSegments, PanelSwitch, SettingRow, SettingsCard, actionError, buttonClass,
   dangerButtonClass, errorClass, inputClass, outlineButtonClass, primaryButtonClass, selectClass,
@@ -86,7 +86,7 @@ export const PROJECTS_SEARCH_ITEMS: readonly ProjectsSearchItem[] = [
   { id: "project-list", label: "Prosjektliste", scope: "overview",
     detail: "Velg et prosjekt for å redigere det.", keywords: "prosjekter aktive arkiverte" },
   { id: "project-name", label: "Prosjektnavn", scope: "project", detail: "Navnet i sidepanelet.", keywords: "navn gi nytt navn" },
-  { id: "project-icon", label: "Prosjektikon", scope: "project", detail: "Stack-ikon eller monogram.", keywords: "ikon logo monogram" },
+  { id: "project-icon", label: "Prosjektikon", scope: "project", detail: "Stack-ikon, Lucide-ikon, emoji eller monogram.", keywords: "ikon logo monogram emoji lucide" },
   { id: "project-color", label: "Prosjektfarge", scope: "project", detail: "Farge på monogrammet.", keywords: "farge" },
   { id: "project-permissions", label: "Tillatelser", scope: "project", detail: "Tillatelsesnivå for nye tråder.", keywords: "tilgang" },
   { id: "project-workspace", label: "Arbeidsområde", scope: "project", detail: "Lokal mappe eller arbeidstre.", keywords: "worktree" },
@@ -449,6 +449,14 @@ export function ProjectsSettingsV2({
             {PROJECT_SORT_CHOICES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
           </select>
         </SettingRow>
+        <SettingRow label="Sortering av tråder i sidepanelet" detail="Festede tråder ligger alltid øverst.">
+          <select aria-label="Sortering av tråder i sidepanelet" className={`${selectClass} t3-compact-select`} disabled={working}
+            value={settings.sidebarThreadSortOrder ?? "updated_at"}
+            onChange={(event) => void run("thread-sort", async () => { await save({ sidebarThreadSortOrder: event.target.value as "updated_at" | "created_at" }); })}>
+            <option value="updated_at">Sist oppdatert</option>
+            <option value="created_at">Sist opprettet</option>
+          </select>
+        </SettingRow>
         <SettingRow label="Grupper sidepanelet etter prosjekt" detail="Av: én rolig innboks i tidsrekkefølge. På: tråder under prosjektene sine.">
           <PanelSwitch label="Grupper sidepanelet etter prosjekt" checked={settings.sidebarGroupByProject ?? false} disabled={working}
             onChange={(value) => void run("group", async () => { await save({ sidebarGroupByProject: value }); })} />
@@ -675,6 +683,7 @@ function ProjectDetail({
 }) {
   const [name, setName] = useState(project.name);
   const [detected, setDetected] = useState<string | null | undefined>(undefined);
+  const [picking, setPicking] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [customColor, setCustomColor] = useState(project.color && /^#[0-9a-f]{6}$/i.test(project.color) ? project.color : "#818cf8");
   const colorTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
@@ -726,10 +735,13 @@ function ProjectDetail({
       </SettingsCard>
 
       <SettingsCard title="Utseende">
-        <SettingRow label="Prosjektikon" stacked detail="Automatisk ser på filene i prosjektet. Monogrammet bruker prosjektfargen.">
-          <div role="radiogroup" aria-label="Prosjektikon" className="t3-icon-grid w-full">
-            <button type="button" className="t3-icon-choice t3-icon-choice-auto" disabled={disabled}
-              title="Velg ikon ut fra filene i prosjektet"
+        <SettingRow label="Prosjektikon" stacked detail="Stack, ikoner, emoji eller monogram. Automatisk ser på filene i prosjektet.">
+          <div className="flex flex-wrap items-center gap-3">
+            <span className="grid size-10 shrink-0 place-items-center rounded-lg border border-border bg-raised">
+              <ProjectIcon project={project} size={22} />
+            </span>
+            <button type="button" className={outlineButtonClass} disabled={disabled} onClick={() => setPicking(true)}>Velg ikon…</button>
+            <button type="button" className={buttonClass} disabled={disabled} title="Velg ikon ut fra filene i prosjektet"
               onClick={() => void run("detect", async () => {
                 const value = await detectProjectIcon(api, project.id).catch(() => null);
                 setDetected(value);
@@ -738,19 +750,12 @@ function ProjectDetail({
               {pending === "detect" ? <LoaderCircle size={14} aria-hidden="true" className="motion-safe:animate-spin" />
                 : <WandSparkles size={14} aria-hidden="true" />} Automatisk
             </button>
-            <button type="button" role="radio" aria-checked={!project.icon} className="t3-icon-choice" title="Monogram" aria-label="Monogram"
-              disabled={disabled} onClick={() => set("icon", { icon: null })}>
-              <ProjectIcon project={{ name: project.name, color: project.color, icon: null }} size={20} />
-            </button>
-            {PROJECT_ICON_CHOICES.map((icon) => (
-              <button key={icon} type="button" role="radio" aria-checked={project.icon === icon} className="t3-icon-choice text-foreground"
-                title={icon} aria-label={icon} disabled={disabled} onClick={() => set("icon", { icon })}>
-                <SiteOrStackIcon name={icon} size={20} />
-              </button>
-            ))}
           </div>
           {detected !== undefined && <p role="status" className="text-xs text-muted">
             {detected ? `Fant ${detected} i prosjektet.` : "Fant ingen kjent stack – bruker monogram."}</p>}
+          {picking && <ProjectIconDialog name={project.name} icon={project.icon ?? null} color={project.color ?? null}
+            onClose={() => setPicking(false)} onDetect={() => detectProjectIcon(api, project.id)}
+            onSave={(next) => update({ icon: next.icon, color: next.color })} />}
         </SettingRow>
         <SettingRow label="Prosjektfarge" detail="Brukes på monogrammet i sidepanelet.">
           <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Prosjektfarge">

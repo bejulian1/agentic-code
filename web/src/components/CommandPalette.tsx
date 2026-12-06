@@ -1,7 +1,7 @@
 import { useEffect, useId, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
 import {
-  Box, CircleDot, Command, FileDiff, Folder, FolderTree, GitBranch, GitPullRequest, Info, Keyboard, LayoutPanelTop, MessageSquare, MessageSquareText,
+  Box, CircleDot, Command, FileDiff, Folder, FolderOpen, FolderTree, GitBranch, GitPullRequest, Info, Keyboard, LayoutPanelTop, MessageSquare, MessageSquareText,
   Play, Search, SquareTerminal, SunMoon, WandSparkles,
 } from "lucide-react";
 import type { AgentStatus, Project, Thread, ThreadSearchResult } from "../../../shared/protocol.ts";
@@ -36,6 +36,7 @@ export function filterPaletteItems<T extends PaletteItem>(items: readonly T[], q
 }
 
 const actions = [
+  { id: "projects", label: "Bytt prosjekt…", keywords: ["prosjekt", "project", "mappe", "velg"], icon: FolderOpen },
   { id: "setup", label: "Sett opp flere agenter…", keywords: ["installasjon", "setup", "oppsett"], icon: WandSparkles },
   { id: "usage", label: "Bruk", keywords: ["tokens", "usage"], icon: Command },
   { id: "toggle-theme", label: "Bytt tema", keywords: ["lys", "mørk", "theme"], icon: SunMoon },

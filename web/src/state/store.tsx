@@ -16,6 +16,7 @@ import { applyAppearance } from "../lib/themes.ts";
 import { useDefaultPlanMode } from "../lib/device-prefs.ts";
 import { resolvePreferences, worktreeBranchName, type ExtendedSettings, type SettingsPatch } from "../lib/settings-compat.ts";
 import { moveProjectDraft, readActiveProject, readActiveThread, readDrafts, writeActiveProject, writeActiveThread, writeDrafts } from "./workspace-session.ts";
+import { forgetFileDrafts } from "../lib/dirty-files.ts";
 
 const defaultSettings: ExtendedSettings = {
   theme: "system", composerStyle: "roomy", defaultAgentId: "acp:codex",
@@ -482,8 +483,10 @@ function useStore(client: Api, connect: typeof openEventStream) {
    * `prepare` uploads queued attachments once the thread exists and returns their IDs. While a turn runs, the message
    * is queued behind it or steers it (`delivery`, defaulting to the «Oppfølging» setting) instead of being refused.
    */
-  async function send(prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false, delivery?: TurnDelivery) {
-    const text = draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
+  async function send(
+    prepare?: (threadId: string) => Promise<string[]>, hasAttachments = false, delivery?: TurnDelivery, override?: string,
+  ): Promise<string | undefined> {
+    const text = override?.trim() || draftText.trim() || (hasAttachments ? "Se vedleggene." : "");
     const followUp: TurnDelivery | undefined = running && thread
       ? delivery && delivery !== "send" ? delivery : settings.followUpBehavior ?? "steer" : delivery;
     if (!text || !project || !agentId || !readyAgents.some(({ id }) => id === agentId) || (running && !followUp) || submittingRef.current) return;
@@ -536,6 +539,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
         void refresh();
         if (selectedThread.current === id) void refreshTimeline(id);
       }
+      return id;
     } finally {
       submittingRef.current = false;
       setSubmitting(false);
@@ -598,6 +602,7 @@ function useStore(client: Api, connect: typeof openEventStream) {
 
   async function deleteThread(id: string) {
     await client.deleteThread(id);
+    forgetFileDrafts(`thread/${id}`);
     applyEvent({ type: "thread.deleted", threadId: id });
   }
 
@@ -733,7 +738,8 @@ function useStore(client: Api, connect: typeof openEventStream) {
 
 export type AppStore = ReturnType<typeof useStore>;
 
-const StoreContext = createContext<AppStore | null>(null);
+/** Exported so component tests can render with a fixed store snapshot. */
+export const StoreContext = createContext<AppStore | null>(null);
 
 interface AppProviderProps {
   children: ReactNode;

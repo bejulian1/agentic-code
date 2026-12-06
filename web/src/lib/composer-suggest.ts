@@ -44,6 +44,63 @@ export function mentionFor(path: string) {
   return /\s/.test(path) ? `@"${path.replace(/"/g, '\\"')}"` : `@${path}`;
 }
 
+/** Inserts a workspace file or folder reference at the caret with clean surrounding whitespace. */
+export function insertPromptMention(text: string, caret: number, relativePath: string, kind: "file" | "dir") {
+  const safeCaret = Math.max(0, Math.min(caret, text.length));
+  const cleaned = relativePath.replace(/^\/+|\/+$/g, "");
+  const formatted = kind === "dir" ? (cleaned ? `${cleaned}/` : "./") : cleaned;
+  const token = mentionFor(formatted);
+  const before = text.slice(0, safeCaret);
+  const after = text.slice(safeCaret);
+  const leading = before.length > 0 && !/[\s([{]$/.test(before) ? " " : "";
+  const trailing = after.startsWith(" ") ? "" : " ";
+  const next = `${before}${leading}${token}${trailing}${after}`;
+  return { text: next, caret: before.length + leading.length + token.length + trailing.length };
+}
+
+const EXCLUDED_FOLDER_SEGMENTS = new Set([".git", "node_modules", ".hg", ".svn", ".ds_store"]);
+
+export interface FolderUploadSelection<T extends { name: string; webkitRelativePath?: string }> {
+  files: T[];
+  excludedCount: number;
+  truncatedCount: number;
+  notice: string | null;
+}
+
+/**
+ * Filters files selected via a folder picker (`webkitdirectory`): drops ignored VCS/dependency trees and caps at
+ * the remaining attachment budget so selecting a large folder never floods the composer with dozens of errors.
+ */
+export function filterFolderUploadFiles<T extends { name: string; webkitRelativePath?: string }>(
+  files: readonly T[],
+  remainingSlots: number,
+): FolderUploadSelection<T> {
+  const kept: T[] = [];
+  let excludedCount = 0;
+  for (const file of files) {
+    const raw = (file.webkitRelativePath || file.name || "").replace(/\\/g, "/");
+    const segments = raw.split("/").filter(Boolean);
+    if (segments.some((segment) => EXCLUDED_FOLDER_SEGMENTS.has(segment.toLowerCase()))) {
+      excludedCount++;
+      continue;
+    }
+    kept.push(file);
+  }
+  const budget = Math.max(0, remainingSlots);
+  const accepted = kept.slice(0, budget);
+  const truncatedCount = Math.max(0, kept.length - accepted.length);
+  const parts: string[] = [];
+  if (truncatedCount > 0) {
+    parts.push(budget === 0
+      ? `En melding kan ha opptil ${MAX_ATTACHMENTS} vedlegg.`
+      : `${truncatedCount} ekstra ${truncatedCount === 1 ? "fil" : "filer"} i mappen ble hoppet over (maks ${MAX_ATTACHMENTS} vedlegg per melding).`);
+  }
+  if (!accepted.length && excludedCount > 0) {
+    parts.push("Mappen inneholdt bare utelatte filer (.git, node_modules o.l.).");
+  }
+  return { files: accepted, excludedCount, truncatedCount, notice: parts.length ? parts.join(" ") : null };
+}
+
 export interface SlashCommand {
   id: "plan" | "clear" | "model" | "diff" | "files" | "terminal" | "settings" | "fork" | "details";
   label: string;
@@ -140,4 +197,49 @@ export function unsupportedAttachment(name: string) {
  */
 export function pasteAsText(types: readonly string[], text: string) {
   return types.includes("text/plain") && text.trim().length > 0;
+}
+
+/**
+ * The `/` menu: matching slash commands first, then — with «Vis ferdigheter i /-menyen» on — matching skills, so
+ * `/review` also finds a «review» skill. Choosing a skill inserts `$name`, exactly as the `$` menu does.
+ */
+export function slashMenuItems<C, S>(commands: readonly C[], skills: readonly S[], query: string, options: {
+  commandText: (command: C) => string; skillText: (skill: S) => string; showSkills: boolean;
+}): ({ kind: "command"; item: C } | { kind: "skill"; item: S })[] {
+  const ranked = rankByQuery(commands, query, options.commandText, 14).map((item) => ({ kind: "command" as const, item }));
+  if (!options.showSkills) return ranked;
+  return [...ranked, ...rankByQuery(skills, query, options.skillText, 6).map((item) => ({ kind: "skill" as const, item }))];
+}
+
+/** Longest citation kept from a selection; longer selections are cut with «…». */
+export const MAX_CITATION_LENGTH = 4_000;
+
+/**
+ * Tidies selected chat text for a citation: unified line endings, no trailing spaces, at most one empty line
+ * between paragraphs, trimmed and capped. Paragraph breaks are kept.
+ */
+export function cleanCitation(text: string): string {
+  const cleaned = text.replace(/\r\n?/g, "\n").replace(/\u00a0/g, " ").replace(/[ \t]+$/gm, "")
+    .replace(/\n{3,}/g, "\n\n");
+  const trimmed = cleaned.trim();
+  return trimmed.length > MAX_CITATION_LENGTH ? `${trimmed.slice(0, MAX_CITATION_LENGTH - 1).trimEnd()}…` : trimmed;
+}
+
+/** Adds a citation unless it is empty or already pending (clicking «Siter» twice adds it once). */
+export function addCitation(citations: readonly string[], text: string): string[] {
+  const cleaned = cleanCitation(text);
+  if (!cleaned || citations.includes(cleaned)) return [...citations];
+  return [...citations, cleaned];
+}
+
+/**
+ * The message sent with citations: each one as a Markdown blockquote (`> line`, `>` for empty lines), then the
+ * user's own text after an empty line. Without citations the body is returned as it is.
+ */
+export function formatMessageWithCitations(citations: readonly string[], body: string): string {
+  const quotes = citations.map(cleanCitation).filter(Boolean)
+    .map((citation) => citation.split("\n").map((line) => line ? `> ${line}` : ">").join("\n"));
+  const text = body.trim();
+  if (!quotes.length) return text;
+  return text ? `${quotes.join("\n\n")}\n\n${text}` : quotes.join("\n\n");
 }

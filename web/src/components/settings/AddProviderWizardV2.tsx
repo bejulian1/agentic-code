@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { ArrowLeft, Check, ChevronDown, ChevronUp, ExternalLink, Info, Plus, Search, Terminal, X } from "lucide-react";
-import { AGENT_CATALOG } from "../../../../shared/agents.ts";
+import { AGENT_CATALOG, isLegacyGoogleAgentCommand } from "../../../../shared/agents.ts";
 import { ANTIGRAVITY_AUTH_METHODS } from "../../../../shared/protocol.ts";
 import type { AgentRuntimeConfig, AgentStatus, AntigravityAuthMethod } from "../../../../shared/protocol.ts";
 import { formatLaunchArgs, parseLaunchArgs } from "../../lib/settings-compat.ts";
@@ -218,8 +218,11 @@ function stripEmpty(config: ProviderInstanceConfig): ProviderInstanceConfig {
 }
 
 /** Credential roots that belong to one official provider and must never be read by another. */
-const CREDENTIAL_OWNERS: readonly (readonly [ProviderKind | "server", RegExp])[] = [
+const CREDENTIAL_OWNERS: readonly (readonly [ProviderKind | "server" | "google", RegExp])[] = [
   ["server", /(?:^|\/)\.t3(?:\/|$)/],
+  // Shared Google logins no provider here may read: ~/.gemini and the gcloud SDK's credentials.
+  ["google", /(?:^|\/)\.gemini(?:[-_/]|$)/],
+  ["google", /(?:^|\/)\.config\/gcloud(?:\/|$)/],
   ["pi", /(?:^|\/)\.pi(?:[-_/]|$)/],
   ["opencode", /(?:^|\/)\.opencode(?:[-_/]|$)/],
   ["cursor", /(?:^|\/)\.cursor(?:[-_/]|$)/],
@@ -257,7 +260,9 @@ export function isolationViolations(
   for (const [owner, pattern] of CREDENTIAL_OWNERS) {
     if (owner === draft.kind) continue;
     if (paths.some((path) => pattern.test(path))) {
-      problems.push(`Mappen tilhører ${owner === "server" ? "serveren" : providerKindMeta(owner).label}. Hver leverandør bruker bare sin egen innlogging.`);
+      problems.push(owner === "google"
+        ? "Mappen inneholder en delt Google-innlogging (~/.gemini eller gcloud). Hver leverandør bruker bare sin egen innlogging."
+        : `Mappen tilhører ${owner === "server" ? "serveren" : providerKindMeta(owner).label}. Hver leverandør bruker bare sin egen innlogging.`);
     }
   }
   for (const key of Object.keys(draft.config.envVars ?? {})) {
@@ -295,14 +300,27 @@ export function filterRegistryAgents(agents: readonly AcpRegistryAgent[], query:
   });
 }
 
-export function validateAcpCommand(command: string): string | null {
+export function validateAcpCommand(command: string, args: readonly string[] = []): string | null {
   const value = command.trim();
   if (!value) return "Skriv inn kommandoen som starter agenten.";
-  if (/(?:^|[\\/])gemini(?:\.(?:cmd|exe))?$/i.test(value)) return "Velg en støttet ACP-kommando.";
+  // Mirrors `isLegacyGoogleAgentCommand` (shared/agents.ts), which the server enforces too: Antigravity replaces it.
+  const parts = [value, ...args].map((part) => part.trim().replaceAll("\\", "/"));
+  if (/(?:^|\/)gemini(?:-?cli)?(?:\.(?:cmd|exe|ps1))?$/i.test(parts[0]) || parts.some((part) => /@google\/gemini(?:-|_)cli/i.test(part))) {
+    return "Denne kommandoen støttes ikke. Bruk Antigravity i stedet.";
+  }
   if (/\s/.test(value)) return "Skriv inn én kommando uten mellomrom. Argumenter hører hjemme i feltet under.";
   return null;
 }
 // #endregion provider-wizard-logic
+
+/**
+ * The ACP registry entries this build knows: every ACP agent in the built-in catalog (never the deprecated Google
+ * command-line agent). Picking one that has its own provider card opens that card, so its isolation rules apply.
+ */
+export const CATALOG_REGISTRY_AGENTS: readonly AcpRegistryAgent[] = AGENT_CATALOG
+  .filter((agent) => agent.id.startsWith("acp:") && agent.command && !isLegacyGoogleAgentCommand(agent.command, agent.args))
+  .map((agent) => ({ id: agent.id, name: agent.name, description: agent.authHint, command: agent.command, ...(agent.args && { args: [...agent.args] }) }));
+
 
 export type WizardStep = 0 | 1 | 2;
 const STEP_LABELS = ["Leverandør", "Identitet", "Konfigurasjon"] as const;
@@ -440,7 +458,7 @@ function WizardBody({
   const others = existingInstances.flatMap((instance) => instance.kind && instance.config
     ? [{ kind: instance.kind, instanceId: instance.instanceId, config: instance.config }] : []);
   const violations = current ? isolationViolations(current, others) : [];
-  const commandError = kind === "acp-local" || kind === "acp-registry" ? validateAcpCommand(config.command) : null;
+  const commandError = kind === "acp-local" || kind === "acp-registry" ? validateAcpCommand(config.command, parseLaunchArgs(config.args)) : null;
 
   async function submit(startLogin: boolean, value = current) {
     if (!value) return;
@@ -565,7 +583,11 @@ function WizardBody({
                                 aria-label={`Åpne ${entry.name}`}><ExternalLink size={14} aria-hidden="true" /></a>
                             )}
                             <button type="button" className={outlineButtonClass} aria-label={`Legg til ${entry.name}`} disabled={pending}
-                              onClick={() => { choose("acp-registry", entry); setStep(1); }}>Legg til</button>
+                              onClick={() => {
+                                const builtIn = providerKindForAgentId(entry.id);
+                                if (builtIn) choose(builtIn); else choose("acp-registry", entry);
+                                setStep(1);
+                              }}>Legg til</button>
                           </li>
                         );
                       })}

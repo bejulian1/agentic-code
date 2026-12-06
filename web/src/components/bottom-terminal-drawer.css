@@ -1,0 +1,32 @@
+/* «Bunnterminal» under the composer and the xterm body shared with the right-panel terminal. */
+.t3-term-body { position: relative; display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.t3-term-body > .t3-term-status {
+  display: flex; align-items: center; gap: 0.6rem; margin: 0; padding: 0.4rem 0.75rem;
+  border-top: 1px solid var(--border); background: var(--surface); font-size: 0.75rem; font-style: normal;
+}
+.t3-popover-up { top: auto; bottom: calc(100% + 0.35rem); }
+
+.t3-bottom-terminal {
+  position: relative; display: flex; flex-direction: column; flex: none; min-height: 180px; max-height: 55dvh;
+  border-top: 1px solid var(--border); background: var(--term-bg, var(--surface));
+}
+.t3-bottom-terminal .t3-terminal-surface { min-height: 0; flex: 1; height: auto; }
+.t3-bottom-terminal .t3-terminal-surface .t3-surface-toolbar { min-height: 2.1rem; padding-block: 0.15rem; }
+.t3-bottom-terminal-handle {
+  position: absolute; z-index: 2; top: -4px; left: 0; right: 0; height: 8px; cursor: row-resize; touch-action: none;
+}
+.t3-bottom-terminal-handle::after {
+  content: ""; position: absolute; left: 50%; top: 3px; width: 2.5rem; height: 2px; border-radius: 999px;
+  transform: translateX(-50%); background: var(--border-strong); opacity: 0; transition: opacity 120ms ease;
+}
+.t3-bottom-terminal-handle:hover::after, .t3-bottom-terminal-handle:focus-visible::after { opacity: 1; }
+.t3-bottom-terminal-handle:focus-visible { outline: 2px solid var(--ring); outline-offset: -3px; }
+html[data-resizing="row"], html[data-resizing="row"] * { cursor: row-resize !important; user-select: none; }
+
+/* WebSocket status of the selected terminal: a calm dot, green when live, amber while connecting, red when down. */
+.t3-term-socket { display: inline-flex; align-items: center; padding: 0 0.25rem; }
+.t3-term-socket-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--success, #22c55e); }
+.t3-term-socket[data-status="connecting"] .t3-term-socket-dot { background: var(--warning, #f59e0b); animation: t3-term-pulse 1.2s ease-in-out infinite; }
+.t3-term-socket[data-status="disconnected"] .t3-term-socket-dot { background: var(--danger, #ef4444); }
+@keyframes t3-term-pulse { 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .t3-term-socket-dot { animation: none !important; } }

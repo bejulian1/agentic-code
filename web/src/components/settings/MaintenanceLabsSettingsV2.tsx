@@ -8,7 +8,7 @@ import type { MaintenanceRun, Project, ScheduledTask as WireScheduledTask, Threa
 import type { ExtendedSettings, SettingsPatch } from "../../lib/settings-compat.ts";
 import { DiagnosticsSettings } from "../DiagnosticsSettings.tsx";
 import {
-  PanelSwitch, SettingRow, actionError, buttonClass, inputClass, outlineButtonClass, primaryButtonClass, selectClass,
+  PanelSwitch, PreviewBadge, SettingRow, actionError, buttonClass, inputClass, outlineButtonClass, primaryButtonClass, selectClass,
 } from "../SettingsPrimitives.tsx";
 import type { ActionResult } from "../SettingsPrimitives.tsx";
 import { StorageSection } from "../SystemSettings.tsx";
@@ -163,16 +163,16 @@ export function MaintenanceSettingsV2({
   return (
     <div className="t3-settings-stack gap-7" data-settings-page="maintenance">
       <SettingsGroup title="Oppdateringer og gjenopptakelse">
-        <ToggleRow label="Se etter leverandøroppdateringer" checked={settings.providerUpdateChecks} disabled={busy}
+        <ToggleRow label="Se etter leverandøroppdateringer" checked={settings.providerUpdateChecks} disabled={busy} preview
           detail="Ser etter nyere versjoner av installerte leverandør-CLI-er og henter oppdaterte modellkataloger. Når den er av, kan nye modeller mangle."
           onChange={(providerUpdateChecks) => patch({ providerUpdateChecks })} />
-        <ToggleRow label="Fortsett tråder etter omstart" checked={settings.resumeThreadsAfterRestart} disabled={busy}
+        <ToggleRow label="Fortsett tråder etter omstart" checked={settings.resumeThreadsAfterRestart} disabled={busy} preview
           detail="Gjenopptar avbrutte tråder automatisk etter en oppdatering, et krasj eller en omstart av maskinen."
           onChange={(resumeThreadsAfterRestart) => patch({ resumeThreadsAfterRestart })} />
       </SettingsGroup>
 
       <SettingsGroup title="Bakgrunnsaktivitet">
-        <SettingRow label="Bakgrunnsaktivitet" htmlFor={`${id}-activity`} detail={activity[2]}>
+        <SettingRow label="Bakgrunnsaktivitet" htmlFor={`${id}-activity`} detail={activity[2]} preview>
           <span className="inline-flex text-muted" title={BACKGROUND_ACTIVITY_OPTIONS.map(([, label, text]) => `${label}: ${text}`).join("\n")}>
             <Info size={14} aria-hidden="true" />
             <span className="sr-only">Bakgrunnsaktivitet styrer hvor ofte appen sjekker agenter, Git og modeller i bakgrunnen.</span>
@@ -182,16 +182,16 @@ export function MaintenanceSettingsV2({
             {BACKGROUND_ACTIVITY_OPTIONS.map(([key, label]) => <option key={key} value={key}>{label}</option>)}
           </select>
         </SettingRow>
-        <ToggleRow label="Hold maskinen våken mens agenter jobber" checked={settings.keepAwakeWhileWorking} disabled={busy}
-          detail="Forhåndsvisning · Hindrer maskinen i å gå i dvale mens agenter jobber, og lar den sove når de er ferdige. Å lukke lokket på en bærbar setter den fortsatt i dvale."
+        <ToggleRow label="Hold maskinen våken mens agenter jobber" checked={settings.keepAwakeWhileWorking} disabled={busy} preview
+          detail="Hindrer maskinen i å gå i dvale mens agenter jobber, og lar den sove når de er ferdige. Å lukke lokket på en bærbar setter den fortsatt i dvale."
           onChange={(keepAwakeWhileWorking) => patch({ keepAwakeWhileWorking })} />
       </SettingsGroup>
 
       <SettingsGroup title="Artifakter og logger">
-        <DaysToggleRow label="Slett gamle artifakter" days={settings.browserArtifactRetentionDays} defaultDays={30} disabled={busy}
+        <DaysToggleRow label="Slett gamle artifakter" days={settings.browserArtifactRetentionDays} defaultDays={30} disabled={busy} preview
           detail="Sletter lagrede nettleseropptak og skjermbilder etter så mange dager. Eldre lenker til opptak åpnes ikke lenger."
           onChange={(browserArtifactRetentionDays) => patch({ browserArtifactRetentionDays })} />
-        <DaysToggleRow label="Slett roterte logger" days={settings.rotatedLogRetentionDays} defaultDays={14} disabled={busy}
+        <DaysToggleRow label="Slett roterte logger" days={settings.rotatedLogRetentionDays} defaultDays={14} disabled={busy} preview
           detail="Sletter inaktive, roterte loggfiler etter så mange dager. Gjeldende logger beholdes."
           onChange={(rotatedLogRetentionDays) => patch({ rotatedLogRetentionDays })} />
       </SettingsGroup>
@@ -310,7 +310,8 @@ export function LabsSettingsV2({ settings, save, busy = false }: LabsSettingsV2P
           </SubSetting>
         </ToggleRow>
         {LAB_FLAGS.map(({ key, label, detail }) => (
-          <ToggleRow key={key} label={label} detail={detail} checked={labs[key]} disabled={busy} onChange={set(key)} />
+          // Saved for later: no lab flag below is read by the app yet, so each one says so.
+          <ToggleRow key={key} label={label} detail={detail} checked={labs[key]} disabled={busy} onChange={set(key)} preview />
         ))}
       </SettingsGroup>
     </div>
@@ -610,7 +611,7 @@ export function ScheduledTasksSettingsV2({ settings, save, projects = [], busy =
 
       <section className="grid min-w-0 gap-2.5" data-setting="Planlagte oppgaver">
         <div className="flex min-h-7 items-center justify-between gap-3 px-1">
-          <h3 className="text-[0.95rem] font-semibold tracking-tight">Planlagte oppgaver <small className="t3-muted">Forhåndsvisning</small></h3>
+          <h3 className="text-[0.95rem] font-semibold tracking-tight">Planlagte oppgaver <PreviewBadge /></h3>
           <button type="button" className={`${buttonClass} text-muted`} disabled={busy || (editing !== null && editing.id === undefined)}
             onClick={() => { setNotice(""); setEditing({ draft: { ...EMPTY_DRAFT, projectId: projectScope || (projects.length === 1 ? projects[0].id : null) } }); }}>
             <Plus size={14} aria-hidden="true" /> Ny oppgave

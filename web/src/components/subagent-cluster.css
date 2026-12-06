@@ -1,0 +1,55 @@
+/* Stacked subagent cluster and the «Venter på N subagenter» line (T3 style). */
+.t3-cluster { border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+.t3-cluster-head {
+  display: flex; align-items: center; gap: 0.65rem; width: 100%; min-width: 0; padding: 0.55rem 0.1rem; text-align: left;
+  background: transparent; border: 0; color: var(--text); cursor: pointer; border-radius: 0.4rem;
+}
+.t3-cluster-head:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.t3-cluster-marks { display: inline-flex; align-items: center; flex: none; padding-left: 0.3rem; }
+.t3-cluster-mark {
+  position: relative; display: inline-grid; place-items: center; width: 1.45rem; height: 1.45rem; margin-left: -0.35rem;
+  border-radius: 999px; background: var(--surface); border: 1px solid var(--border); box-shadow: 0 0 0 2px var(--bg);
+}
+.t3-cluster-more { font-size: 0.625rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+.t3-cluster-mark-dot {
+  position: absolute; right: -1px; bottom: -1px; width: 6px; height: 6px; border-radius: 999px; background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--bg);
+}
+.t3-cluster-text { display: grid; min-width: 0; flex: 1; line-height: 1.2; }
+.t3-cluster-label { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 0.8125rem; font-weight: 600; }
+.t3-cluster-status { font-size: 0.6875rem; color: var(--muted); }
+.t3-cluster-status[data-live] { color: var(--accent-fg); }
+.t3-cluster-elapsed { flex: none; font-size: 0.75rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.t3-cluster-chevron { flex: none; color: var(--muted); }
+.t3-cluster-head[aria-expanded="true"] .t3-cluster-chevron { transform: rotate(180deg); }
+.t3-cluster-list { display: grid; gap: 0.5rem; padding: 0.15rem 0 0.7rem; }
+.t3-cluster-head:hover .t3-cluster-label { color: var(--text); }
+.t3-cluster-head:hover .t3-cluster-chevron { color: var(--text); }
+
+.t3-cluster-waiting {
+  display: flex; align-items: center; gap: 0.45rem; min-width: 0; font-size: 0.78125rem; color: var(--muted);
+}
+.t3-cluster-ring {
+  flex: none; width: 11px; height: 11px; border-radius: 999px; border: 1.5px dashed color-mix(in srgb, var(--muted) 80%, transparent);
+}
+.t3-cluster-waiting-label { flex: none; color: var(--text); opacity: 0.85; }
+.t3-cluster-waiting-titles { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--faint); }
+.t3-cluster-stop {
+  display: inline-flex; align-items: center; gap: 0.25rem; flex: none; margin-left: 0.25rem; padding: 0.1rem 0.35rem; border-radius: 0.35rem;
+  background: transparent; border: 0; font-weight: 600; color: var(--text); cursor: pointer;
+}
+.t3-cluster-stop:hover { background: var(--hover); }
+.t3-cluster-stop:disabled { opacity: 0.5; }
+@media (prefers-reduced-motion: no-preference) {
+  .t3-cluster-chevron { transition: transform 150ms ease; }
+  .t3-cluster-ring { animation: t3-cluster-spin 2.4s linear infinite; }
+}
+@keyframes t3-cluster-spin { to { transform: rotate(360deg); } }
+
+/* Clickable subagent title (opens in the side panel or main view per «Åpne underagent i»). */
+.t3-subagent-open {
+  display: block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; padding: 0; border: 0;
+  background: transparent; text-align: left; font-size: 0.8125rem; font-weight: 500; color: var(--text); cursor: pointer;
+}
+.t3-subagent-open:hover { text-decoration: underline; text-underline-offset: 2px; }
+.t3-subagent-open:disabled { cursor: default; text-decoration: none; }

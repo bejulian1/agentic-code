@@ -75,6 +75,21 @@ export class Terminals {
     return [...this.sessions.values()].filter(({ state }) => state.projectId !== null && (threadId === undefined || state.threadId === threadId)).map(({ state }) => ({ ...state }));
   }
 
+  /**
+   * A draft's shell joins the thread the draft just became (same project, not yet owned by a thread), so the
+   * terminal the user opened before the first send stays with the conversation. Returns the updated session.
+   */
+  adopt(id: string, projectId: string, threadId: string): TerminalSession {
+    const session = this.sessions.get(id);
+    if (!session || session.state.projectId === null) throw new AppError(404, "terminal_not_found", "Fant ikke terminalen.");
+    if (session.state.projectId !== projectId) throw new AppError(409, "terminal_project_mismatch", "Terminalen hører til et annet prosjekt.");
+    if (session.state.threadId !== null && session.state.threadId !== threadId) {
+      throw new AppError(409, "terminal_owned", "Terminalen hører allerede til en annen tråd.");
+    }
+    session.state.threadId = threadId;
+    return { ...session.state };
+  }
+
   create(projectId: string, threadId: string | null, cwd: string, command?: string): TerminalSession {
     const configured = process.env.SHELL;
     const shell = process.platform === "win32" ? process.env.ComSpec || "cmd.exe"

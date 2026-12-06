@@ -33,7 +33,7 @@
  * POST    /mcp-servers                              McpServerInput → McpServerConfig (201)
  * PATCH   /mcp-servers/:id                          McpServerPatch → McpServerConfig
  * DELETE  /mcp-servers/:id                          — → void (204)
- * POST    /mcp-servers/:id/test                     — → { ok, status?, message }
+ * POST    /mcp-servers/:id/test                     — → McpServerTestResult
  * GET     /skills?projectId=…                        — → Skill[]
  * PATCH   /skills/disabled                         { disabledSkills } → { disabledSkills }
  * GET     /diagnostics                              — → Diagnostics
@@ -64,7 +64,7 @@
  * DELETE  /terminal/sessions/:id                    — → void (204)
  * GET     /threads?projectId=:projectId             — → Thread[] (filter optional)
  * POST    /threads                                  CreateThread → Thread (201)
- * PATCH   /threads/:threadId                        UpdateThread → Thread
+ * PATCH   /threads/:threadId                        UpdateThread → Thread (projectId moves a thread; 409 while running or in a worktree)
  * PUT     /threads/:threadId/review                 LinkReviewRequest → Thread
  * GET     /threads/:threadId/children                — → SubagentSummary[]
  * GET     /threads/:threadId/details                 — → ThreadDetails
@@ -600,8 +600,19 @@ export type UpdateProject = Partial<Omit<Project, "id" | "createdAt" | "updatedA
 export type CreateProject = Pick<Project, "path"> & UpdateProject;
 export type UpdateThread = Partial<Pick<Thread,
   "title" | "agentId" | "modelId" | "permissionMode" | "planMode" | "goalMode" | "goalSummary" | "reasoningEffort" |
-  "pinned" | "archived" | "unread" | "snoozedUntil" | "tags"
+  "pinned" | "archived" | "unread" | "snoozedUntil" | "tags" | "projectId"
 >>;
+
+/**
+ * «Slumre › På ubestemt tid»: `snoozedUntil` set to the latest time a JavaScript Date can hold, so the thread stays
+ * snoozed until the user wakes it. It is a safe integer, so it validates and persists like any other snooze time.
+ */
+export const SNOOZE_INDEFINITE_UNTIL = 8_640_000_000_000_000;
+
+/** Whether a snooze time means «På ubestemt tid» (anything at or past the indefinite sentinel). */
+export function isIndefiniteSnooze(until: number | null | undefined): boolean {
+  return typeof until === "number" && until >= SNOOZE_INDEFINITE_UNTIL;
+}
 export type CreateThread = Pick<Thread, "projectId"> & UpdateThread & {
   workspaceMode?: WorkspaceMode;
   branch?: string;
@@ -691,6 +702,21 @@ export interface McpServerConfig extends Omit<McpServerInput, "headers" | "env" 
   createdAt: number;
   updatedAt: number;
 }
+/** One tool a server reported through `tools/list` during «Test». */
+export interface McpToolInfo { name: string; description?: string }
+/**
+ * Result of `POST /mcp-servers/:id/test`. `ok` and `message` are always present; the rest is filled in when the
+ * server completed a real MCP `initialize` + `tools/list` handshake (or `warning` when it only answered over HTTP).
+ */
+export interface McpServerTestResult {
+  ok: boolean;
+  status?: number;
+  message: string;
+  serverName?: string;
+  serverVersion?: string;
+  tools?: McpToolInfo[];
+  warning?: string;
+}
 export interface Skill { id: string; path: string; scope: "project" | "global"; name: string; description: string; enabled: boolean }
 export interface GitBranches {
   local: string[];
@@ -713,6 +739,8 @@ export interface GitHubItem {
   state: string;
   author: string | null;
   updatedAt: string;
+  /** When the PR or issue was opened (older servers leave it out). */
+  createdAt?: string;
   /** Pull requests: head branch and draft state. */
   branch?: string;
   isDraft?: boolean;

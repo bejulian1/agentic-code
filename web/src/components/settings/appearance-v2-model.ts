@@ -51,7 +51,7 @@ export const SIDEBAR_ROW_ITEMS = [
 export type SidebarRowItemId = typeof SIDEBAR_ROW_ITEMS[number][0];
 export type SidebarRowLayout = Record<SidebarRowItemId, SidebarRowPlacement>;
 export const DEFAULT_SIDEBAR_ROW: SidebarRowLayout = {
-  project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "off", tags: "off",
+  project: "bottom", branch: "off", diff: "top", elapsed: "top", agent: "top", pr: "bottom", goal: "bottom", tags: "off",
 };
 
 export interface CustomThemeColors { background: string; surface: string }

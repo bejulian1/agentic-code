@@ -3,12 +3,14 @@ import {
   Bot, FileDiff, FolderTree, GitPullRequest, LayoutPanelTop, Maximize2, Minimize2, Plus, SquareTerminal, X, type LucideIcon,
 } from "lucide-react";
 import type { GitWorktree, Project, Thread } from "../../../shared/protocol.ts";
+import { confirmDiscard, dirtyFilePaths, fileDraftKey, isFileDirty, panelScope, useDirtyFilesVersion } from "../lib/dirty-files.ts";
 import { separatorKey } from "../lib/navigation.ts";
 import { clampPanelWidth, PANEL_WIDTH, type PanelController, type Surface, type SurfaceKind } from "../state/right-panel.ts";
 import { useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
 import { ReviewsView, type ReviewsMode } from "./ReviewsView.tsx";
+import { FileLinks, workspaceRelativePath } from "./RichMarkdown.tsx";
 import { DiffSurface } from "./surfaces/DiffSurface.tsx";
 import { FilePreviewSurface, FilesSurface } from "./surfaces/FilesSurface.tsx";
 import { TerminalSurface } from "./surfaces/TerminalSurface.tsx";
@@ -111,6 +113,15 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
   const id = useId();
   const active = state.surfaces.find((surface) => surface.id === state.activeId) ?? null;
   const root = thread?.worktreePath || project.path;
+  // Unsaved file edits: a dot on their tabs, and closing such a tab asks first (`lib/dirty-files.ts`).
+  useDirtyFilesVersion();
+  const scope = panelScope(project.id, thread?.id);
+  const draftKeyFor = (surface: Surface) => surface.kind === "file" && surface.resource ? fileDraftKey(scope, surface.resource) : null;
+  const closeTab = (surface: Surface) => {
+    const key = draftKeyFor(surface);
+    if (key && !confirmDiscard([key])) return;
+    controller.close(surface.id);
+  };
   // The row the panel shares with the chat column (window minus sidebar). Re-measured on every resize, so the
   // stored width is re-clamped and the chat column keeps its minimum width.
   const [available, setAvailable] = useState<number | undefined>(undefined);
@@ -163,7 +174,7 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
       if (target) controller.activate(target.id);
     } else if (event.key === "Delete" && active) {
       event.preventDefault();
-      controller.close(active.id);
+      closeTab(active);
     } else return;
     requestAnimationFrame(() => strip.current?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus());
   }
@@ -228,15 +239,19 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
           {state.surfaces.map((surface) => {
             const selected = surface.id === state.activeId;
             const title = surfaceTitle(surface, threads);
-            return <div key={surface.id} className="t3-tab" data-active={selected || undefined}
-              onAuxClick={(event) => { if (event.button === 1) controller.close(surface.id); }}>
+            const draftKey = draftKeyFor(surface);
+            // File tabs show their own unsaved edits; the «Filer» explorer tab shows any in this panel.
+            const dirtyTab = draftKey ? isFileDirty(draftKey) : surface.kind === "files" && dirtyFilePaths(scope).length > 0;
+            return <div key={surface.id} className="t3-tab" data-active={selected || undefined} data-dirty={dirtyTab || undefined}
+              onAuxClick={(event) => { if (event.button === 1) closeTab(surface); }}>
               <button type="button" role="tab" id={`${id}-tab-${surface.id}`} aria-selected={selected} aria-controls={`${id}-panel-${surface.id}`}
                 tabIndex={selected ? 0 : -1} title={surface.kind === "file" ? surface.resource : title} onClick={() => controller.activate(surface.id)}>
                 <SurfaceIcon surface={surface} threads={threads} />
                 <span className="truncate">{title}</span>
+                {dirtyTab && <span className="t3-fe-dirty" role="img" aria-label="Ulagrede endringer" title="Ulagrede endringer" />}
               </button>
               <button type="button" className="t3-tab-close" aria-label={`Lukk fane ${title}`} title="Lukk fane" tabIndex={-1}
-                onClick={() => controller.close(surface.id)}><X size={12} aria-hidden="true" /></button>
+                onClick={() => closeTab(surface)}><X size={12} aria-hidden="true" /></button>
             </div>;
           })}
         </div>
@@ -257,6 +272,11 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
         </button>}
         <button type="button" className="t3-tool" aria-label="Lukk høyrepanelet" title="Lukk høyrepanelet" onClick={onClose}><X size={15} aria-hidden="true" /></button>
       </div>
+      <FileLinks onOpen={(reference) => {
+        const relative = workspaceRelativePath(reference.path, root);
+        if (relative) controller.open({ kind: "file", resource: relative, line: reference.line, endLine: reference.endLine });
+        else context.notify("Filen ligger utenfor arbeidsområdet.");
+      }}>
       <div className="t3-panel-body">
         {!active && <div className="t3-panel-empty">
           <p className="t3-launcher-title">Åpne en flate</p>
@@ -270,17 +290,20 @@ export function RightPanel({ controller, project, thread, narrow, context, onClo
             {surface.kind === "files" && <FilesSurface projectId={project.id} threadId={thread?.id}
               onOpenFile={(path) => controller.open({ kind: "file", resource: path })} />}
             {surface.kind === "file" && surface.resource && <FilePreviewSurface projectId={project.id} threadId={thread?.id} path={surface.resource}
-              root={root} notify={context.notify} onAttach={context.attachFile} />}
+              root={root} notify={context.notify} onAttach={context.attachFile} line={surface.line} endLine={surface.endLine}
+              draftKey={fileDraftKey(scope, surface.resource)} />}
             {surface.kind === "terminal" && <TerminalSurface projectId={project.id} threadId={thread?.id} actions={project.actions} active={selected} />}
             {surface.kind === "thread" && surface.resource && <ThreadSurface threadId={surface.resource} active={selected} onOpenThread={context.openThread} />}
             {surface.kind === "workspace" && <WorkspaceSurface project={project} thread={thread} notify={context.notify}
               focus={selected && focusRequest.at ? focusRequest.focus : null} key={`workspace-${focusRequest.at}`}
               onOpenDiff={() => controller.open({ kind: "diff" })} onLinkReview={context.linkReview}
               onOpenWorktreeThread={context.openWorktreeThread} onOpenProjectSettings={context.openProjectSettings} />}
-            {surface.kind === "reviews" && <ReviewsView embedded mode={reviewsMode} onModeChange={setReviewsMode} onOpenThread={context.openThread} />}
+            {surface.kind === "reviews" && <ReviewsView embedded mode={reviewsMode} onModeChange={setReviewsMode} onOpenThread={context.openThread}
+              onOpenFile={(path) => controller.open({ kind: "file", resource: path })} onNotify={context.notify} />}
           </div>;
         })}
       </div>
+      </FileLinks>
     </aside>
   );
 

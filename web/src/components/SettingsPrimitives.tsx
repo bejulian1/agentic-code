@@ -217,22 +217,41 @@ export function Highlight({ text }: { text: string }) {
   return <>{parts}</>;
 }
 
+export const PREVIEW_BADGE_LABEL = "Forhåndsvisning";
+export const PREVIEW_BADGE_TITLE = "Valget lagres nå, men brukes først når støtten er på plass i en senere versjon.";
+
+/**
+ * Marks a setting that is saved but not used yet, so no control pretends to change something today. One calm,
+ * consistent badge beside the label.
+ */
+export function PreviewBadge() {
+  return <span className="t3-preview-badge" data-preview-badge="" title={PREVIEW_BADGE_TITLE}>
+    {PREVIEW_BADGE_LABEL}<span className="sr-only">: {PREVIEW_BADGE_TITLE}</span>
+  </span>;
+}
+
 /** One setting: label and help text on the left, the control on the right, as in T3 Code. */
-export function SettingRow({ label, detail, children, htmlFor, stacked = false, id }: {
+export function SettingRow({ label, detail, children, htmlFor, stacked = false, id, preview = false }: {
   label: string;
   detail?: ReactNode;
   children?: ReactNode;
   htmlFor?: string;
   stacked?: boolean;
   id?: string;
+  /** Saved for future backend support: shows the «Forhåndsvisning» badge. */
+  preview?: boolean;
 }) {
   const query = useContext(SettingsSearchContext);
   const match = textMatches(label, query);
   const Label = htmlFor ? "label" : "strong";
   return (
-    <div className="t3-setting-row" data-stacked={stacked || undefined} data-match={match || undefined} data-setting={label}>
+    <div className="t3-setting-row" data-stacked={stacked || undefined} data-match={match || undefined} data-setting={label}
+      data-preview={preview || undefined}>
       <div className="t3-setting-text">
-        <Label {...(htmlFor ? { htmlFor } : {})} className="t3-setting-label"><Highlight text={label} /></Label>
+        <span className="t3-setting-label-line">
+          <Label {...(htmlFor ? { htmlFor } : {})} className="t3-setting-label"><Highlight text={label} /></Label>
+          {preview && <PreviewBadge />}
+        </span>
         {detail && <p id={id} className="t3-muted">{detail}</p>}
       </div>
       {children && <div className="t3-setting-control">{children}</div>}
@@ -240,10 +259,10 @@ export function SettingRow({ label, detail, children, htmlFor, stacked = false, 
   );
 }
 
-export function SwitchRow({ detail, ...props }: Parameters<typeof PanelSwitch>[0] & { detail: string }) {
+export function SwitchRow({ detail, preview, ...props }: Parameters<typeof PanelSwitch>[0] & { detail: string; preview?: boolean }) {
   const id = useId();
   return (
-    <SettingRow label={props.label} detail={detail} id={id}>
+    <SettingRow label={props.label} detail={detail} id={id} preview={preview}>
       <PanelSwitch {...props} describedBy={id} />
     </SettingRow>
   );

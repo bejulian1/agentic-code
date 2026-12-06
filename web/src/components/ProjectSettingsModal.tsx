@@ -1,6 +1,6 @@
 import { useId, useState } from "react";
 import type { FormEvent } from "react";
-import { LoaderCircle, Plus, Trash2, WandSparkles } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 import type { AgentStatus, Project, ProjectAction, UpdateProject } from "../../../shared/protocol.ts";
 import {
   BrandBadge, ModalFrame, actionError, buttonClass, cardClass, dangerButtonClass, detailClass, errorClass, inputClass,
@@ -8,9 +8,9 @@ import {
 } from "./SettingsModal.tsx";
 import type { ActionResult, RenderAgentIcon } from "./SettingsModal.tsx";
 import { api } from "../lib/api.ts";
-import { detectProjectIcon, PROJECT_ICON_CHOICES } from "../lib/project-icon.ts";
-import { SiteOrStackIcon } from "./BrandIcons.tsx";
+import { detectProjectIcon } from "../lib/project-icon.ts";
 import { ProjectIcon } from "./ProjectIcon.tsx";
+import { ProjectIconPicker } from "./ProjectIconPicker.tsx";
 
 export const NO_PROJECT_FALLBACK = "none";
 const defaultColor = "#818cf8";
@@ -28,6 +28,12 @@ export interface ProjectSettingsModalProps {
   onUpdateProject: (patch: UpdateProject) => ActionResult;
   onDeleteProject: () => ActionResult;
   renderAgentIcon?: RenderAgentIcon;
+  /**
+   * `folder`: opened from «Arbeidsmappen mangler». The folder of a project cannot be moved in place, so the modal
+   * says so and offers to add the project again from its new location (or to remove this one below).
+   */
+  focus?: "icon" | "folder";
+  onAddProjectFromFolder?: () => void;
 }
 
 export function ProjectSettingsModal({ open = true, ...props }: ProjectSettingsModalProps) {
@@ -39,12 +45,10 @@ export function ProjectSettingsModal({ open = true, ...props }: ProjectSettingsM
 }
 
 function ProjectSettingsForm({
-  project, agents, appDefaultAgentId, onClose, onUpdateProject, onDeleteProject, renderAgentIcon,
+  project, agents, appDefaultAgentId, onClose, onUpdateProject, onDeleteProject, renderAgentIcon, focus, onAddProjectFromFolder,
 }: Omit<ProjectSettingsModalProps, "open">) {
   const [color, setColor] = useState(project.color ?? null);
   const [icon, setIcon] = useState(project.icon ?? null);
-  const [detecting, setDetecting] = useState(false);
-  const [detected, setDetected] = useState<string | null | undefined>(undefined);
   const [permissionMode, setPermissionMode] = useState(project.permissionMode);
   const [defaultWorkspaceMode, setDefaultWorkspaceMode] = useState(project.defaultWorkspaceMode);
   const [defaultAgentId, setDefaultAgentId] = useState(project.defaultAgentId);
@@ -98,31 +102,20 @@ function ProjectSettingsForm({
           <p className="break-all font-mono text-xs text-muted">{project.path}</p>
         </div>
       </div>
+      {focus === "folder" && <div role="status" data-modal-initial="" tabIndex={-1}
+        className="grid gap-2 rounded-lg border border-[var(--warning)]/45 bg-[var(--warning)]/10 px-3 py-2.5 text-sm outline-none">
+        <p className="font-medium">Prosjektmappen finnes ikke lenger</p>
+        <p className="text-muted">Flytt mappen tilbake til <span className="break-all font-mono text-xs">{project.path}</span>, eller legg til
+          prosjektet på nytt fra den nye plasseringen. Trådene her blir liggende til du fjerner dette prosjektet.</p>
+        {onAddProjectFromFolder && <div><button type="button" className={primaryButtonClass} onClick={onAddProjectFromFolder}>
+          Legg til fra ny mappe…</button></div>}
+      </div>}
       <fieldset disabled={saving} className="grid min-w-0 gap-5">
         <fieldset className="grid min-w-0 gap-2">
           <legend className="mb-2 text-sm font-medium">Prosjektikon</legend>
-          <div role="radiogroup" aria-label="Prosjektikon" className="t3-icon-grid">
-            <button type="button" className="t3-icon-choice t3-icon-choice-auto" disabled={detecting}
-              title="Velg ikon ut fra filene i prosjektet"
-              onClick={async () => {
-                setDetecting(true);
-                try { const value = await detectProjectIcon(api, project.id); setDetected(value); setIcon(value); }
-                catch { setDetected(null); }
-                finally { setDetecting(false); }
-              }}>
-              {detecting ? <LoaderCircle size={14} aria-hidden="true" className="motion-safe:animate-spin" /> : <WandSparkles size={14} aria-hidden="true" />} Automatisk
-            </button>
-            <button type="button" role="radio" aria-checked={icon === null} className="t3-icon-choice" title="Monogram" aria-label="Monogram"
-              onClick={() => setIcon(null)}>
-              <ProjectIcon project={{ name: project.name, color, icon: null }} size={20} />
-            </button>
-            {PROJECT_ICON_CHOICES.map((name) => <button key={name} type="button" role="radio" aria-checked={icon === name} className="t3-icon-choice text-foreground"
-              title={name} aria-label={name} onClick={() => setIcon(name)}>
-              <SiteOrStackIcon name={name} size={20} />
-            </button>)}
-          </div>
-          {detected !== undefined && <p role="status" className="text-xs text-muted">
-            {detected ? `Fant ${detected} i prosjektet.` : "Fant ingen kjent stack – bruker monogram."}</p>}
+          <ProjectIconPicker name={project.name} icon={icon} color={color}
+            onChange={(next) => { setIcon(next.icon); setColor(next.color); }}
+            onDetect={() => detectProjectIcon(api, project.id)} />
         </fieldset>
         <fieldset className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2">
           <legend className="mb-2 text-sm font-medium">Prosjektfarge</legend>

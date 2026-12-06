@@ -8,6 +8,8 @@ import { AppError, asRecord, getThread, type AppStoreLike } from "./store-types.
 
 type Store = Pick<AppStoreLike, "getThread" | "getTimeline">;
 type Runner = Pick<TurnRunner, "cancel" | "resolveApproval">;
+/** Largest client frame; large terminal pastes (the web client also splits them into 4 KiB slices) must never hit 1009. */
+export const WS_MAX_PAYLOAD = 128 * 1024;
 const isIdentifier = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256;
 
 function parseMessage(value: unknown): WsClientMessage {
@@ -56,7 +58,7 @@ function allowedOrigin(req: IncomingMessage): boolean {
 }
 
 export class WebSocketHub {
-  private readonly hub = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+  private readonly hub = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD });
   private readonly server: Server;
   private readonly subscriptions = new Map<WebSocket, { threads: Set<string>; terminals: Set<string> }>();
   private readonly onUpgrade: (req: IncomingMessage, socket: Duplex, head: Buffer) => void;

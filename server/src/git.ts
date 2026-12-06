@@ -151,8 +151,10 @@ export async function readDiff(cwd: string, args: string[]): Promise<string> {
   return (await readDiffOutput(cwd, args)).patch;
 }
 
-export async function getGitDiff(cwd: string): Promise<GitDiff> {
-  const [staged, unstaged] = await Promise.all([readDiffOutput(cwd, ["--cached"]), readDiffOutput(cwd, [])]);
+/** `ignoreWhitespace` («Skjul blanktegnsendringer») passes `-w`, so whitespace-only edits drop out of the patch. */
+export async function getGitDiff(cwd: string, { ignoreWhitespace = false }: { ignoreWhitespace?: boolean } = {}): Promise<GitDiff> {
+  const extra = ignoreWhitespace ? ["-w"] : [];
+  const [staged, unstaged] = await Promise.all([readDiffOutput(cwd, ["--cached", ...extra]), readDiffOutput(cwd, extra)]);
   return {
     staged: staged.patch, unstaged: unstaged.patch,
     ...((staged.truncated || unstaged.truncated) && { truncated: { staged: staged.truncated, unstaged: unstaged.truncated } }),
@@ -198,17 +200,25 @@ export async function commitStaged(cwd: string, message: string): Promise<Commit
   return { sha: (await git(cwd, ["rev-parse", "HEAD"])).trim() };
 }
 
-export async function createGitWorktree(repo: string, branchName: string, baseDir?: string): Promise<{ path: string; branch: string }> {
+export interface WorktreeOptions {
+  /** «Plassering av arbeidstrær» (`worktreeLocation`): a root folder; each repo gets its own subfolder there. */
+  location?: string;
+  /** «Start fra remote» (`worktreeStartFromRemote`): branch from the remote's default branch instead of local HEAD. */
+  startFromRemote?: boolean;
+}
+
+export async function createGitWorktree(repo: string, branchName: string, baseDir?: string, options: WorktreeOptions = {}): Promise<{ path: string; branch: string }> {
   if (branchName.length > 120 || branchName.includes("..") ||
       !branchName.split("/").every(part => /^[a-z0-9][a-z0-9._-]*$/i.test(part) && !part.endsWith(".") && !part.endsWith(".lock"))) {
     throw new GitInputError("Velg et grennavn med bokstaver, tall, punktum, bindestrek, understrek eller skråstrek.");
   }
   const root = await mainCheckout(repo);
-  const directory = baseDir === undefined ? managedDirectory(root) : resolve(baseDir);
+  const directory = baseDir === undefined ? worktreeDirectory(root, options.location) : resolve(baseDir);
   const path = join(directory, branchName.replace(/[^a-zA-Z0-9._-]+/g, "-"));
   await mkdir(directory, { recursive: true });
   if (lstatSync(path, { throwIfNoEntry: false })) throw new GitConflictError("Mappen for arbeidstreet finnes allerede.");
-  await git(repo, ["worktree", "add", "-b", branchName, "--", path]);
+  const start = options.startFromRemote ? await remoteStartPoint(repo) : null;
+  await git(repo, ["worktree", "add", "-b", branchName, "--", path, ...(start ? [start] : [])]);
   try {
     await writeFile(await worktreeMarker(path), "Agentic Code\n", { flag: "wx", mode: 0o600 });
   } catch (error) {
@@ -217,6 +227,36 @@ export async function createGitWorktree(repo: string, branchName: string, baseDi
     throw error;
   }
   return { path, branch: branchName };
+}
+
+/**
+ * Where new worktrees of `root` go: `<location>/<repo>` when a valid custom location is configured (an absolute or
+ * `~/` path outside the repo), otherwise the managed `<repo>-worktrees` folder next to the checkout.
+ */
+export function worktreeDirectory(root: string, location?: string, home = process.env.HOME || process.env.USERPROFILE || "") {
+  const raw = location?.trim();
+  if (!raw || raw.split(/[\\/]/).includes("..")) return managedDirectory(root);
+  const expanded = raw === "~" ? home : raw.startsWith("~/") && home ? join(home, raw.slice(2)) : raw;
+  if (!isAbsolute(expanded) || /[\x00-\x1f]/.test(expanded) || expanded.split(/[\\/]/).includes("..")) return managedDirectory(root);
+  const base = resolve(expanded);
+  const repo = resolve(root);
+  // Never inside the repo itself (Git would see the worktrees as untracked files) and never the filesystem root.
+  if (base === dirname(base) || base === repo || base.startsWith(repo + "/") || base.startsWith(repo + "\\")) return managedDirectory(root);
+  return join(base, basename(repo));
+}
+
+/**
+ * The remote ref a new worktree starts from: the remote's default branch (`origin/HEAD`), else the current
+ * branch's upstream. Fetched first (best effort, short timeout) so the worktree starts from the latest remote
+ * commit; null when the repo has no remote, so the worktree starts from local HEAD.
+ */
+export async function remoteStartPoint(cwd: string): Promise<string | null> {
+  const ref = withoutFinalNewline(await git(cwd, ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).catch(() => "")) ||
+    withoutFinalNewline(await git(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"]).catch(() => ""));
+  if (!ref || !/^[\w.-]+\/[\w./-]+$/.test(ref) || ref.includes("..")) return null;
+  const slash = ref.indexOf("/");
+  await git(cwd, ["fetch", "--quiet", "--no-tags", "--", ref.slice(0, slash), ref.slice(slash + 1)], { timeout: 8_000 }).catch(() => {});
+  return (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).catch(() => "")).trim() ? ref : null;
 }
 
 async function mainCheckout(cwd: string) {
@@ -237,7 +277,9 @@ export async function removeGitWorktree(cwd: string, path: string, force = false
   if (!isAbsolute(path)) throw new GitInputError("Oppgi hele stien til arbeidstreet.");
   const [main, ...trees] = parseWorktrees(await git(cwd, ["worktree", "list", "--porcelain", "-z"]));
   const target = resolve(path);
-  if (!main || !trees.some(tree => resolve(tree.path) === target) || dirname(target) !== managedDirectory(main.path) ||
+  // The managed `<repo>-worktrees` folder, or (with a marker proving Agentic Code made it) a custom worktree location.
+  const managed = !!main && dirname(target) === managedDirectory(main.path);
+  if (!main || !trees.some(tree => resolve(tree.path) === target) || resolve(main.path) === target || (!managed && legacyManaged) ||
       lstatSync(dirname(target), { throwIfNoEntry: false })?.isSymbolicLink() ||
       lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new GitConflictError("Velg et administrert arbeidstre i dette repoet. Hovedutsjekkingen kan ikke fjernes.");
@@ -366,8 +408,8 @@ export async function createPullRequest(cwd: string, input: GitPullRequestInput,
 }
 
 const githubFields = {
-  prs: "number,title,url,state,author,updatedAt,headRefName,isDraft,labels",
-  issues: "number,title,url,state,author,updatedAt,labels",
+  prs: "number,title,url,state,author,createdAt,updatedAt,headRefName,isDraft,labels",
+  issues: "number,title,url,state,author,createdAt,updatedAt,labels",
 } as const;
 
 function githubItems(stdout: string): GitHubItem[] {
@@ -384,6 +426,7 @@ function githubItems(stdout: string): GitHubItem[] {
     return [{
       number: value.number, title: value.title.slice(0, 512), url: url.toString(), state: typeof value.state === "string" ? value.state : "OPEN",
       author: typeof author === "string" ? author : null, updatedAt: typeof value.updatedAt === "string" ? value.updatedAt : "",
+      ...(typeof value.createdAt === "string" && { createdAt: value.createdAt }),
       ...(typeof value.headRefName === "string" && { branch: value.headRefName }), ...(typeof value.isDraft === "boolean" && { isDraft: value.isDraft }),
       labels,
     }];
@@ -395,6 +438,32 @@ export function githubRepoArgument(remoteWebUrl: string, repo: string): string |
   const host = URL.parse(remoteWebUrl)?.host.toLowerCase();
   if (!host || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return null;
   return host === "github.com" || host === "www.github.com" ? repo : `${host}/${repo}`;
+}
+
+/** One readable stderr line: no ANSI, no control characters, no tokens in URLs, at most 240 characters. */
+export function sanitizeGhLine(stderr: string) {
+  const text = stderr.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "");
+  const line = text.split(/\r?\n/).map((entry) => entry.replace(/^(?:GraphQL|X|!)\s*:?\s*/i, "").trim()).find(Boolean) ?? "";
+  return line.replace(/(https?:\/\/)[^\s/@]+@/gi, "$1").replace(/\b(gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{8,})\b/g, "***")
+    .replace(/\s+/g, " ").slice(0, 240);
+}
+
+/**
+ * Why `gh pr merge --match-head-commit` failed, as a distinct code: the head moved past the reviewed commit
+ * (`stale_head`), GitHub's rules or a conflict block it (`merge_blocked`), or something else (`gh_failed`).
+ */
+export function classifyMergeFailure(stderr: string): AppError {
+  const line = sanitizeGhLine(stderr);
+  if (/head (?:branch|commit|sha|ref)?[^.\n]*(?:was modified|modified|changed|did not match|does not match|mismatch)|match-head-commit|expected head/i.test(stderr)) {
+    return new AppError(409, "stale_head", line || "Pull requesten har fått nye commits.");
+  }
+  if (/auth login|not logged in|HTTP 401|bad credentials|requires authentication/i.test(stderr)) {
+    return new AppError(401, "gh_auth", "GitHub CLI er ikke logget inn for denne verten. Kjør «gh auth login» og prøv igjen.");
+  }
+  if (/not mergeable|merge conflict|conflicts?\b|is blocked|blocked by|base branch policy|required status check|approving review|reviews? (?:is |are )?required|protected branch|is (?:still )?a draft|merge queue|not allowed|out of date/i.test(stderr)) {
+    return new AppError(409, "merge_blocked", line || "GitHub blokkerte flettingen.");
+  }
+  return new AppError(409, "gh_failed", line ? `GitHub CLI kunne ikke fullføre flettingen: ${line}` : "GitHub CLI kunne ikke fullføre handlingen.");
 }
 
 /** A short, safe summary of why gh failed: authentication problems get their own reason. */
@@ -473,7 +542,7 @@ export class GitHubRepository {
       ...(token && { [host.hostId === "github" ? "GH_TOKEN" : "GH_ENTERPRISE_TOKEN"]: token }) };
   }
 
-  private async command(args: string[]) {
+  private async command(args: string[], failure?: (stderr: string) => AppError) {
     try {
       const { stdout } = await execFileAsync("gh", [...args, "-R", this.repo], {
         cwd: this.cwd, env: this.env, timeout: 30_000, maxBuffer: 4 * 1024 * 1024,
@@ -481,6 +550,7 @@ export class GitHubRepository {
       return stdout;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") throw new AppError(501, "gh_unavailable", "Fant ikke GitHub CLI.");
+      if (failure) throw failure(String((error as { stderr?: unknown }).stderr ?? ""));
       throw new AppError(409, "gh_failed", "GitHub CLI kunne ikke fullføre handlingen.");
     }
   }
@@ -519,10 +589,25 @@ export class GitHubRepository {
     return state === "MERGED";
   }
 
-  async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean, expectedHeadOid: string) {
-    await this.command(["pr", "merge", number, "--" + method, "--match-head-commit", expectedHeadOid, ...(deleteBranch ? ["--delete-branch"] : [])]);
-    // A repository merge queue may accept the request before the PR actually merges.
-    return { merged: await this.isMerged(number), number: Number(number), method };
+  /** GitHub's default squash body (each commit's message), built here so AI credit trailers can be removed. */
+  async squashBody(number: string, stripCredits: boolean) {
+    const commits = githubRows(githubObject(await this.data(["pr", "view", number], "commits")).commits ?? []);
+    return squashCommitBody(commits.map(commit => ({ headline: ghString(commit.messageHeadline ?? ""), body: ghString(commit.messageBody ?? "") })),
+      stripCredits);
+  }
+
+  async merge(number: string, method: "merge" | "squash" | "rebase", deleteBranch: boolean, expectedHeadOid: string,
+    options: { stripAgentCredits?: boolean } = {}) {
+    // «Fjern agentkreditering»: a squash commit gets the commit messages without AI `Co-Authored-By:` trailers. Merge
+    // commits keep GitHub's default body (the PR title), and a rebase keeps the commits as they are.
+    const body = options.stripAgentCredits && method === "squash" ? await this.squashBody(number, true) : undefined;
+    await this.command(["pr", "merge", number, "--" + method, "--match-head-commit", expectedHeadOid, ...(deleteBranch ? ["--delete-branch"] : []),
+      ...(body !== undefined ? ["--body", body] : [])], classifyMergeFailure);
+    // A repository merge queue may accept the request before the PR actually merges. The follow-up lookup is only
+    // informative: the merge already went through, so a failing `gh pr view` must not turn it into an error.
+    let merged = false;
+    try { merged = await this.isMerged(number); } catch { /* Reported as queued; the next refresh shows the state. */ }
+    return { merged, number: Number(number), method };
   }
 
   async rerun(number: string) {
@@ -586,4 +671,30 @@ export class SidebarStats {
     });
     return Object.fromEntries(await Promise.all(pending));
   }
+}
+
+/** An AI agent named in a `Co-Authored-By:` trailer (or its noreply address); human co-authors never match. */
+const AGENT_CREDIT = /\b(?:claude|anthropic|codex|openai|chatgpt|gpt[- ]?\d|copilot|gemini|antigravity|cursor(?:\s*agent)?|devin|aider|opencode|jules)\b/i;
+
+/**
+ * Removes AI credit trailers from a commit message: `Co-Authored-By:` lines naming an agent and «Generated with
+ * …» footers. Human `Co-Authored-By:` lines and everything else stay; trailing blank lines are trimmed.
+ */
+export function stripAgentCreditTrailers(message: string) {
+  const lines = message.replace(/\r\n/g, "\n").split("\n").filter(line => {
+    const trailer = /^\s*co-authored-by:\s*(.+)$/i.exec(line);
+    if (trailer) return !AGENT_CREDIT.test(trailer[1]);
+    return !/^\s*(?:🤖\s*)?generated (?:with|by) \[?(?:claude|codex|copilot|cursor|gemini|antigravity|chatgpt)/i.test(line);
+  });
+  return lines.join("\n").replace(/\n{3,}/g, "\n\n").trimEnd();
+}
+
+/** GitHub's default squash message body: one commit's body, or `* headline` plus body for each of several commits. */
+export function squashCommitBody(commits: readonly { headline: string; body: string }[], stripCredits = false) {
+  const clean = (text: string) => stripCredits ? stripAgentCreditTrailers(text) : text.trimEnd();
+  if (commits.length === 1) return clean(commits[0].body);
+  return commits.map(({ headline, body }) => {
+    const rest = clean(body);
+    return rest ? `* ${headline}\n\n${rest}` : `* ${headline}`;
+  }).join("\n\n");
 }

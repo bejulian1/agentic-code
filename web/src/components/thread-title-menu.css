@@ -1,0 +1,32 @@
+/* T3 thread title dropdown in the top bar. */
+.t3-title-menu-root { position: relative; display: flex; min-width: 0; }
+.t3-title-trigger {
+  display: inline-flex; min-width: 0; align-items: center; gap: 0.3rem; height: 1.75rem; padding: 0 0.4rem; margin-left: -0.4rem;
+  border-radius: 0.4rem; font-weight: 500; color: var(--text);
+}
+.t3-title-trigger:hover, .t3-title-trigger[aria-expanded="true"] { background: var(--hover); }
+.t3-title-chevron { flex: none; color: var(--faint); opacity: 0; transition: opacity 120ms ease; }
+.t3-title-trigger:hover .t3-title-chevron, .t3-title-trigger:focus-visible .t3-title-chevron, .t3-title-trigger[aria-expanded="true"] .t3-title-chevron { opacity: 1; }
+.t3-title-menu {
+  position: absolute; z-index: 40; top: calc(100% + 0.35rem); left: -0.4rem; width: 14.5rem; overflow: visible;
+  padding: 0.25rem; border: 1px solid var(--border-strong); border-radius: 0.7rem; background: var(--surface);
+  box-shadow: var(--elev-popover, 0 12px 32px rgb(0 0 0 / 0.28)); font-size: 0.8125rem;
+}
+/* Only the list scrolls; the frame stays overflow-visible so «Slumre ▸» and «Kopier ▸» are never clipped. */
+.t3-title-menu-scroll { max-height: calc(100dvh - 4.5rem); overflow-y: auto; overscroll-behavior: contain; }
+.t3-title-menu-scroll > [role="group"] + [role="group"] { margin-top: 0.25rem; padding-top: 0.25rem; border-top: 1px solid var(--border); }
+.t3-title-submenu { top: 0; left: calc(100% + 0.3rem); width: 13rem; max-height: calc(100dvh - 1rem); overflow-y: auto; }
+.t3-title-item {
+  display: flex; width: 100%; align-items: center; gap: 0.5rem; padding: 0.35rem 0.6rem; border-radius: 0.4rem;
+  text-align: left; color: var(--text);
+}
+.t3-title-item:hover:not(:disabled), .t3-title-item:focus-visible, .t3-title-item[aria-expanded="true"] { background: var(--hover); outline: none; }
+.t3-title-item:disabled { opacity: 0.45; }
+.t3-title-separator { margin: 0.25rem 0; border-top: 1px solid var(--border); }
+.t3-title-danger { color: var(--danger); }
+.t3-title-hint { flex: none; font-size: 0.6875rem; color: var(--faint); font-variant-numeric: tabular-nums; }
+.t3-title-rename {
+  min-width: 8rem; max-width: 100%; height: 1.75rem; padding: 0 0.45rem; border: 1px solid var(--border-strong); border-radius: 0.4rem;
+  background: var(--surface); font: inherit; font-weight: 500; color: var(--text); outline: none;
+}
+.t3-title-rename:focus { border-color: var(--ring); }

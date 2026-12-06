@@ -1,5 +1,5 @@
 import type {
-  AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch,
+  AgentStatus, AntigravityRuntimeStatus, DelegateTaskRequest, DelegateTaskResult, Diagnostics, McpServerConfig, McpServerInput, McpServerPatch, McpServerTestResult,
   Skill, SubagentSummary, ThreadDetails, ThreadSearchResult, ForkThreadRequest, RewindThreadRequest, RewindThreadResult,
   TurnCheckpoint, CheckpointDiffResult, Attachment, AttachmentUpload, WorkspaceFile, WorkspaceEntry, TerminalSession, CreateTerminalSession,
   GitBranches, GitCheckoutRequest, GitDiscardRequest, GitHubList, GitWorktreeRemoveRequest, GitSyncRequest, GitPullRequestInput, GitCommit, SecretMetadata, ApiError, AppSettings, ApprovalResponse, BootstrapPayload, CancelRequest,
@@ -119,7 +119,7 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     addMcpServer: (input: McpServerInput) => request<McpServerConfig>("/mcp-servers", "POST", input),
     updateMcpServer: (id: string, input: McpServerPatch) => request<McpServerConfig>(`/mcp-servers/${segment(id)}`, "PATCH", input),
     removeMcpServer: (id: string) => request<void>(`/mcp-servers/${segment(id)}`, "DELETE"),
-    testMcpServer: (id: string) => request<{ ok: boolean; message: string }>(`/mcp-servers/${segment(id)}/test`, "POST"),
+    testMcpServer: (id: string) => request<McpServerTestResult>(`/mcp-servers/${segment(id)}/test`, "POST"),
     listSkills: (projectId?: string, signal?: AbortSignal) => request<Skill[]>(`/skills${query("projectId", projectId)}`, "GET", undefined, signal),
     updateDisabledSkills: (disabledSkills: string[]) => request<{ disabledSkills: string[] }>("/skills/disabled", "PATCH", { disabledSkills }),
     getAntigravityRuntime: (signal?: AbortSignal) =>
@@ -172,7 +172,10 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
       request<{ branch: string; path: string }>(git(id, "worktree"), "POST", { branch }),
     getGitStatus: (id: string, threadId?: string, signal?: AbortSignal) =>
       request<GitStatusSummary>(git(id, "status", threadId), "GET", undefined, signal),
-    getGitDiff: (id: string, threadId?: string, signal?: AbortSignal) => request<GitDiff>(git(id, "diff", threadId), "GET", undefined, signal),
+    getGitDiff: (id: string, threadId?: string, signal?: AbortSignal, options: { ignoreWhitespace?: boolean } = {}) => {
+      const path = git(id, "diff", threadId);
+      return request<GitDiff>(options.ignoreWhitespace ? `${path}${path.includes("?") ? "&" : "?"}ignoreWhitespace=1` : path, "GET", undefined, signal);
+    },
     /** Change counts for every project root and thread workspace, keyed by project or thread ID. */
     getDiffStats: (signal?: AbortSignal) => request<SidebarDiffStats>("/projects/diff-stats", "GET", undefined, signal),
     commit: (id: string, input: CommitRequest, threadId?: string) =>
@@ -204,8 +207,13 @@ export function createApi(fetcher: typeof fetch = globalThis.fetch) {
     listTerminals: (threadId?: string) => request<TerminalSession[]>(`/terminal/sessions${query("threadId", threadId)}`),
     createTerminal: (input: CreateTerminalSession) => request<TerminalSession>("/terminal/sessions", "POST", input),
     terminalInput: (id: string, data: string) => request<void>(`/terminal/sessions/${segment(id)}/input`, "POST", { data }),
+    /** REST fallback for `terminal.resize` when the WebSocket is not open (PTY TIOCSWINSZ). */
+    resizeTerminal: (id: string, cols: number, rows: number) =>
+      request<{ applied: boolean; cols: number; rows: number; resized: boolean }>(`/terminal/sessions/${segment(id)}/resize`, "POST", { cols, rows }),
     interruptTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}/interrupt`, "POST"),
     removeTerminal: (id: string) => request<void>(`/terminal/sessions/${segment(id)}`, "DELETE"),
+    /** Moves a draft's shell to the thread the draft became (same project, not yet owned by a thread). */
+    adoptTerminal: (id: string, threadId: string) => request<TerminalSession>(`/terminal/sessions/${segment(id)}/adopt`, "POST", { threadId }),
     listBranches: (id: string, threadId?: string) => request<GitBranches>(git(id, "branches", threadId)),
     checkoutBranch: (id: string, input: GitCheckoutRequest, threadId?: string) => request<void>(git(id, "checkout", threadId), "POST", input),
     discardGitChanges: (id: string, input: GitDiscardRequest, threadId?: string) => request<void>(git(id, "discard", threadId), "POST", input),
@@ -277,8 +285,10 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
   let selectedThread: string | null = null;
   let selectedTerminal: string | null = null;
 
+  /** Sends one frame; false when the socket is not open, so callers can fall back to REST. */
   function send(message: WsClientMessage) {
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    try { socket.send(JSON.stringify(message)); return true; } catch { return false; }
   }
 
   function reconnect() {
@@ -331,6 +341,14 @@ export function openEventStream({ onEvent, onStatus, url }: EventStreamOptions) 
       if (selectedTerminal) send({ type: "terminal.unsubscribe", sessionId: selectedTerminal });
       selectedTerminal = sessionId;
       if (sessionId) send({ type: "terminal.subscribe", sessionId });
+    },
+    /** Raw keystrokes for a PTY. Returns false when the socket is not open (use `api.terminalInput`). */
+    sendTerminalInput(sessionId: string, data: string) {
+      return send({ type: "terminal.input", sessionId, data });
+    },
+    /** New grid size for a PTY. Returns false when the socket is not open (use `api.resizeTerminal`). */
+    resizeTerminal(sessionId: string, cols: number, rows: number) {
+      return send({ type: "terminal.resize", sessionId, cols, rows });
     },
     close() {
       closed = true;

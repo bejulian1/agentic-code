@@ -1,0 +1,37 @@
+/* Left-margin message minimap (T3 style): quiet dashes, a fisheye wave on hover and a floating preview card. */
+.t3-minimap {
+  position: absolute; top: 1.5rem; left: 0.6rem; z-index: 15; padding: 0.25rem 0.35rem 0.25rem 0;
+  max-height: calc(100% - 3rem);
+}
+.t3-minimap-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; overflow: hidden; max-height: inherit; }
+.t3-minimap-row {
+  display: flex; align-items: center; width: 1.6rem; height: var(--minimap-row, 7px); padding: 0; border: 0; background: transparent; cursor: pointer;
+  border-radius: 2px;
+}
+.t3-minimap-row:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+.t3-minimap-dash {
+  display: block; height: 1.5px; border-radius: 999px; background: color-mix(in srgb, var(--faint) 55%, transparent);
+}
+.t3-minimap-row:hover .t3-minimap-dash, .t3-minimap-row:focus-visible .t3-minimap-dash { background: var(--muted); }
+.t3-minimap-row[aria-current] .t3-minimap-dash { height: 2px; background: var(--text); }
+@media (prefers-reduced-motion: no-preference) {
+  .t3-minimap-dash { transition: width 160ms cubic-bezier(0.2, 0.8, 0.2, 1), background-color 120ms ease; }
+  .t3-minimap-card { animation: t3-minimap-in 120ms ease-out; }
+}
+@keyframes t3-minimap-in { from { opacity: 0; transform: translate(-3px, -50%); } }
+
+.t3-minimap-card {
+  position: absolute; left: calc(100% + 0.5rem); transform: translateY(-50%); width: max-content; max-width: min(21rem, 42vw);
+  padding: 0.6rem 0.8rem 0.65rem; border: 1px solid var(--border); border-radius: 0.7rem; pointer-events: none;
+  background: color-mix(in srgb, var(--surface-raised, var(--surface)) 92%, var(--bg)); box-shadow: var(--elev-popover);
+}
+.t3-minimap-prompt {
+  margin: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 0.8125rem; font-weight: 600; color: var(--text);
+}
+.t3-minimap-preview {
+  display: -webkit-box; margin: 0.3rem 0 0; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; line-clamp: 3;
+  font-size: 0.78125rem; line-height: 1.35; color: var(--muted);
+}
+
+/* The chat column needs room for the margin rail. */
+@container (width < 768px) { .t3-minimap { display: none; } }

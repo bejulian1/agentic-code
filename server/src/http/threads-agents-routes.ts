@@ -31,6 +31,7 @@ export interface ThreadsAgentsContext {
 
 const threadFields = new Set(["title", "agentId", "modelId", "permissionMode", "planMode", "goalMode", "goalSummary", "reasoningEffort", "pinned", "archived", "unread", "snoozedUntil", "tags"]);
 const createFields = new Set([...threadFields, "projectId", "workspaceMode", "branch", "parentThreadId"]);
+const patchFields = new Set([...threadFields, "projectId"]);
 function threadPatch(record: Record<string, unknown>, settings: ReturnType<AppStoreLike["getSettings"]>): UpdateThread {
   const { title, modelId, permissionMode, snoozedUntil } = record;
   if (permissionMode !== undefined && permissionMode !== "ask" && permissionMode !== "auto" && permissionMode !== "full") {
@@ -77,6 +78,28 @@ function mcpBearer(req: IncomingMessage): string {
 
 export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Promise<boolean> {
   const { req, res, url, store, runner, mcpBridge, version, broadcast, sendJson, sendError } = ctx;
+  /**
+   * «Flytt til prosjekt…»: the thread and its subagent threads that move to `target`, or `[]` when it already lives
+   * there. Refuses (409) while anything runs, for subagent threads on their own, and for threads in a worktree,
+   * whose checkout belongs to the original project's repository.
+   */
+  const threadMove = (thread: Thread, target: Project): Thread[] => {
+    if (thread.projectId === target.id) return [];
+    if (target.archived) invalid("Kan ikke flytte tråden til et arkivert prosjekt.");
+    if (thread.parentThreadId) throw new AppError(409, "subagent_thread", "Undertråder følger den overordnede tråden og kan ikke flyttes alene.");
+    const all = store.listThreads();
+    const tree: Thread[] = [thread];
+    for (let index = 0; index < tree.length; index++) tree.push(...all.filter(child => child.parentThreadId === tree[index].id));
+    for (const item of tree) {
+      if (item.running || item.awaitingApproval || runner.isRunning(item.id)) {
+        throw new AppError(409, "turn_running", "Stopp den aktive turen før du flytter tråden til et annet prosjekt.");
+      }
+      if (item.worktreePath) {
+        throw new AppError(409, "worktree_thread", "Tråder i et eget arbeidstre kan ikke flyttes: arbeidstreet hører til Git-repoet i det opprinnelige prosjektet. Start en ny tråd i målprosjektet i stedet.");
+      }
+    }
+    return tree;
+  };
   const registry = ctx.agents ?? defaultAgentRegistry;
   const path = url.pathname;
   const method = req.method;
@@ -189,7 +212,21 @@ export async function handleThreadsAndAgentsRoute(ctx: ThreadsAgentsContext): Pr
       const [, rawId, action, rawApprovalId] = resource;
       const threadId = segment(rawId);
       if (!action && method === "PATCH") {
-        patchThread(threadId, threadPatch(fields(await body(), threadFields), store.getSettings()));
+        const record = fields(await body(), patchFields);
+        const patch: ThreadPatch = threadPatch(record, store.getSettings());
+        if (record.projectId !== undefined) {
+          const target = getProject(store, string(record.projectId, "prosjekt-ID"));
+          const moves = threadMove(getThread(store, threadId), target);
+          if (moves.length) {
+            // Subagent threads follow their parent so lineage never spans two projects.
+            for (const child of moves.slice(1)) {
+              const moved = store.updateThread(child.id, { projectId: target.id });
+              if (moved) broadcast({ type: "thread.updated", thread: moved });
+            }
+            patch.projectId = target.id;
+          }
+        }
+        patchThread(threadId, patch);
       } else if (!action && method === "DELETE") {
         const thread = getThread(store, threadId);
         if (runner.isRunning(threadId) || runner.isProjectLocked?.(thread.projectId)) throw new AppError(409, "turn_running", "Stopp den aktive turen før du sletter tråden.");

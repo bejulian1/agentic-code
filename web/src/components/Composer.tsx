@@ -1,14 +1,21 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import {
   ArrowUp, Bot, Check, ChevronUp, CornerDownRight, File as FileIcon, Folder, ListPlus, LoaderCircle, Lock,
-  Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Terminal, X,
+  Paperclip, Pencil, Plug, Quote, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Target, Terminal, X,
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
 import type { AgentModelOption, AgentStatus, PermissionMode, ReasoningEffort, Skill, WorkspaceEntry } from "../../../shared/protocol.ts";
 import {
-  applySuggestion, attachmentProblem, classifyAttachmentBytes, findTrigger, mentionFor, pasteAsText, rankByQuery,
-  SLASH_COMMANDS, unsupportedAttachment, type SlashCommand,
+  addCitation, applySuggestion, attachmentProblem, formatMessageWithCitations, classifyAttachmentBytes, filterFolderUploadFiles, findTrigger,
+  insertPromptMention, MAX_ATTACHMENTS, mentionFor, pasteAsText, rankByQuery, slashMenuItems,
+  unsupportedAttachment,
 } from "../lib/composer-suggest.ts";
+import { followUpLabel, SLASH_COMMANDS_V2, type SlashCommandIdV2, type SlashCommandV2 } from "../lib/follow-up.ts";
+import { activeMcpServerNames, MCP_SERVERS_CHANGED_EVENT, mcpStatus } from "../lib/mcp-status.ts";
+import { COMPOSER_CITE_EVENT, COMPOSER_SUBMIT_EVENT, composerEnterAction, followUpSend, planComposerCommand, planSubmittedCommand, type ComposerCommandPlan } from "../lib/composer-commands.ts";
+import { AttachmentMenu } from "./AttachmentMenu.tsx";
+import { QueueSteerBar } from "./QueueSteerBar.tsx";
+import { useWorkspaceProbe, WorkspaceMissingCard } from "./WorkspaceMissingCard.tsx";
 import { documentShortcutBlocked } from "../lib/shortcut-scope.ts";
 import { filterModelsGlobally, modelKey, useAppStore } from "../state/store.tsx";
 import { AgentBrandIcon } from "./BrandIcons.tsx";
@@ -333,8 +340,12 @@ interface ComposerProps {
   onAddProject: () => void;
   onOpenSetup?: () => void;
   onOpenGitPanel?: () => void;
-  /** Runs a `/` command other than /plan and /model, which the composer handles itself. */
-  onSlashCommand?: (id: SlashCommand["id"]) => void;
+  /** Runs a `/` command other than /plan, /model, /goal, /steer and /compact, which the composer handles itself. */
+  onSlashCommand?: (id: SlashCommandIdV2) => void;
+  /** «Endre prosjektmappe» on the «Arbeidsmappen mangler» card. */
+  onChangeProjectFolder?: () => void;
+  /** The «MCP · N» pill opens Settings › Verktøy og MCP. */
+  onOpenMcpSettings?: () => void;
 }
 
 /** How many project files the `@` menu shows before anything is typed. */
@@ -347,7 +358,7 @@ const EMPTY_MENTION_LIMIT = 10;
 interface PendingAttachment { key: string; file: File; uploaded?: { threadId: string; id: string } }
 
 type Suggestion =
-  | { kind: "command"; key: string; command: SlashCommand }
+  | { kind: "command"; key: string; command: SlashCommandV2 }
   | { kind: "file"; key: string; entry: WorkspaceEntry }
   | { kind: "skill"; key: string; skill: Skill };
 
@@ -371,13 +382,23 @@ function EffortBars({ effort }: { effort: ReasoningEffort }) {
   </span>;
 }
 
-export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand }: ComposerProps) {
+const MAC = typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
+
+export function Composer({
+  className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand, onChangeProjectFolder, onOpenMcpSettings,
+}: ComposerProps) {
   const {
     client, agentId, modelId, agents, settings, preferences, project, thread, draftText, setDraftText,
     planMode, permissionMode, reasoningEffort, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
     running, submitting, stopping, canStop, pendingApproval, respondingToApproval, respondToApproval, error, clearError, reportError,
-    queue, steerQueuedTurn, removeQueuedTurn,
+    queue, steerQueuedTurn, removeQueuedTurn, editQueuedTurn, setGoalMode, timeline,
   } = useAppStore();
+  const [commandHint, setCommandHint] = useState<string | null>(null);
+  // «Arbeidsmappen mangler»: re-probed on thread switch and whenever the timeline reports a new error.
+  const errorNotices = timeline.filter((item) => item.type === "notice" && item.level === "error").length;
+  const workspace = useWorkspaceProbe(client, project?.id, thread?.id, errorNotices);
+  const [continuedWithout, setContinuedWithout] = useState<string | null>(null);
+  const workspacePath = thread?.worktreePath || project?.path || "";
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
@@ -386,16 +407,24 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   // Queued attachments live per draft or thread (like the draft text), so switching threads or a failed send
   // that created a thread from a draft never drops them.
   const [attachmentsByKey, setAttachmentsByKey] = useState<Record<string, PendingAttachment[]>>({});
+  // «Siter» citations from the timeline, per draft or thread like the attachments.
+  const [citationsByKey, setCitationsByKey] = useState<Record<string, string[]>>({});
+  const [mcp, setMcp] = useState<{ projectId: string; names: string[] } | null>(null);
+  const [mcpRevision, setMcpRevision] = useState(0);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
   const suggestId = useId();
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [attachMenuOpen, setAttachMenuOpen] = useState(false);
   const [needsProject, setNeedsProject] = useState(false);
   const editor = useRef<HTMLTextAreaElement>(null);
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const attach = useRef<HTMLInputElement>(null);
+  const attachFolder = useRef<HTMLInputElement>(null);
+  const attachTrigger = useRef<HTMLButtonElement>(null);
   const pickerId = useId();
+  const attachMenuId = useId();
   const projectHintId = useId();
   const agent = agents.find((entry) => entry.id === agentId);
   const model = agent?.models.find((entry) => entry.id === modelId);
@@ -412,11 +441,21 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       const { [key]: _removed, ...rest } = all;
       return next.length ? { ...rest, [key]: next } : rest;
     });
+  const citations = citationsByKey[attachmentKey] ?? [];
+  const updateCitations = (key: string, update: (current: string[]) => string[]) =>
+    setCitationsByKey((all) => {
+      const next = update(all[key] ?? []);
+      const { [key]: _removed, ...rest } = all;
+      return next.length ? { ...rest, [key]: next } : rest;
+    });
   const ready = attachments;
+  const mcpPill = project && mcp?.projectId === project.id ? mcpStatus(mcp.names, permissionMode, planMode) : null;
   // While a turn runs, a message goes into the queue or steers the turn («Oppfølgingsatferd» under Chat).
   const followUp = running && !!thread && !pendingApproval;
   const followUpMode = settings.followUpBehavior ?? "steer";
-  const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
+  const invertKeys = enterToSend ? (MAC ? "⌘+Enter" : "Ctrl+Enter") : (MAC ? "⌘+Shift+Enter" : "Ctrl+Shift+Enter");
+  const followUpButton = followUpSend(followUpMode, false);
+  const canSend = Boolean((draftText.trim() || ready.length || citations.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
   const showProjectHint = needsProject && !project;
   const trigger$ = findTrigger(draftText, caret);
   const triggerOpen = trigger$ && trigger$.start !== dismissed ? trigger$ : null;
@@ -434,30 +473,63 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     return () => { clearTimeout(timer); controller.abort(); };
   }, [client, project?.id, thread?.id, triggerOpen?.char, triggerOpen?.query]);
 
+  // «Vis ferdigheter i /-menyen»: the `/` menu lists matching skills after the commands.
+  const showSkillsInSlash = settings.showSkillsInSlashMenu !== false;
+  const wantsSkills = triggerOpen?.char === "$" || (triggerOpen?.char === "/" && showSkillsInSlash);
   useEffect(() => {
-    if (triggerOpen?.char !== "$" || !project || skills?.projectId === project.id) return;
+    if (!wantsSkills || !project || skills?.projectId === project.id) return;
     const controller = new AbortController();
     void client.listSkills(project.id, controller.signal).then((list) => setSkills({ projectId: project.id, list: list.filter((skill) => skill.enabled) }))
       .catch(() => setSkills({ projectId: project.id, list: [] }));
     return () => controller.abort();
-  }, [client, project?.id, triggerOpen?.char, skills?.projectId]);
+  }, [client, project?.id, wantsSkills, skills?.projectId]);
 
   const suggestions = useMemo<Suggestion[]>(() => {
     if (!triggerOpen) return [];
-    if (triggerOpen.char === "/") return rankByQuery(SLASH_COMMANDS.filter((command) => !command.thread || thread), triggerOpen.query, (command) => command.id, 12)
-      .map((command) => ({ kind: "command", key: command.id, command }));
+    if (triggerOpen.char === "/") return slashMenuItems(SLASH_COMMANDS_V2.filter((command) => (!command.thread || thread) && (!command.running || running)),
+      skills?.list ?? [], triggerOpen.query, { commandText: (command) => command.id, skillText: (skill) => skill.name, showSkills: showSkillsInSlash })
+      .map((entry): Suggestion => entry.kind === "command"
+        ? { kind: "command", key: entry.item.id, command: entry.item }
+        : { kind: "skill", key: `skill:${entry.item.id}`, skill: entry.item });
     if (triggerOpen.char === "$") return rankByQuery(skills?.list ?? [], triggerOpen.query, (skill) => skill.name)
       .map((skill) => ({ kind: "skill", key: skill.id, skill }));
     if (fileResults?.query !== triggerOpen.query) return [];
     return fileResults.entries.slice(0, triggerOpen.query.trim() ? 8 : EMPTY_MENTION_LIMIT)
       .map((entry) => ({ kind: "file", key: entry.relativePath, entry }));
-  }, [triggerOpen?.char, triggerOpen?.query, thread, skills, fileResults]);
+  }, [triggerOpen?.char, triggerOpen?.query, thread, running, skills, fileResults, showSkillsInSlash]);
   const suggestOpen = !!triggerOpen && !pendingApproval && !!project;
 
   useEffect(() => { setActiveSuggestion(0); }, [triggerOpen?.char, triggerOpen?.query]);
   useEffect(() => { setAttachmentError(null); }, [attachmentKey]);
 
   useEffect(() => { if (project) setNeedsProject(false); }, [project?.id]);
+
+  // «MCP · N»: enabled custom servers for this project, refreshed after changes in Verktøy og MCP.
+  useEffect(() => {
+    const refresh = () => setMcpRevision((value) => value + 1);
+    window.addEventListener(MCP_SERVERS_CHANGED_EVENT, refresh);
+    return () => window.removeEventListener(MCP_SERVERS_CHANGED_EVENT, refresh);
+  }, []);
+  useEffect(() => {
+    if (!project) return;
+    const controller = new AbortController();
+    void client.listMcpServers(project.id, controller.signal)
+      .then((servers) => setMcp({ projectId: project.id, names: activeMcpServerNames(servers, project.id) }))
+      .catch(() => { if (!controller.signal.aborted) setMcp(null); });
+    return () => controller.abort();
+  }, [client, project?.id, mcpRevision]);
+
+  // «Siter» in the timeline: add the selected text as a citation to the current draft and focus the field.
+  const citeRef = useRef<(text: string) => void>(() => {});
+  citeRef.current = (text) => {
+    updateCitations(attachmentKey, (current) => addCitation(current, text));
+    editor.current?.focus({ preventScroll: true });
+  };
+  useEffect(() => {
+    const onCite = (event: Event) => citeRef.current((event as CustomEvent<{ text?: string }>).detail?.text ?? "");
+    window.addEventListener(COMPOSER_CITE_EVENT, onCite);
+    return () => window.removeEventListener(COMPOSER_CITE_EVENT, onCite);
+  }, []);
 
   useLayoutEffect(() => {
     const node = editor.current;
@@ -481,11 +553,29 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }, [pickerId, pickerOpen]);
 
   useEffect(() => {
+    if (!attachMenuOpen) return;
+    function outside(event: PointerEvent) {
+      const target = event.target as Node | null;
+      if (!document.getElementById(attachMenuId)?.contains(target) && !attachTrigger.current?.contains(target)) setAttachMenuOpen(false);
+    }
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [attachMenuId, attachMenuOpen]);
+
+  useEffect(() => {
+    const node = attachFolder.current;
+    if (!node) return;
+    node.setAttribute("webkitdirectory", "");
+    node.setAttribute("directory", "");
+  }, []);
+
+  useEffect(() => {
     if (locked && pickerOpen) {
       setPickerOpen(false);
       editor.current?.focus({ preventScroll: true });
     }
-  }, [locked, pickerOpen]);
+    if (locked && attachMenuOpen) setAttachMenuOpen(false);
+  }, [locked, pickerOpen, attachMenuOpen]);
 
   useEffect(() => {
     if (!canStop || stopping || pendingApproval) return;
@@ -506,25 +596,93 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
     void chooseModel(nextAgent, nextModel).catch(reportError);
   }
 
-  function submit() {
+  /** Runs a planned `/command`. Returns false when the draft should be sent as an ordinary message instead. */
+  function runCommand(plan: ComposerCommandPlan) {
+    setCommandHint(null);
+    switch (plan.kind) {
+      case "goal-set":
+        if (thread) {
+          void setGoalMode(thread.id, true, plan.goal).then(() => {
+            if (plan.send) return send(undefined, false, undefined, plan.goal);
+            setDraftText("");
+          }).catch(reportError);
+        } else {
+          void send(undefined, false, undefined, plan.goal).then((id) => id ? setGoalMode(id, true, plan.goal) : undefined).catch(reportError);
+        }
+        return;
+      case "goal-clear":
+        if (thread) void setGoalMode(thread.id, false, null).then(() => setDraftText("")).catch(reportError);
+        return;
+      case "goal-missing":
+        setCommandHint("Skriv målet etter /goal, for eksempel «/goal Få alle testene grønne». /goal alene fjerner et aktivt mål.");
+        return;
+      case "steer":
+        void send(undefined, false, plan.delivery === "steer" ? "steer" : undefined, plan.text).catch(reportError);
+        return;
+      case "steer-missing":
+        setCommandHint("Skriv meldingen etter /steer, for eksempel «/steer Hopp over testene foreløpig».");
+        return;
+      case "compact":
+        void send(undefined, false, plan.delivery === "queue" ? "queue" : undefined, plan.text).catch(reportError);
+        return;
+      case "clear":
+        setDraftText("");
+        onSlashCommand?.("clear");
+        return;
+      case "local":
+        setDraftText("");
+        if (plan.id === "plan") void changeTurnOptions({ planMode: !planMode }).catch(reportError);
+        else if (!locked) setPickerOpen(true);
+        return;
+      case "app":
+        setDraftText("");
+        onSlashCommand?.(plan.id);
+        return;
+    }
+  }
+
+  // «Styr/kø motsatt» rebound to a chord other than ⌘/Ctrl+Enter arrives from the app shortcut handler; it goes
+  // through submit() like the keyboard path so attachments, `/commands` and the approval lock still apply.
+  const submitRef = useRef<(invert: boolean) => void>(() => {});
+  submitRef.current = (invert) => { if (!pendingApproval) submit(invert && followUp); };
+  useEffect(() => {
+    const onSubmit = (event: Event) => submitRef.current(!!(event as CustomEvent<{ invert?: boolean }>).detail?.invert);
+    window.addEventListener(COMPOSER_SUBMIT_EVENT, onSubmit);
+    return () => window.removeEventListener(COMPOSER_SUBMIT_EVENT, onSubmit);
+  }, []);
+
+  function submit(invert = false) {
     editor.current?.focus({ preventScroll: true });
     if (!project) { setNeedsProject(true); return; }
+    // `/plan`, `/model`, `/diff` … also run with attachments queued; commands that send their own text do not.
+    const plan = planSubmittedCommand(draftText, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode }, ready.length > 0);
+    if (plan && !submitting) { runCommand(plan); return; }
     if (!canSend) return;
+    // While the agent works the message steers the turn or waits in the queue («Oppfølging»; the modifier flips it).
+    const delivery = followUp ? followUpSend(followUpMode, invert).delivery : undefined;
     const queued = ready;
-    if (!queued.length) { void send().catch(reportError); return; }
+    // Citations go first as Markdown blockquotes; the user's own text follows after an empty line.
+    const quoted = citations;
+    const text = quoted.length ? formatMessageWithCitations(quoted, draftText) : undefined;
+    if (!queued.length && !quoted.length) { void send(undefined, false, delivery).catch(reportError); return; }
     const origin = attachmentKey;
     const keys = new Set(queued.map((entry) => entry.key));
     let target = origin;
     let started = false;
     void send(async (threadId) => {
-      // A draft that just became a thread hands its attachments to that thread, so a failure keeps them there.
+      // A draft that just became a thread hands its attachments and citations to that thread, so a failure keeps them there.
       const destination = `thread/${threadId}`;
       if (destination !== origin) {
         const moving = queued;
-        setAttachmentsByKey((all) => {
+        if (moving.length) setAttachmentsByKey((all) => {
           const { [origin]: left = [], ...rest } = all;
           const stay = left.filter((entry) => !keys.has(entry.key));
           return { ...rest, ...(stay.length && { [origin]: stay }), [destination]: [...(all[destination] ?? []), ...moving] };
+        });
+        if (quoted.length) setCitationsByKey((all) => {
+          const { [origin]: left = [], ...rest } = all;
+          const stay = left.filter((citation) => !quoted.includes(citation));
+          return { ...rest, ...(stay.length && { [origin]: stay }), [destination]: quoted.reduce(addCitation, all[destination] ?? []) };
         });
         target = destination;
       }
@@ -540,8 +698,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
       started = true;
       return ids;
-    }, true).then(() => {
+    }, queued.length > 0, delivery, text).then((id) => {
       if (started) updateAttachments(target, (current) => current.filter((entry) => !keys.has(entry.key)));
+      // Sent: the citations are part of the message now. A failed send keeps them, like attachments.
+      if (id && quoted.length) updateCitations(target, (current) => current.filter((citation) => !quoted.includes(citation)));
     }, reportError);
   }
 
@@ -550,10 +710,13 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
    * thread yet). Empty, oversized and unsupported files and files beyond the limit are refused with a message that
    * names the file.
    */
-  async function attachFiles(files: FileList | File[] | null) {
-    if (!files?.length) return;
+  async function attachFiles(files: FileList | File[] | null, extraNotice?: string | null) {
+    const list = files ? [...files] : [];
+    if (!list.length) {
+      if (extraNotice) setAttachmentError(extraNotice);
+      return;
+    }
     const key = attachmentKey;
-    const list = [...files];
     editor.current?.focus({ preventScroll: true });
     let count = attachments.length;
     const accepted: PendingAttachment[] = [];
@@ -567,7 +730,22 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       count++;
     }
     if (accepted.length) updateAttachments(key, (current) => [...current, ...accepted]);
+    if (extraNotice) problems.push(extraNotice);
     setAttachmentError(problems.length ? problems.join(" ") : null);
+  }
+
+  async function attachFolderFiles(files: FileList | File[] | null) {
+    if (!files?.length) return;
+    const selection = filterFolderUploadFiles([...files], MAX_ATTACHMENTS - attachments.length);
+    await attachFiles(selection.files, selection.notice);
+  }
+
+  function insertWorkspaceMention(relativePath: string, kind: "file" | "dir") {
+    const next = insertPromptMention(draftText, caret, relativePath, kind);
+    setAttachMenuOpen(false);
+    setDraftText(next.text);
+    setDismissed(null);
+    placeCaret(next.caret);
   }
 
   function placeCaret(position: number) {
@@ -583,23 +761,31 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   function chooseSuggestion(suggestion: Suggestion) {
     if (!triggerOpen) return;
     if (suggestion.kind === "command") {
+      const command = suggestion.command;
+      // `/goal` and `/steer` take text: complete the command and let the user type it.
+      if (command.argument) {
+        const next = applySuggestion(draftText, triggerOpen, command.label);
+        setDraftText(next.text);
+        placeCaret(next.caret);
+        return;
+      }
       const next = applySuggestion(draftText, triggerOpen, "");
       setDraftText(next.text.trimStart());
       placeCaret(0);
-      const id = suggestion.command.id;
-      if (id === "plan") void changeTurnOptions({ planMode: !planMode }).catch(reportError);
-      else if (id === "model") { if (!locked) setPickerOpen(true); }
-      else onSlashCommand?.(id);
+      const plan = planComposerCommand(command.label, { hasThread: !!thread, running: followUp, goalMode: !!thread?.goalMode });
+      if (plan) runCommand(plan);
       return;
     }
-    const insert = suggestion.kind === "file" ? mentionFor(suggestion.entry.relativePath) : `$${suggestion.skill.name}`;
+    const insert = suggestion.kind === "file"
+      ? mentionFor(suggestion.entry.kind === "dir" ? `${suggestion.entry.relativePath}/` : suggestion.entry.relativePath)
+      : `$${suggestion.skill.name}`;
     const next = applySuggestion(draftText, triggerOpen, insert);
     setDraftText(next.text);
     placeCaret(next.caret);
   }
 
   function handleEditorKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
-    // A workspace shortcut (for example «Styr/kø motsatt») already handled this key.
+    // A workspace shortcut already handled this key («Styr/kø motsatt» on Enter is left to this handler).
     if (event.defaultPrevented) return;
     if (suggestOpen && !event.nativeEvent.isComposing) {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDismissed(triggerOpen.start); return; }
@@ -614,15 +800,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
         return;
       }
     }
-    if (event.nativeEvent.isComposing || event.shiftKey || event.altKey) return;
-    const modifier = event.metaKey || event.ctrlKey;
-    // Ctrl/⌘+Enter always sends. Plain Enter sends only when «Enter sender melding» is on.
-    if (event.key === "Enter" && modifier && !pendingApproval) {
+    if (event.nativeEvent.isComposing || event.altKey) return;
+    // The composer owns every send (also the inverted follow-up, ⌘/Ctrl+Enter), so attachments, `/commands`,
+    // «Enter sender melding» and the approval lock apply the same way. The modifier flips «Styr nå» ↔ «Legg i kø».
+    const action = composerEnterAction(event, { enterToSend, mac: MAC, followUp, pendingApproval: !!pendingApproval });
+    if (action) {
       event.preventDefault();
-      if (!event.repeat) submit();
+      if (!event.repeat) submit(action.invert);
       return;
     }
-    if (modifier) return;
+    if (event.shiftKey || event.metaKey || event.ctrlKey) return;
     if (pendingApproval) {
       if (draftText.trim() || (event.key !== "Enter" && event.key !== "Escape")) return;
       event.preventDefault();
@@ -631,9 +818,6 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       }
       return;
     }
-    if (event.key !== "Enter" || !enterToSend) return;
-    event.preventDefault();
-    if (!event.repeat) submit();
   }
 
   const modelLabel = model?.name ?? modelId ?? agent?.name ?? "Velg modell";
@@ -683,16 +867,27 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             : triggerOpen.char === "$" ? skills ? "Ingen ferdigheter passer." : "Henter ferdigheter …" : "Ingen kommandoer passer."}
         </p>}
       </div>}
-      {thread && queue.length > 0 && <ul className="t3-queue" aria-label="Meldinger i kø">
-        {queue.map((item) => <li key={item.id} className="t3-queue-item">
-          {item.mode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
-          <span className="t3-queue-text" title={item.text}>{item.text}</span>
-          {item.mode !== "steer" && running && <button type="button" className="t3-queue-action"
-            onClick={() => { void steerQueuedTurn(thread.id, item.id).catch(reportError); }}>Styr nå</button>}
-          <button type="button" className="t3-queue-action" aria-label="Fjern fra køen"
-            onClick={() => { void removeQueuedTurn(thread.id, item.id).catch(reportError); }}><X size={12} aria-hidden="true" /></button>
-        </li>)}
-      </ul>}
+      {project && workspace.missing && continuedWithout !== workspacePath && <WorkspaceMissingCard path={workspacePath} checking={workspace.checking}
+        onChangeFolder={onChangeProjectFolder} onRecheck={workspace.recheck} onContinue={() => setContinuedWithout(workspacePath)} />}
+      {commandHint && <div role="status" className="t3-command-hint">
+        <p className="min-w-0 flex-1">{commandHint}</p>
+        <button type="button" onClick={() => setCommandHint(null)} className="rounded text-muted hover:text-foreground" aria-label="Lukk hintet">
+          <X size={14} aria-hidden="true" /></button>
+      </div>}
+      {thread?.goalMode && <div className="t3-goal-bar" role="status">
+        <Target size={14} aria-hidden="true" />
+        <span className="t3-goal-label">Jobber mot mål</span>
+        <span className="t3-goal-text" title={thread.goalSummary ?? undefined}>{thread.goalSummary || "Målet er satt"}</span>
+        <button type="button" className="t3-goal-remove" onClick={() => { void setGoalMode(thread.id, false, null).catch(reportError); }}>Fjern</button>
+      </div>}
+      {thread && <QueueSteerBar items={queue} running={running} invertHint={invertKeys}
+        onSteer={(id) => steerQueuedTurn(thread.id, id)} onRemove={(id) => removeQueuedTurn(thread.id, id)}
+        onEdit={(id, text) => editQueuedTurn(thread.id, id, text)}
+        onEditOrphaned={(text) => {
+          // The message went out before the edit was saved: keep the edited text in the composer instead of losing it.
+          setDraftText(draftText.trim() ? `${draftText.replace(/\s+$/, "")}\n\n${text}` : text);
+          setCommandHint("Meldingen ble sendt før endringen ble lagret. Den redigerte teksten ligger nå i utkastet.");
+        }} />}
       <form className={`flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)] ${dragging ? "t3-drop-target" : ""}`}
         onSubmit={(event) => { event.preventDefault(); submit(); }}
         onDragOver={(event) => { if (event.dataTransfer.types.includes("Files") && !locked) { event.preventDefault(); setDragging(true); } }}
@@ -703,7 +898,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
           event.preventDefault();
           void attachFiles(event.dataTransfer.files);
         }}>
-        {attachments.length > 0 && <ul className="t3-attachments px-3 pt-2.5" aria-label="Vedlegg">
+        {citations.length > 0 && <ul className="t3-citations px-3 pt-2.5" aria-label="Sitater">
+          {citations.map((citation) => <li key={citation} className="t3-citation" title={citation}>
+            <Quote size={13} aria-hidden="true" className="t3-citation-icon" />
+            <p className="t3-citation-text">{citation}</p>
+            <button type="button" aria-label="Fjern sitat"
+              onClick={() => updateCitations(attachmentKey, (current) => current.filter((item) => item !== citation))}>
+              <X size={12} aria-hidden="true" /></button>
+          </li>)}
+        </ul>}
+        {attachments.length > 0 && <ul className={`t3-attachments px-3 ${citations.length ? "pt-1" : "pt-2.5"}`} aria-label="Vedlegg">
           {attachments.map((entry) => <li key={entry.key} className="t3-attachment-chip"
             title={`${entry.file.name} · ${formatBytes(entry.file.size)}`}>
             <Paperclip size={12} aria-hidden="true" className="shrink-0" />
@@ -736,10 +940,31 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
         <div className="flex min-w-0 items-center gap-1 px-2.5 pb-2.5">
           <input ref={attach} type="file" multiple hidden tabIndex={-1}
             onChange={(event) => { const picked = event.target.files ? [...event.target.files] : []; event.target.value = ""; void attachFiles(picked); }} />
-          <button type="button" className={toolButton} title="Legg ved filer (eller lim inn / slipp dem her)" aria-label="Legg ved filer"
-            disabled={locked} onClick={() => attach.current?.click()}>
-            <Paperclip size={16} aria-hidden="true" />
-          </button>
+          <input ref={attachFolder} type="file" multiple hidden tabIndex={-1}
+            onChange={(event) => { const picked = event.target.files ? [...event.target.files] : []; event.target.value = ""; void attachFolderFiles(picked); }} />
+          <span className="relative inline-flex">
+            {attachMenuOpen && <AttachmentMenu
+              id={attachMenuId}
+              client={client}
+              project={project}
+              threadId={thread?.id}
+              onPickDiskFiles={() => { setAttachMenuOpen(false); attach.current?.click(); }}
+              onPickDiskFolder={() => { setAttachMenuOpen(false); attachFolder.current?.click(); }}
+              onSelectWorkspaceEntry={insertWorkspaceMention}
+              onAddProject={() => { setAttachMenuOpen(false); onAddProject(); }}
+              onClose={() => { setAttachMenuOpen(false); attachTrigger.current?.focus(); }}
+            />}
+            <button ref={attachTrigger} type="button" className={toolButton}
+              aria-haspopup="dialog" aria-expanded={attachMenuOpen} aria-controls={attachMenuOpen ? attachMenuId : undefined}
+              title="Legg ved filer eller mapper (eller lim inn / slipp dem her)" aria-label="Legg ved filer eller mapper"
+              disabled={locked} onClick={() => { setPickerOpen(false); setAttachMenuOpen((open) => !open); }}>
+              <Paperclip size={16} aria-hidden="true" />
+            </button>
+          </span>
+          {mcpPill && <button type="button" className={`${stripButton} t3-mcp-pill`} data-paused={mcpPill.paused || undefined}
+            title={mcpPill.title} aria-label={mcpPill.title} onClick={onOpenMcpSettings}>
+            <Plug size={12} aria-hidden="true" />{mcpPill.label}
+          </button>}
           <div className="ml-auto flex min-w-0 items-center gap-1">
             {!enterToSend && <span id={sendHintId} className="hidden shrink-0 text-[0.6875rem] text-faint @md:inline" title="Endres under Innstillinger › Chat">
               <kbd className="font-sans">Ctrl/⌘+Enter</kbd> sender
@@ -756,11 +981,12 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             </button>
             <AccessControl command="permissions" permissionMode={permissionMode} planMode={planMode} disabled={locked} onChange={changeAccess} />
             {running && followUp && canSend && (
-              <button type="submit" title={followUpMode === "steer" ? `Styr turen (${sendKeys})` : `Legg i kø (${sendKeys})`}
-                aria-label={followUpMode === "steer" ? "Styr den kjørende turen" : "Legg meldingen i kø"}
-                className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[0.75rem] font-medium hover:bg-hover">
-                {followUpMode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
-                {followUpMode === "steer" ? "Styr" : "Kø"}
+              <button type="submit" data-delivery={followUpButton.delivery}
+                title={`${followUpLabel(followUpButton.delivery).long} (${sendKeys}). ${invertKeys}: ${followUpSend(followUpMode, true).label.toLocaleLowerCase("nb")} i stedet.`}
+                aria-label={followUpButton.delivery === "steer" ? "Styr nå – send inn i turen som pågår" : "Legg meldingen i kø"}
+                className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[0.75rem] font-medium hover:bg-hover data-[delivery=steer]:border-accent/40 data-[delivery=steer]:text-accent-fg">
+                {followUpButton.delivery === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
+                {followUpButton.label}
               </button>
             )}
             {running ? (

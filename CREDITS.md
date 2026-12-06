@@ -6,7 +6,7 @@
 
 ## AI-assisted development
 
-Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Commits that a model helped write carry a matching `Co-authored-by` trailer in the development history. The public repository is published as clean import commits without test suites.
+Agentic Code was built with AI coding agents working under the author's direction. Each model's contribution is listed below as it happened. Most commits that a model helped write carry a matching `Co-authored-by` trailer in the development history, but not all of them: some coordinated multi-model waves were merged or committed without one, so the tables below are the complete record. The public repository is published as clean import commits without test suites.
 
 ### 0.1.0: first public release
 
@@ -54,13 +54,25 @@ Agentic Code was built with AI coding agents working under the author's directio
 | **Claude Fable 5.2** (Anthropic) | The high-effort audit of the workspace surfaces that found the script-running HTML previews, Enter and Escape leaking from the right panel and terminal to approvals and *Stopp*, double-click deletes, panel state leaking between threads, the dropped terminal tab, the diff parser gaps and the stale async responses. The Playwright visual QA of 15 screenshots in dark and light themes that found the low-contrast monochrome marks, the overflowing tab strip, the sidebar hover actions over thread titles, the clipped HTML preview toolbar at 430 px and the dark *Lyst* and *Papir* previews. |
 | **Gemini 4 Neon** (Google) | Planning and coordination of the parity waves, merging the stacked branches and verification between waves. |
 
+### Interactive terminal, steer and queue, in-app merge, file editing and Settings V2
+
+This milestone spans pull requests #1 to #6 and the three Gauntlet review rounds.
+
+| Model | Contribution |
+|---|---|
+| **GPT 6.2 Astra** (OpenAI Codex) | Hardening of PR #1 and PR #2. The PR #4 backend engine (terminal sessions, workspace write APIs, Settings V2 persistence and provider instances) and its hardening, and the hardening of PR #5. |
+| **GPT 6.2 Sol** (OpenAI Codex) | PR #1: the Antigravity setup and the backend platform. PR #2: the cross-harness orchestrator and the settings foundation. |
+| **Claude Opus 5.5** (Anthropic) | PR #3: the T3-style workspace. All nine Settings V2 modules. The PR #5 integration. PR #6: the xterm.js view and bottom drawer, the Steer/Queue bar, the PR detail pane with CI checks and in-app merge, the editable file explorer, the fisheye minimap, the T3 sidebar and the Electron polish. Gauntlet rounds 2 and 3: the composer owning every send, no silent loss of unsaved edits (also across remounts), one shared terminal coordinator with an ordered, chunked input queue, the terminal crash fix, native unsaved-edits confirm and single-instance lock in Electron, `antigravity://` editor links, Google credential isolation, the calm draft hero, the searchable project popover and the keyboard project picker, the live diff, slash-menu, sidebar-sort, worktree and merge-credit settings, honest *Forhåndsvisning* badges, the regression tests and this documentation. |
+| **Claude Fable 5.2** (Anthropic) | Independent security and correctness audits of PR #1 to PR #6, and the Gauntlet round 3 gap audit that found the large-paste WebSocket close, the editor baseline lost on a second remount, the Electron unload and Ctrl+W lifecycle, the dead *Åpne i Antigravity* link and the isolation gaps. |
+| **Gemini 4 Neon** (Google) | Architecture, coordination of the models across the pull requests, Playwright visual QA (which caught the terminal crash live in Chromium) and verification between rounds. |
+
 ## Upstream
 
 - The Git host parser is adapted from [Agentic Desktop](https://github.com/bejulian1/agentic-desktop), the author's MIT-licensed desktop app.
 - Agent marks come from [@lobehub/icons](https://github.com/lobehub/lobe-icons) (MIT, © LobeHub) and the official Augment Code favicon. Git host marks come from [Simple Icons](https://simpleicons.org) (CC0-1.0) and the official [Forgejo logo](https://codeberg.org/forgejo/meta/src/branch/readme/branding) (CC BY-SA 4.0). All are bundled locally in `web/src/components/brand-marks.ts`. The app makes no CDN requests for them.
 - Maths is rendered with [KaTeX](https://katex.org) (MIT, © Khan Academy and contributors). Its stylesheet and fonts are bundled locally, so rendering makes no CDN requests. The Amp mark also comes from @lobehub/icons.
 - Diagrams are drawn with [Mermaid](https://mermaid.js.org) (MIT), bundled locally and loaded on first use. File-type icons are drawn locally in `web/src/components/FileTypeIcon.tsx`, with colours inspired by [Catppuccin](https://catppuccin.com) and [Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme). No icon files are copied from them.
-- Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
+- Built with [React](https://react.dev), [Vite](https://vite.dev), [Tailwind CSS](https://tailwindcss.com), [Lucide](https://lucide.dev) (also the project icons, ISC), [xterm.js](https://xtermjs.org) (MIT), [ws](https://github.com/websockets/ws) and the [Agent Client Protocol](https://agentclientprotocol.com).
 
 Agent and Git host names and logos are trademarks of their respective owners. They are used only to identify compatible tools.
 
@@ -70,9 +82,9 @@ All marks below are sourced from [SVGL](https://svgl.app/) and bundled locally i
 
 - [Google Antigravity](https://svgl.app/library/antigravity.svg)
 - [Visual Studio Code](https://svgl.app/library/vscode.svg)
-- [Zed](https://svgl.app/?search=zed)
-- [Neovim](https://svgl.app/?search=neovim)
-- [Model Context Protocol](https://svgl.app/?search=model%20context%20protocol)
+- [Zed](https://svgl.app/library/zed-logo.svg)
+- [Neovim](https://svgl.app/library/neovim.svg)
+- [Model Context Protocol](https://svgl.app/library/model-context-protocol-light.svg)
 - [TypeScript](https://svgl.app/library/typescript.svg)
 - [Vite](https://svgl.app/library/vite.svg)
 - [Python](https://svgl.app/library/python.svg)

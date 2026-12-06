@@ -258,13 +258,13 @@ const ADVANCED_GROUP_STYLE = {
   borderTop: "1px solid var(--t3-line)",
 } as const;
 
-function SelectRow<T extends string>({ label, detail, value, options, disabled, onChange }: {
+function SelectRow<T extends string>({ label, detail, value, options, disabled, onChange, preview }: {
   label: string; detail: ReactNode; value: T; options: readonly (readonly [T, string])[];
-  disabled: boolean; onChange: (value: T) => void;
+  disabled: boolean; onChange: (value: T) => void; preview?: boolean;
 }) {
   const id = useId();
   return (
-    <SettingRow label={label} detail={detail} htmlFor={`${id}-select`} id={`${id}-detail`}>
+    <SettingRow label={label} detail={detail} htmlFor={`${id}-select`} id={`${id}-detail`} preview={preview}>
       <select id={`${id}-select`} className={selectClass} style={SELECT_WIDTH} value={value} disabled={disabled}
         aria-describedby={`${id}-detail`} onChange={event => onChange(event.target.value as T)}>
         {options.map(([key, text]) => <option key={key} value={key}>{text}</option>)}
@@ -296,7 +296,7 @@ export function ChatSettingsV2({ settings, busy, save, platform: platformOverrid
     <div className="t3-settings-stack" data-settings-module="chat-v2">
       <SettingsCard title={CHAT_SECTION_TITLES.composer}>
         <SwitchRow label={CHAT_LABELS.richTextComposer} detail={chatHelp.richTextComposer} checked={prefs.richTextComposer}
-          disabled={busy} onChange={richTextComposer => void save({ richTextComposer })} />
+          disabled={busy} preview onChange={richTextComposer => void save({ richTextComposer })} />
         <SelectRow label={CHAT_LABELS.sendShortcut} detail={chatHelp.sendShortcut} disabled={busy}
           value={sendShortcutFor(prefs.enterToSend)} options={sendShortcutOptions(platform)}
           onChange={shortcut => void save({ enterToSend: enterToSendFor(shortcut) })} />
@@ -348,7 +348,7 @@ export function ChatSettingsV2({ settings, busy, save, platform: platformOverrid
       </SettingsCard>
 
       <SettingsCard title={CHAT_SECTION_TITLES.screenReader}>
-        <SelectRow label={CHAT_LABELS.screenReaderAnnouncements} detail={chatHelp.screenReaderAnnouncements} disabled={busy}
+        <SelectRow label={CHAT_LABELS.screenReaderAnnouncements} detail={chatHelp.screenReaderAnnouncements} disabled={busy} preview
           value={prefs.screenReaderAnnouncements} options={SCREEN_READER_OPTIONS}
           onChange={screenReaderAnnouncements => void save({ screenReaderAnnouncements })} />
         <SwitchRow label={CHAT_LABELS.screenReaderWindowTitle} detail={chatHelp.screenReaderWindowTitle}

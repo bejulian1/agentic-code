@@ -4,6 +4,7 @@
  * `thread/<id>` for saved threads and `draft/<projectId>` for drafts.
  */
 import { useCallback, useState } from "react";
+import { moveFileDrafts } from "../lib/dirty-files.ts";
 
 export type SurfaceKind = "workspace" | "diff" | "files" | "file" | "terminal" | "thread" | "reviews";
 
@@ -14,6 +15,23 @@ export interface Surface {
   /** File path, child thread ID or terminal scope. */
   resource?: string;
   title?: string;
+  /** File tabs: the 1-based line to reveal and mark (from a `file.ts:42` link), and the end of a range. */
+  line?: number;
+  endLine?: number;
+  /** Bumped on every request to reveal a line, so clicking the same link twice scrolls again. */
+  reveal?: number;
+}
+
+/** A positive whole line number, or undefined. */
+function lineNumber(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 && value < 10_000_000 ? value : undefined;
+}
+
+/** The line fields of an open request, normalised (`endLine` only with a `line` and never before it). */
+function lineTarget(input: { line?: unknown; endLine?: unknown }): { line?: number; endLine?: number } {
+  const line = lineNumber(input.line);
+  const end = line ? lineNumber(input.endLine) : undefined;
+  return line ? { line, ...(end && end > line && { endLine: end }) } : {};
 }
 
 export interface PanelState {
@@ -52,16 +70,21 @@ export function clampPanelWidth(width: number, available = Number.POSITIVE_INFIN
 }
 
 /** Opens a surface, or focuses the tab that already shows the same resource. New tabs land after the active one. */
-export function openSurface(state: PanelState, input: { kind: SurfaceKind; resource?: string; title?: string }): PanelState {
+export function openSurface(state: PanelState, input: { kind: SurfaceKind; resource?: string; title?: string; line?: number; endLine?: number }): PanelState {
   const id = surfaceId(input.kind, input.resource);
   const existing = state.surfaces.find((surface) => surface.id === id);
+  const target: { line?: number; endLine?: number } = input.kind === "file" ? lineTarget(input) : {};
   if (existing) {
-    const surfaces = input.title && input.title !== existing.title
-      ? state.surfaces.map((surface) => surface.id === id ? { ...surface, title: input.title } : surface) : state.surfaces;
+    const retitle = !!input.title && input.title !== existing.title;
+    const relocate = "line" in target;
+    const surfaces = retitle || relocate ? state.surfaces.map((surface) => surface.id !== id ? surface : {
+      ...surface, ...(retitle && { title: input.title }),
+      ...(relocate && { line: target.line, endLine: target.endLine, reveal: (surface.reveal ?? 0) + 1 }),
+    }) : state.surfaces;
     return { ...state, open: true, surfaces, activeId: id };
   }
   const surface: Surface = { id, kind: input.kind, ...(input.resource && !SINGLETONS.has(input.kind) && { resource: input.resource }),
-    ...(input.title && { title: input.title }) };
+    ...(input.title && { title: input.title }), ...target, ...("line" in target && { reveal: 1 }) };
   const at = state.surfaces.findIndex(({ id: entry }) => entry === state.activeId);
   const surfaces = [...state.surfaces];
   surfaces.splice(at < 0 ? surfaces.length : at + 1, 0, surface);
@@ -104,7 +127,7 @@ export function sanitizePanel(value: unknown): PanelState {
   const surfaces: Surface[] = [];
   for (const entry of Array.isArray(raw.surfaces) ? raw.surfaces : []) {
     if (!entry || typeof entry !== "object") continue;
-    const { kind, resource, title } = entry as Record<string, unknown>;
+    const { kind, resource, title, line, endLine } = entry as Record<string, unknown>;
     if (typeof kind !== "string" || !SURFACE_KINDS.includes(kind as SurfaceKind)) continue;
     const typed = kind as SurfaceKind;
     const res = typeof resource === "string" && resource.length <= 4096 ? resource : undefined;
@@ -113,7 +136,8 @@ export function sanitizePanel(value: unknown): PanelState {
     if (seen.has(id)) continue;
     seen.add(id);
     surfaces.push({ id, kind: typed, ...(res && !SINGLETONS.has(typed) && { resource: res }),
-      ...(typeof title === "string" && title.length <= 200 && { title }) });
+      ...(typeof title === "string" && title.length <= 200 && { title }),
+      ...(typed === "file" && lineTarget({ line, endLine })) });
     if (surfaces.length >= MAX_SURFACES) break;
   }
   const activeId = typeof raw.activeId === "string" && seen.has(raw.activeId) ? raw.activeId : surfaces[0]?.id ?? null;
@@ -165,6 +189,7 @@ export type PanelController = ReturnType<typeof useRightPanel>;
 export function loadPanel(key: string, adopt?: string | null): PanelState {
   if (adopt && adopt !== key && !hasPanel(key)) {
     const inherited = readPanel(adopt);
+    moveFileDrafts(adopt, key);
     writePanel(key, inherited);
     return inherited;
   }

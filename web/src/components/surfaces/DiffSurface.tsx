@@ -9,6 +9,7 @@ import { highlight, normalizeLanguage } from "../../lib/highlight.ts";
 import { useAppStore } from "../../state/store.tsx";
 import { FileTypeIcon } from "../FileTypeIcon.tsx";
 import { actionError } from "../SettingsPrimitives.tsx";
+import { isDiffFileOpen, resolveDiffSettings } from "../settings/diffs-settings-model.ts";
 
 type Scope = "working" | "staged" | `checkpoint:${string}`;
 type Entry = DiffFile & { untracked?: boolean };
@@ -148,7 +149,11 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
   const [diff, setDiff] = useState<GitDiff | null>(null);
   const [checkpoints, setCheckpoints] = useState<TurnCheckpoint[]>([]);
   const [historical, setHistorical] = useState<{ id: string; patch: string } | null>(null);
-  const [collapsed, setCollapsed] = useState<Set<string>>(() => new Set());
+  // «Standard filtilstand i diff»: collapsed starts every file folded; files the user opens stay open.
+  const diffSettings = resolveDiffSettings(settings);
+  const ignoreWhitespace = diffSettings.diffIgnoreWhitespace;
+  const [fileOverrides, setFileOverrides] = useState<ReadonlyMap<string, boolean>>(() => new Map());
+  const isOpen = (path: string) => isDiffFileOpen(path, diffSettings.diffDefaultFileState, fileOverrides);
   const [showTree, setShowTree] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
   const [confirmDiscard, setConfirmDiscard] = useState<string | null>(null);
@@ -166,11 +171,11 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
     if (!live) return;
     const controller = new AbortController();
     setLoading(true);
-    void client.getGitDiff(projectId, threadId, controller.signal).then((value) => { if (!controller.signal.aborted) setDiff(value); })
+    void client.getGitDiff(projectId, threadId, controller.signal, { ignoreWhitespace }).then((value) => { if (!controller.signal.aborted) setDiff(value); })
       .catch((failure) => { if (!controller.signal.aborted) setError(actionError(failure)); })
       .finally(() => { if (!controller.signal.aborted) setLoading(false); });
     return () => controller.abort();
-  }, [client, projectId, threadId, gitStatus, live]);
+  }, [client, projectId, threadId, gitStatus, live, ignoreWhitespace]);
 
   useEffect(() => {
     if (!threadId) { setCheckpoints([]); return; }
@@ -216,6 +221,7 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
   // With test files hidden, bulk actions name exactly how many visible files they touch.
   const bulkTarget = hiddenTests ? files.length === 1 ? "1 synlig fil" : `${files.length} synlige filer` : null;
   const sum = totals(files);
+  const anyCollapsed = files.some((file) => !isOpen(file.path));
   const stagedCount = gitStatus?.staged.length ?? 0;
   const workingCount = new Set([...(gitStatus?.unstaged ?? []), ...(gitStatus?.untracked ?? [])]).size;
 
@@ -238,15 +244,11 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
   }
 
   function toggle(path: string) {
-    setCollapsed((current) => {
-      const next = new Set(current);
-      if (next.has(path)) next.delete(path); else next.add(path);
-      return next;
-    });
+    setFileOverrides((current) => new Map(current).set(path, !isOpen(path)));
   }
 
   function reveal(path: string) {
-    setCollapsed((current) => { const next = new Set(current); next.delete(path); return next; });
+    setFileOverrides((current) => new Map(current).set(path, true));
     requestAnimationFrame(() => list.current?.querySelector(`[data-diff-path="${CSS.escape(path)}"]`)?.scrollIntoView({ block: "start", behavior: "smooth" }));
   }
 
@@ -284,9 +286,9 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
           onClick={() => void updateSettings({ diffHideTestFiles: !hideTests }).catch(reportError)}><FlaskConical size={14} aria-hidden="true" /></button>
         <button type="button" className="t3-tool" aria-pressed={showTree} title={showTree ? "Skjul filtre" : "Vis filtre"} aria-label="Vis filtre"
           onClick={() => setShowTree(!showTree)}><ListTree size={14} aria-hidden="true" /></button>
-        <button type="button" className="t3-tool" title={collapsed.size ? "Utvid alle filer" : "Skjul alle filer"} aria-label={collapsed.size ? "Utvid alle filer" : "Skjul alle filer"}
-          onClick={() => setCollapsed(collapsed.size ? new Set() : new Set(files.map((file) => file.path)))}>
-          {collapsed.size ? <ChevronsUpDown size={14} aria-hidden="true" /> : <ChevronsDownUp size={14} aria-hidden="true" />}
+        <button type="button" className="t3-tool" title={anyCollapsed ? "Utvid alle filer" : "Skjul alle filer"} aria-label={anyCollapsed ? "Utvid alle filer" : "Skjul alle filer"}
+          onClick={() => setFileOverrides(new Map(files.map((file) => [file.path, anyCollapsed])))}>
+          {anyCollapsed ? <ChevronsUpDown size={14} aria-hidden="true" /> : <ChevronsDownUp size={14} aria-hidden="true" />}
         </button>
         <button type="button" className="t3-tool" title="Oppdater" aria-label="Oppdater" disabled={loading} onClick={refreshGit}>
           <RefreshCw size={14} aria-hidden="true" className={loading ? "motion-safe:animate-spin" : ""} />
@@ -323,7 +325,7 @@ export function DiffSurface({ projectId, threadId, notify }: { projectId: string
             {loading ? "Laster endringer…" : <><Check size={16} aria-hidden="true" /> {scope === "staged" ? "Ingen klargjorte endringer." : live ? "Arbeidskopien er ren." : "Ingen endringer i denne turen."}</>}
           </div>}
           {files.map((file, index) => {
-            const open = !collapsed.has(file.path);
+            const open = isOpen(file.path);
             const bodyId = `${id}-${index}`;
             const busy = pending !== null;
             return <article key={file.path} className="t3-diff-file-card" data-diff-path={file.path}>

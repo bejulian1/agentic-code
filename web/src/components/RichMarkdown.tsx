@@ -19,6 +19,7 @@ import { cachedMermaid, isMermaidLanguage, renderMermaid, type MermaidResult } f
 import { AgentBrandIcon, GitHostBrandIcon, SiteOrStackIcon } from "./BrandIcons.tsx";
 import type { AgentBrandId } from "../../../shared/agents.ts";
 import { FileTypeIcon } from "./FileTypeIcon.tsx";
+import { parseFileLineReference, type FileLineReference } from "../lib/file-editor.ts";
 
 export { buildPreviewDocument, clampPreviewHeight, previewSandbox, previewThemeTokens, sanitizePreviewMarkup } from "../lib/html-preview.ts";
 
@@ -38,6 +39,39 @@ const MarkdownSettingsContext = createContext<MarkdownOptions>(defaultOptions);
 export function MarkdownSettings({ math, children }: { math: boolean; children?: ReactNode }) {
   const value = useMemo(() => ({ math }), [math]);
   return <MarkdownSettingsContext value={value}>{children}</MarkdownSettingsContext>;
+}
+
+/* ------------------------------------------------------------------ file links */
+
+/** Opens a workspace file reference (`src/app.ts:42`) from a message; absent outside a workspace. */
+export type OpenFileReference = (reference: FileLineReference) => void;
+const FileLinkContext = createContext<OpenFileReference | null>(null);
+
+/** Makes `file.ts:42` code spans and relative file links in the Markdown below it open the file at that line. */
+export function FileLinks({ onOpen, children }: { onOpen: OpenFileReference | null; children?: ReactNode }) {
+  return <FileLinkContext value={onOpen}>{children}</FileLinkContext>;
+}
+
+/**
+ * The workspace-relative path of a reference, or null when it points outside the workspace. Absolute paths under
+ * `root` become relative; other absolute paths, `..` and home paths are refused.
+ */
+export function workspaceRelativePath(path: string, root: string | null | undefined) {
+  let value = path.replace(/\\/g, "/").replace(/^\.\//, "");
+  const base = root?.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (base && (value === base || value.startsWith(`${base}/`))) value = value.slice(base.length + 1);
+  if (!value || value.startsWith("/") || /^[A-Za-z]:\//.test(value) || value.startsWith("~")) return null;
+  if (value.split("/").some((part) => !part || part === "..")) return null;
+  return value;
+}
+
+/** A file reference rendered as a button that opens the file; plain content when no workspace handles it. */
+function FileReference({ reference, children, code = false }: { reference: FileLineReference; children: ReactNode; code?: boolean }) {
+  const open = useContext(FileLinkContext);
+  if (!open) return <>{children}</>;
+  const where = reference.line ? ` på linje ${reference.line}${reference.endLine ? `–${reference.endLine}` : ""}` : "";
+  return <button type="button" className={code ? "md-file-ref md-file-ref-code" : "md-file-ref"} title={`Åpne ${reference.path}${where}`}
+    onClick={(event) => { event.preventDefault(); open(reference); }}>{children}</button>;
 }
 
 /* ------------------------------------------------------------------ colour scheme */
@@ -163,14 +197,20 @@ function trimBareUrl(url: string) {
   return url.slice(0, end);
 }
 
-function InlineCode({ value }: { value: string }) {
+/**
+ * Inline code; a file path becomes a «open file» button. Inside a link label (`linkable` false) it stays plain code,
+ * so the page never nests a <button> inside an <a> (or inside another file button).
+ */
+function InlineCode({ value, linkable = true }: { value: string; linkable?: boolean }) {
   const path = looksLikeFilePath(value);
-  return (
+  const code = (
     <code className={path ? "md-code-inline md-code-path" : "md-code-inline"}>
-      {path && <FileTypeIcon name={value} size={12} className="md-code-path-icon md-code-path-type"
+      {path && <FileTypeIcon name={value.replace(/:\d.*$/, "")} size={12} className="md-code-path-icon md-code-path-type"
         fallback={<FileCode size={11} strokeWidth={2.25} aria-hidden="true" className="md-code-path-icon" />} />}{value}
     </code>
   );
+  const reference = path ? parseFileLineReference(value) : null;
+  return reference && linkable ? <FileReference reference={reference} code>{code}</FileReference> : code;
 }
 
 /** Inline Markdown: code, maths, links, emphasis. Plain text stays text; HTML is never interpreted. */
@@ -187,7 +227,7 @@ export function renderInline(text: string, depth = 0, links = true, math = true)
     let node: ReactNode;
     if (groups.code !== undefined) {
       const body = groups.code;
-      node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} />;
+      node = <InlineCode key={at} value={/^ .* $/.test(body) && body.trim() ? body.slice(1, -1) : body} linkable={links} />;
     } else if (groups.escaped !== undefined) node = groups.escaped;
     else if (!math && (groups.displayMath ?? groups.parenMath ?? groups.math) !== undefined) node = match[0];
     else if (groups.displayMath !== undefined) node = <MathFormula key={at} tex={groups.displayMath.trim()} display />;
@@ -196,10 +236,11 @@ export function renderInline(text: string, depth = 0, links = true, math = true)
     else if (groups.label !== undefined) {
       const url = groups.url.replace(/^<(.*)>$/, "$1");
       const label = renderInline(groups.label, depth + 1, false, math);
+      const reference = links && !groups.image && !safeUrl(url) ? parseFileLineReference(url) : null;
       node = links && safeUrl(url)
         ? <SmartLink key={at} href={url} bare={false}
           label={groups.image ? <><Image size={12} aria-hidden="true" className="md-link-icon" />{label}</> : label} />
-        : match[0];
+        : reference ? <FileReference key={at} reference={reference}>{label}</FileReference> : match[0];
     } else if (groups.autolink !== undefined) node = links ? <SmartLink key={at} href={groups.autolink} bare /> : groups.autolink;
     else if (groups.bare !== undefined) {
       const url = trimBareUrl(groups.bare);

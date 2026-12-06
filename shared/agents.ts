@@ -154,7 +154,7 @@ export const AGENT_CATALOG: readonly AgentCatalogEntry[] = [
     command: "pi", args: ["--mode", "rpc"],
     installCommand: "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
     canTerminalInstall: true, loginCommand: ["pi"],
-    authHint: "Bruk /login i Pi eller sett opp en leverandør lokalt.",
+    authHint: "Bruk en Pi-API-nøkkel eller Pis egne leverandører (/login i Pi). Ikke logg inn med Antigravity-, Codex- eller Claude-kontoer gjennom Pi – de har sine egne, isolerte leverandører her.",
     accent: "#9cc3a3", brand: "pi",
   },
   {
@@ -202,4 +202,14 @@ export function providerExecutables(agent: AgentCatalogEntry, nativeOnly = false
   if (native && nativeOnly) return [native];
   return [agent.command, ...agent.fallbackCommands ?? [], ...(native ? [native] : []),
     ...(agent.id === "acp:antigravity" ? ["antigravity"] : [])];
+}
+
+/**
+ * True for the deprecated Gemini CLI (`gemini`, `gemini.cmd`, or `npx @google/gemini-cli …`). It is replaced by
+ * Antigravity and must never run as a custom ACP agent, where it would read the shared Google login in ~/.gemini.
+ */
+export function isLegacyGoogleAgentCommand(command: string, args: readonly string[] = []) {
+  const parts = [command, ...args].map((part) => part.trim().replaceAll("\\", "/"));
+  if (/(?:^|\/)gemini(?:-cli)?(?:\.(?:cmd|exe|ps1))?$/i.test(parts[0] ?? "")) return true;
+  return parts.some((part) => /(?:^|[\s/])@google\/gemini-cli(?:@[\w.-]+)?(?:\s|$)/i.test(part));
 }

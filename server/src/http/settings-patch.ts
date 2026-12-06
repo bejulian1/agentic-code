@@ -3,6 +3,7 @@ import { isAbsolute } from "node:path";
 import { normalizeGitHostSshHost, normalizeGitHostWebBase } from "../../../shared/git-hosts.ts";
 import { ANTIGRAVITY_AUTH_METHODS, REASONING_EFFORTS, THEME_PRESETS } from "../../../shared/protocol.ts";
 import type { AgentRuntimeConfig, AppSettings, CustomAgentDefinition, CustomGitHostConfig, ReasoningEffort } from "../../../shared/protocol.ts";
+import { isLegacyGoogleAgentCommand } from "../../../shared/agents.ts";
 import { canonicalAgentId, checkProviderBinary, isAgentId } from "../agents.ts";
 import { AppError, asRecord } from "../store-types.ts";
 
@@ -259,9 +260,15 @@ function customAgent(value: unknown): CustomAgentDefinition {
   if (!/^[a-z0-9][a-z0-9._:-]*$/i.test(id) || id.startsWith("inst:") || isAgentId(id) || Object.hasOwn(Object.prototype, id)) {
     invalid("Ugyldig eller reservert ID for egendefinert agent.");
   }
+  const launch = launchArgs === undefined ? undefined : args(launchArgs);
+  const program = runtimePath(command, "agentkommando", true);
+  // The deprecated Gemini CLI is replaced by Antigravity and would read the shared Google login in ~/.gemini.
+  if (isLegacyGoogleAgentCommand(program, launch)) {
+    throw new AppError(400, "unsupported_agent", "Gemini CLI støttes ikke som egendefinert agent. Bruk Antigravity i stedet.");
+  }
   return {
-    id, name: string(name, "agentnavn").trim(), command: runtimePath(command, "agentkommando", true),
-    ...(launchArgs !== undefined && { args: args(launchArgs) }),
+    id, name: string(name, "agentnavn").trim(), command: program,
+    ...(launch !== undefined && { args: launch }),
     ...(envVars !== undefined && { envVars: environment(envVars) }),
     ...(description !== undefined && { description: string(description, "agentbeskrivelse", 2_048).trim() }),
   };

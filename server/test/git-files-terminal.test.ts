@@ -82,6 +82,8 @@ test("file listings, mentions and previews stay inside the project or thread wor
   await writeFile(join(cwd, "ignored-needle"), "ignored");
   const deepResults = await json<WorkspaceEntry[]>(path + "/files/search?q=needle");
   assert.deepEqual(deepResults.map(entry => entry.relativePath), [deep + "/deep-needle"]);
+  const folderResults = await json<WorkspaceEntry[]>(path + "/files/search?q=sub0");
+  assert.ok(folderResults.some(entry => entry.relativePath === "sub0" && entry.kind === "dir"));
   const found = await json<WorkspaceEntry[]>(path + "/files/search?q=vkt");
   assert.ok(found.some(entry => entry.relativePath === relative));
   const text = await json<WorkspaceFile>(path + "/file?path=" + relative);

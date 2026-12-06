@@ -93,7 +93,7 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
   const body = () => ctx.readJson(req);
   const secret = /^\/api\/secrets\/([^/]+)$/.exec(path);
   const mcp = /^\/api\/mcp-servers\/([^/]+)(\/test)?$/.exec(path);
-  const terminal = /^\/api\/terminal\/sessions\/([^/]+)(?:\/(input|interrupt|resize))?$/.exec(path);
+  const terminal = /^\/api\/terminal\/sessions\/([^/]+)(?:\/(input|interrupt|resize|adopt))?$/.exec(path);
   const files = /^\/api\/projects\/([^/]+)\/(files(?:\/(?:search|content))?|file)$/.exec(path);
   const logout = /^\/api\/agents\/([^/]+)\/auth\/logout$/.exec(path);
 
@@ -241,6 +241,13 @@ export async function handlePlatformRoute(ctx: Context): Promise<boolean> {
     json(terminals.list(id ?? undefined));
   } else if (terminal && method === "POST" && terminal[2]) {
     const id = decodeURIComponent(terminal[1]);
+    if (terminal[2] === "adopt") {
+      // A draft's shell moves to the thread the draft became on its first send.
+      const { threadId } = fields(await body(), new Set(["threadId"]));
+      const thread = getThread(store, string(threadId, "tråd-ID"));
+      json(terminals.adopt(id, thread.projectId, thread.id));
+      return true;
+    }
     if (terminal[2] === "resize") {
       const { cols, rows } = fields(await body(), new Set(["cols", "rows"]));
       const dimension = (value: unknown) => {

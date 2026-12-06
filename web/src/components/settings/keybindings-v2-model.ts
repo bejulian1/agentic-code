@@ -35,17 +35,18 @@ export const WHEN_OPTIONS: readonly string[] = [
   "composerFocus",
   "rightPanelOpen && !terminalFocus",
   "!modelPickerOpen && isDesktop",
+  "!modelPickerOpen && isDesktop && !terminalFocus",
 ];
 
 const NOT_TERMINAL = "!terminalFocus";
 const threadJumps: KeybindingCommandV2[] = Array.from({ length: 9 }, (_, index) => ({
   id: `thread-jump-${index + 1}`, label: `Hopp til tråd ${index + 1}`, group: "Tråder",
-  keys: `Mod+${index + 1}`, when: "!modelPickerOpen && isDesktop", keywords: "thread jump",
+  keys: `Mod+${index + 1}`, when: "!modelPickerOpen && isDesktop && !terminalFocus", keywords: "thread jump",
 }));
 
 export const KEYBINDING_COMMANDS_V2: readonly KeybindingCommandV2[] = [
   { id: "palette", label: "Kommandopalett", group: "Navigasjon", keys: "Mod+K", when: NOT_TERMINAL, keywords: "command palette" },
-  { id: "editor-open-favorite", label: "Åpne i favoritteditor", group: "Navigasjon", keys: "Mod+O", when: WHEN_ALWAYS, keywords: "editor open favorite" },
+  { id: "editor-open-favorite", label: "Åpne i favoritteditor", group: "Navigasjon", keys: "Mod+O", when: NOT_TERMINAL, keywords: "editor open favorite" },
   { id: "file-picker", label: "Filvelger", group: "Navigasjon", keys: "Mod+P", when: NOT_TERMINAL, keywords: "file picker" },
   { id: "nav-back", label: "Naviger tilbake", group: "Navigasjon", keys: "Mod+[", when: NOT_TERMINAL, keywords: "navigation back" },
   { id: "nav-forward", label: "Naviger fram", group: "Navigasjon", keys: "Mod+]", when: NOT_TERMINAL, keywords: "navigation forward" },
@@ -53,7 +54,7 @@ export const KEYBINDING_COMMANDS_V2: readonly KeybindingCommandV2[] = [
   { id: "right-panel-close", label: "Lukk høyrepanel", group: "Navigasjon", keys: "Mod+W", when: NOT_TERMINAL, keywords: "right panel close" },
   { id: "right-panel-new", label: "Ny flate i høyrepanel", group: "Navigasjon", keys: "Mod+T", when: "rightPanelOpen && !terminalFocus", keywords: "right panel new surface" },
   { id: "sidebar", label: "Sidepanel av/på", group: "Navigasjon", keys: "Mod+B", when: NOT_TERMINAL, keywords: "sidebar toggle" },
-  { id: "settings", label: "Innstillinger", group: "Navigasjon", keys: "Mod+,", when: WHEN_ALWAYS, keywords: "settings" },
+  { id: "settings", label: "Innstillinger", group: "Navigasjon", keys: "Mod+,", when: NOT_TERMINAL, keywords: "settings" },
 
   { id: "find-thread", label: "Finn i tråd", group: "Tråder", keys: "Mod+F", when: "!terminalFocus && !previewFocus", keywords: "chat find" },
   { id: "new-thread", label: "Ny tråd", group: "Tråder", keys: "Mod+N", when: NOT_TERMINAL, keywords: "chat new" },

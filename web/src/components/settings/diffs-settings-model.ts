@@ -166,3 +166,11 @@ export const DIFFS_SECTION_META = {
   settings: DIFFS_SEARCH_ITEMS.map(({ label }) => label),
   keywords: ["diff pull requests pr kodegjennomgang", ...DIFFS_SEARCH_ITEMS.map(({ keywords }) => keywords)].join(" "),
 } as const;
+
+/**
+ * Whether a diff file shows its hunks: the user's own choice for that file wins, otherwise «Standard filtilstand
+ * i diff» (`diffDefaultFileState`) decides.
+ */
+export function isDiffFileOpen(path: string, defaultState: DiffFileState, overrides: ReadonlyMap<string, boolean>) {
+  return overrides.get(path) ?? defaultState !== "collapsed";
+}

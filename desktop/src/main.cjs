@@ -1,7 +1,13 @@
-const { app, BrowserWindow, BrowserView, WebContentsView, dialog, ipcMain, session, shell } = require("electron");
+const { app, BrowserWindow, BrowserView, Menu, WebContentsView, dialog, ipcMain, screen, session, shell } = require("electron");
 const { spawn } = require("node:child_process");
+const { mkdirSync, readFileSync, renameSync, writeFileSync } = require("node:fs");
+const { homedir } = require("node:os");
 const { createInterface } = require("node:readline");
 const { join } = require("node:path");
+const {
+  MIN_WINDOW_SIZE, UNLOAD_PROMPT, allowAppPermission, appMenuTemplate, closeAfterUnloadPrompt, safeExternalUrl, sanitizeWindowState,
+  serializeWindowState, webUrl,
+} = require("./desktop-policy.cjs");
 
 const serverEntry = join(__dirname, "..", "..", "server", "src", "index.ts");
 const serverProgram = `
@@ -22,6 +28,34 @@ const serverProgram = `
 `;
 
 const securePreferences = { sandbox: true, contextIsolation: true, nodeIntegration: false };
+
+// Same data directory as the server (server/src/index.ts), so all local state lives together.
+const dataDir = process.env.AGENTIC_CODE_DATA_DIR || join(homedir(), ".local", "share", "agentic-code");
+const windowStateFile = join(dataDir, "window-state.json");
+
+/** Saved bounds, validated against the displays that exist now. */
+function loadWindowState() {
+  let raw = null;
+  try { raw = JSON.parse(readFileSync(windowStateFile, "utf8")); } catch { /* First start or unreadable: use defaults. */ }
+  // The primary display first: a window without a reachable saved position opens (and is clamped) there.
+  const primary = screen.getPrimaryDisplay().workArea;
+  const others = screen.getAllDisplays().map((display) => display.workArea)
+    .filter((area) => area.x !== primary.x || area.y !== primary.y || area.width !== primary.width || area.height !== primary.height);
+  return sanitizeWindowState(raw, [primary, ...others]);
+}
+
+/** @param {import("electron").BrowserWindow} win */
+function saveWindowState(win) {
+  if (win.isDestroyed()) return;
+  try {
+    mkdirSync(dataDir, { recursive: true });
+    const temporary = `${windowStateFile}.${process.pid}.tmp`;
+    writeFileSync(temporary, serializeWindowState({ bounds: win.getNormalBounds(), isMaximized: win.isMaximized() }), { mode: 0o600 });
+    renameSync(temporary, windowStateFile);
+  } catch (error) {
+    console.error("Could not save the window state:", error);
+  }
+}
 
 /** @type {import("node:child_process").ChildProcessWithoutNullStreams | null} */
 let serverProcess = null;
@@ -91,20 +125,18 @@ async function waitForHealth(origin) {
   if (!shuttingDown) throw new Error("The local Agentic Code server did not pass its health check.");
 }
 
-/** @param {unknown} value */
-function webUrl(value) {
-  if (typeof value !== "string" || !/^https?:\/\//i.test(value) || /[\\\x00-\x20\x7f]/.test(value)) return null;
-  if (!URL.canParse(value)) return null;
-  const url = new URL(value);
-  return url.hostname && !url.username && !url.password && ["http:", "https:"].includes(url.protocol) ? url : null;
-}
-
-/** @param {import("electron").WebContents} contents @param {(url: string) => boolean} mayNavigate */
-function guardNavigation(contents, mayNavigate) {
+/**
+ * @param {import("electron").WebContents} contents @param {(url: string) => boolean} mayNavigate
+ * @param {(url: string) => void} [handOff] receives refused navigations (an editor deep link, a mailto: or an
+ *   outside web page clicked in the app), which then open in the system handler through the allowlist.
+ */
+function guardNavigation(contents, mayNavigate, handOff) {
   /** @param {import("electron").NavigationEvent} event @param {string} [legacyUrl] */
   const check = (event, legacyUrl) => {
     const url = event.url ?? legacyUrl;
-    if (!url || !mayNavigate(url)) event.preventDefault();
+    if (url && mayNavigate(url)) return;
+    event.preventDefault();
+    if (url && handOff) handOff(url);
   };
   contents.on("will-navigate", check);
   contents.on("will-redirect", check);
@@ -112,10 +144,34 @@ function guardNavigation(contents, mayNavigate) {
 
 /** @param {string} origin */
 async function openWindow(origin) {
+  const saved = loadWindowState();
   const win = new BrowserWindow({
-    title: "Agentic Code", width: 1280, height: 840, show: false,
+    title: "Agentic Code", width: saved.width, height: saved.height,
+    ...(saved.x !== undefined && saved.y !== undefined && { x: saved.x, y: saved.y }),
+    minWidth: MIN_WINDOW_SIZE.width, minHeight: MIN_WINDOW_SIZE.height, show: false,
     backgroundColor: "#0b0c0f",
-    webPreferences: { ...securePreferences, preload: join(__dirname, "preload.cjs") },
+    webPreferences: {
+      ...securePreferences, preload: join(__dirname, "preload.cjs"),
+      additionalArguments: [`--agentic-code-version=${app.getVersion()}`],
+    },
+  });
+  if (saved.isMaximized) win.maximize();
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let saveTimer;
+  const scheduleSave = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(() => saveWindowState(win), 500);
+  };
+  for (const event of /** @type {const} */ (["resize", "move", "maximize", "unmaximize"])) win.on(event, scheduleSave);
+  win.on("close", () => {
+    clearTimeout(saveTimer);
+    saveWindowState(win);
+  });
+  // The page's `beforeunload` guard (unsaved file edits) asks natively; «Lukk uten å lagre» lets the unload proceed.
+  // Closing the window, Ctrl+Q and a signal all pass through here before the server is stopped.
+  win.webContents.on("will-prevent-unload", (event) => {
+    const response = dialog.showMessageBoxSync(win, { ...UNLOAD_PROMPT, buttons: [...UNLOAD_PROMPT.buttons] });
+    if (closeAfterUnloadPrompt(response)) event.preventDefault();
   });
   const localPort = new URL(origin).port;
   const previewSession = session.fromPartition("agentic-code-preview");
@@ -127,11 +183,20 @@ async function openWindow(origin) {
     callback({ cancel: URL.canParse(url) && new URL(url).port === localPort });
   });
   win.webContents.setWindowOpenHandler(({ url }) => {
-    const target = webUrl(url);
-    if (target && target.origin !== origin) void shell.openExternal(target.href).catch(console.error);
+    // Links leave the app only through the allowlist (web and editor deep links); the app never opens windows.
+    const target = safeExternalUrl(url);
+    if (target && webUrl(target)?.origin !== origin) void shell.openExternal(target).catch(console.error);
     return { action: "deny" };
   });
-  guardNavigation(win.webContents, (url) => webUrl(url)?.origin === origin);
+  guardNavigation(win.webContents, (url) => webUrl(url)?.origin === origin, (url) => {
+    const target = safeExternalUrl(url);
+    if (target && webUrl(target)?.origin !== origin) void shell.openExternal(target).catch(console.error);
+  });
+  // The app itself asks for nothing beyond the clipboard, notifications and fullscreen; everything else is denied.
+  const appSession = win.webContents.session;
+  appSession.setPermissionRequestHandler((contents, permission, callback, details) =>
+    callback(allowAppPermission(permission, details?.requestingUrl ?? contents.getURL(), origin)));
+  appSession.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowAppPermission(permission, requestingOrigin, origin));
 
   /** @type {{ view: import("electron").WebContentsView | import("electron").BrowserView; detach: () => void } | null} */
   let preview = null;
@@ -187,7 +252,7 @@ async function openWindow(origin) {
     }
   }
 
-  const channels = ["preview:open", "preview:navigate", "preview:close", "dialog:pickFolder"];
+  const channels = ["preview:open", "preview:navigate", "preview:close", "dialog:pickFolder", "shell:openExternal"];
   ipcMain.handle("preview:open", (event, url) => { assertAppFrame(event); return loadPreview(url); });
   ipcMain.handle("preview:navigate", (event, url) => { assertAppFrame(event); return loadPreview(url); });
   ipcMain.handle("preview:close", (event) => { assertAppFrame(event); closePreview(); });
@@ -195,6 +260,12 @@ async function openWindow(origin) {
     assertAppFrame(event);
     const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
     return result.canceled ? null : result.filePaths[0] ?? null;
+  });
+  ipcMain.handle("shell:openExternal", async (event, url) => {
+    assertAppFrame(event);
+    const target = safeExternalUrl(url);
+    if (!target) throw new Error("Only https, http and editor links (vscode, cursor, zed, antigravity) can be opened.");
+    await shell.openExternal(target);
   });
   win.on("resize", layoutPreview);
   win.on("closed", () => {
@@ -219,10 +290,30 @@ function ensureWindow() {
   }).finally(() => { opening = null; });
 }
 
-app.whenReady().then(ensureWindow);
+// One app per user: a second launch focuses the existing window instead of starting a second server.
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    const [win] = BrowserWindow.getAllWindows();
+    if (!win) return ensureWindow();
+    if (win.isMinimized()) win.restore();
+    win.focus();
+  });
+  app.whenReady().then(() => {
+    // A minimal menu: editing, zoom and window roles. Reload and DevTools only with AGENTIC_CODE_DEVTOOLS=1.
+    Menu.setApplicationMenu(Menu.buildFromTemplate(appMenuTemplate({ platform: process.platform, devTools: process.env.AGENTIC_CODE_DEVTOOLS === "1" })));
+    ensureWindow();
+  });
+}
 app.on("activate", ensureWindow);
+// The local server belongs to the window: closing the last window quits and stops it on every platform.
 app.on("window-all-closed", () => app.quit());
-app.on("before-quit", (event) => {
+// Ctrl+C in the launching terminal or a service manager stop goes through the same graceful path.
+for (const signal of /** @type {const} */ (["SIGINT", "SIGTERM"])) process.once(signal, () => app.quit());
+// `before-quit` only starts closing the windows; each may still be kept by the unsaved-edits confirm, which aborts
+// the quit. The server is stopped in `will-quit`, which runs only after every window has actually closed.
+app.on("will-quit", (event) => {
   shuttingDown = true;
   const child = serverProcess;
   if (serverStopped || !child?.pid || child.exitCode !== null || child.signalCode !== null) return;
@@ -235,4 +326,9 @@ app.on("before-quit", (event) => {
     app.quit();
   });
   child.stdin.end();
+});
+// Last resort: never leave an orphaned server behind, even when Electron exits without `will-quit`.
+process.once("exit", () => {
+  const child = serverProcess;
+  if (child?.pid && child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
 });

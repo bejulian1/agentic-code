@@ -18,7 +18,7 @@ import {
 import { EditorBrandIcon, GitHostBrandIcon, SiteOrStackIcon } from "../BrandIcons.tsx";
 import {
   actionError, buttonClass, Disclosure, errorClass, Highlight, inputClass, outlineButtonClass, PanelSwitch,
-  primaryButtonClass, selectClass, SettingRow, SettingsSearchContext, SwitchRow, validateCustomGitHostDraft, type CustomGitHostDraft,
+  PreviewBadge, primaryButtonClass, selectClass, SettingRow, SettingsSearchContext, SwitchRow, validateCustomGitHostDraft, type CustomGitHostDraft,
 } from "../SettingsPrimitives.tsx";
 
 /* ------------------------------------------------------------------------------------------------
@@ -438,11 +438,11 @@ export function SourceControlSettingsV2({
       {error && <p role="alert" className={errorClass}>{error}</p>}
 
       <Section title="Repositorier">
-        <SwitchRow label="Pull automatisk" checked={values.autoPull} disabled={busy}
-          detail="Forhåndsvisning · Holder standardgrenen oppdatert når arbeidsmappen ikke har lokale endringer eller commits. Prosjekter kan overstyre dette."
+        <SwitchRow label="Pull automatisk" checked={values.autoPull} disabled={busy} preview
+          detail="Holder standardgrenen oppdatert når arbeidsmappen ikke har lokale endringer eller commits. Prosjekter kan overstyre dette."
           onChange={(autoPull) => void save("autoPull", { autoPull })} />
         <SwitchRow label="Fjern agent-kreditering ved fletting" checked={values.stripAgentCredits} disabled={busy}
-          detail="Fjerner gjenkjente agent-krediteringslinjer fra flette- og squash-meldinger, og beholder menneskelige medforfattere. Gjelder også automatisk fletting, men ikke flettekøer, stablede flettinger eller eksisterende commits."
+          detail="Fjerner gjenkjente agent-krediteringslinjer (Co-Authored-By og «Generated with») fra squash-meldingen når du fletter en pull request i appen, og beholder menneskelige medforfattere. Vanlige flettecommits, rebase og eksisterende commits endres ikke."
           onChange={(stripAgentCredits) => void save("stripAgentCredits", { stripAgentCredits })} />
         <SettingRow label="Standard flettemetode" htmlFor={`${id}-merge`}
           detail="Pull requests starter med denne metoden. «Sist valgte» gjenbruker det du valgte sist på denne enheten.">
@@ -452,12 +452,15 @@ export function SourceControlSettingsV2({
           </select>
         </SettingRow>
         <SettingRow label="Standard editor" htmlFor={`${id}-editor`} detail="Brukes av «Åpne i editor» i arbeidsområdet.">
-          <EditorBrandIcon editor={editor} />
-          <select id={`${id}-editor`} className={selectClass} value={editor} disabled={busy}
-            onChange={(event) => void save("defaultEditor", { defaultEditor: event.target.value as EditorId })}>
-            {EDITOR_OPTIONS.filter(([value]) => EDITOR_CHOICES.includes(value) || value === editor)
-              .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-          </select>
+          {/* The editor's mark sits inline, left of the picker, on one row. */}
+          <span className="flex items-center gap-2">
+            <EditorBrandIcon editor={editor} size={16} />
+            <select id={`${id}-editor`} className={selectClass} value={editor} disabled={busy}
+              onChange={(event) => void save("defaultEditor", { defaultEditor: event.target.value as EditorId })}>
+              {EDITOR_OPTIONS.filter(([value]) => EDITOR_CHOICES.includes(value) || value === editor)
+                .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          </span>
         </SettingRow>
       </Section>
 
@@ -495,6 +498,7 @@ export function SourceControlSettingsV2({
                     metadata={secretFor(key)} actions={secretActions} onError={setError} />
                 </div>
               }>
+              <PreviewBadge />
               <PanelSwitch label={`Bruk ${provider.name}`} checked={values.sourceControlProviders[provider.id]} disabled={busy}
                 onChange={(enabled) => void save(`provider:${provider.id}`, providerPatch(provider.id, enabled))} />
             </ToolRow>
@@ -544,7 +548,7 @@ export function SourceControlSettingsV2({
       </Section>
 
       <Section title="Saksystemer">
-        <ToolRow name="GitHub-saker" tone={githubReady ? "ready" : "unknown"} icon={<GitHostBrandIcon icon="github" size={17} />}
+        <ToolRow name="GitHub-saker" tone={githubReady ? "ready" : "unknown"} icon={<GitHostBrandIcon icon="github" size={17} />} badge={<PreviewBadge />}
           detail={githubReady ? "List og koble GitHub-saker til tråder." : "Krever GitHub CLI (`gh`) eller et lagret GitHub-token."}>
           <PanelSwitch label="Bruk GitHub-saker" checked={githubReady && values.issueTrackers["github-issues"]} disabled={busy || !githubReady}
             onChange={(enabled) => void save("issues:github", { issueTrackers: { ...values.issueTrackers, "github-issues": enabled } })} />
@@ -554,24 +558,24 @@ export function SourceControlSettingsV2({
       </Section>
 
       <Section title="Commits og pull requests">
-        <SettingRow label="Skriving av commits og pull requests" htmlFor={`${id}-style`}
+        <SettingRow label="Skriving av commits og pull requests" htmlFor={`${id}-style`} preview
           detail="Commit-meldinger og titler og beskrivelser for pull requests følger historikken i hvert prosjekt.">
           <select id={`${id}-style`} className={selectClass} value={values.commitWritingStyle} disabled={busy}
             onChange={(event) => void save("commitWritingStyle", { commitWritingStyle: event.target.value as CommitWritingStyle })}>
             {COMMIT_STYLE_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
           </select>
         </SettingRow>
-        <SwitchRow label="Gjennomgangsguider (beta)" checked={values.reviewGuides} disabled={busy}
-          detail="Forhåndsvisning · Legg til en Guide-fane på pull requests der en agent forklarer endringene og peker ut beslutninger som trenger gjennomgang."
+        <SwitchRow label="Gjennomgangsguider (beta)" checked={values.reviewGuides} disabled={busy} preview
+          detail="Legg til en Guide-fane på pull requests der en agent forklarer endringene og peker ut beslutninger som trenger gjennomgang."
           onChange={(reviewGuides) => void save("reviewGuides", { reviewGuides })} />
         <div className="t3-setting-row py-1">
           <Disclosure open={advancedOpen} label="Avansert" controls={`${id}-advanced`} onToggle={() => setAdvanced(!advancedOpen)} />
         </div>
         {advancedOpen && <div id={`${id}-advanced`} className="grid border-t border-[color:var(--t3-line)]">
-          <SwitchRow label="Følg pull request-maler" checked={values.followPrTemplates} disabled={busy}
+          <SwitchRow label="Følg pull request-maler" checked={values.followPrTemplates} disabled={busy} preview
             detail="Bruk repositoriets mal for pull requests når den finnes."
             onChange={(followPrTemplates) => void save("followPrTemplates", { followPrTemplates })} />
-          <SettingRow label="Skribentmodell for kildekontroll" htmlFor={`${id}-writer`}
+          <SettingRow label="Skribentmodell for kildekontroll" htmlFor={`${id}-writer`} preview
             detail="Modell for commit-meldinger, pull request-tekst og navn på grener eller bokmerker. Når den er av, brukes tekstgenereringsmodellen som er satt opp for dette miljøet.">
             <select id={`${id}-writer`} className={selectClass} value={writerModel}
               disabled={busy || !values.sourceControlWriterModelEnabled || writerModels.length === 0}

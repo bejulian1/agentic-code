@@ -607,6 +607,7 @@ export class AppStore {
 
   updateThread(id: string, patch: ThreadPatch): Thread | null {
     const row = this.update<ThreadRow>("threads", THREAD_FIELDS, id, {
+      project_id: patch.projectId,
       title: patch.title,
       agent_id: patch.agentId && canonicalAgentId(patch.agentId),
       tags_json: patch.tags === undefined ? undefined : JSON.stringify(patch.tags),

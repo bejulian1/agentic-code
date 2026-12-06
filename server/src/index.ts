@@ -170,7 +170,11 @@ export function createAppServer(options: ServerOptions | string = {}) {
       const settings = store.getSettings();
       const name = input.branch ?? worktreeBranchName(settings.worktreePrefix ?? "ac/", input.title ?? "Tråd",
         randomUUID().slice(0, 8), settings.branchNamingTemplate);
-      const { path, branch } = await createGitWorktree(base ?? project.path, name);
+      const { path, branch } = await createGitWorktree(base ?? project.path, name, undefined, {
+        location: settings.worktreeLocation,
+        // Only brand-new threads start from the remote; forks and subagents must keep the parent's local commits.
+        startFromRemote: base === undefined && !input.parentThreadId && (settings.worktreeStartFromRemote ?? true),
+      });
       let thread;
       try {
         if (settings.worktreeSetupScript?.trim()) {
