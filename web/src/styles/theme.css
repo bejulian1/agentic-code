@@ -484,3 +484,23 @@ html[data-density="compact"] { --spacing: 0.2125rem; }
 }
 
 [data-find-match="true"] { outline: 2px solid var(--ring); outline-offset: 4px; border-radius: .5rem; }
+
+/* ------------------------------------------------------------------------------------------------
+ * Settings V2 live appearance (lib/live-appearance.ts sets these on <html>).
+ * ---------------------------------------------------------------------------------------------- */
+html[data-ui-font-size] { font-size: var(--ui-font-size); }
+html[data-mono-font-size] :is(pre, .md-pre, .font-mono, .t3-diff-code, .t3-terminal) { font-size: var(--mono-font-size); }
+html[data-narrow-chat="true"] { --chat-width: 680px; }
+html[data-ui-contrast] #root { filter: contrast(var(--ui-contrast)); }
+html[data-glass] :is(dialog.t3-modal, [role="menu"], [role="listbox"], .t3-glass) {
+  background-color: color-mix(in srgb, var(--surface) calc(var(--glass-opacity) * 100%), transparent);
+  backdrop-filter: blur(14px) saturate(1.1);
+}
+html[data-html-preview-width="wide"] .md-html-card,
+html[data-html-preview-width="full"] .md-html-card {
+  position: relative; left: 50%; transform: translateX(-50%);
+  width: max(100%, min(1100px, calc(100vw - 24rem)));
+}
+html[data-html-preview-width="full"] .md-html-card { width: max(100%, calc(100vw - 24rem)); }
+html[data-diff-colors] :is(.t3-diff-add-count, [data-diff-count="add"]) { color: var(--diff-add-fg); }
+html[data-diff-colors] :is(.t3-diff-del-count, [data-diff-count="del"]) { color: var(--diff-del-fg); }

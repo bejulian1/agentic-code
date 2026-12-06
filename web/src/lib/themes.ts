@@ -1,4 +1,5 @@
 import { THEME_PRESETS, type AppSettings, type ThemePreset } from "../../../shared/protocol.ts";
+import { activeCustomTheme } from "./live-appearance.ts";
 
 export const THEME_CACHE_KEY = "agentic-code.appearance";
 export const THEME_NAMES: Record<ThemePreset, string> = {
@@ -17,7 +18,10 @@ export function appearanceCache(settings: Partial<AppSettings>) {
   const defaults = APPEARANCE_DEFAULTS;
   const theme = settings.theme === "system" || settings.theme === "light" || settings.theme === "dark" ? settings.theme : defaults.theme;
   const preset = settings.themePreset && THEME_PRESETS.includes(settings.themePreset) ? settings.themePreset : defaults.themePreset;
-  const accent = /^#(?:[\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(settings.accentColor ?? "") ? settings.accentColor! : "";
+  const hex = (value: string | undefined) => /^#(?:[\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(value ?? "");
+  // An explicit accent wins; otherwise the active custom theme brings its own.
+  const customAccent = activeCustomTheme(settings)?.accent;
+  const accent = hex(settings.accentColor) ? settings.accentColor! : hex(customAccent) ? customAccent! : "";
   const properties: Record<string, string> = {};
   const fonts = [["--app-ui-font", settings.fontFamily], ["--app-mono-font", settings.monoFontFamily],
     ["--app-composer-font", settings.composerFontFamily]] as const;

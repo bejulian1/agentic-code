@@ -300,9 +300,16 @@ export function editorShellCommand(path: string, editor: EditorId = "vscode") {
 
 export type SettingsSectionId =
   | "general" | "appearance" | "chat" | "diffs" | "shortcuts"
-  | "providers" | "tools" | "threads" | "archive"
+  | "providers" | "tools" | "threads" | "scheduled" | "archive"
   | "projects" | "source-control" | "worktrees"
-  | "storage" | "diagnostics" | "labs" | "about";
+  | "maintenance" | "labs" | "about";
+
+/** Section IDs from earlier releases that still open the right page (bookmarks, palette history, links). */
+export type LegacySettingsSectionId = "agents" | "git" | "storage" | "diagnostics";
+
+export const LEGACY_SECTION_REDIRECTS: Readonly<Record<LegacySettingsSectionId, SettingsSectionId>> = {
+  agents: "providers", git: "source-control", storage: "maintenance", diagnostics: "maintenance",
+};
 
 export interface SettingsSectionMeta {
   id: SettingsSectionId;
@@ -327,38 +334,38 @@ export const SHORTCUTS: readonly (readonly [string, string])[] = [
   ["Lukk dialogen", "Esc"],
 ];
 
+/**
+ * The Settings sidebar, mirroring T3 Code. `settings` holds the labels that need no component metadata; the
+ * Settings V2 pages add every row from their own `*_SEARCH_ITEMS` through `withSearchItems` (see
+ * components/settings/settings-search-index.ts), so global search reaches every row on all 16 pages.
+ */
 export const SETTINGS_SECTIONS: readonly SettingsSectionMeta[] = [
   { id: "general", group: "App", label: "Generelt", settings: [
-    "Grupper tråder etter prosjekt", "Flytt aktive tråder til «Arbeider»-seksjonen", "Standard tillatelsesnivå",
-    "Start nye tråder i planmodus", "Varsel når et svar er ferdig", "Ferdigstill tråder automatisk", "Automatisk ferdigstilling etter antall dager", "Prøv varselet",
-  ], keywords: "innboks sidepanel tillatelse planmodus varsel lyd notifikasjon arkiver" },
-  { id: "appearance", group: "App", label: "Utseende", settings: ["Fargemodus", "Temabibliotek", "Aksentfarge", "Grensesnittskrift", "Kodeskrift", "Skrift i meldingsfeltet", "Tetthet", "Skriftstørrelse", "Chatbredde", "Komponiststil", "Panelanimasjoner", "Tidsstempelformat", "Vis matematikk (LaTeX)"],
-    keywords: "mørkt lyst system kompakt komfortabel romslig font skrift skrivefelt matematikk latex katex formler" },
-  { id: "chat", group: "App", label: "Chat", settings: [
-    "Standard tenkeinnsats", "Fold arbeidssteg automatisk", "Enter sender melding", "Vis tokenantall", "Tittelinstruksjoner", "Automatisk komprimering",
-  ], keywords: "resonnering effort jobbet tidslinje ctrl enter send" },
-  { id: "diffs", group: "App", label: "Diff og gjennomgang", settings: ["Diffvisning", "Linjebryting", "Skjul testfiler"],
-    keywords: "split samlet side om side diff kodegjennomgang" },
+    "Grupper tråder etter prosjekt", "Flytt aktive tråder til «Arbeider»-seksjonen", "Standard tenkeinnsats",
+  ], keywords: "innboks sidepanel arbeider tenkeinnsats effort resonnering" },
+  { id: "appearance", group: "App", label: "Utseende", settings: [],
+    keywords: "mørkt lyst system kompakt komfortabel romslig font skrift grensesnittskrift kodeskrift temabibliotek chatbredde komponiststil matematikk latex katex formler kontrast glass" },
+  { id: "chat", group: "App", label: "Chat", settings: [],
+    keywords: "jobbet tidslinje ctrl enter send varsel lyd notifikasjon oppfølging kø styr steer queue" },
+  { id: "diffs", group: "App", label: "Diff og pull requests", settings: [],
+    keywords: "split samlet side om side diff kodegjennomgang pull request pr" },
   { id: "shortcuts", group: "App", label: "Tastatursnarveier", settings: COMMANDS.map(command => command.label),
     keywords: "tastatur hurtigtast keybindings" },
-  { id: "providers", group: "Agenter", label: "Leverandører", settings: [
-    "Status", "Visningsnavn", "Binærsti", "CODEX_HOME", "Skyggemappe (Shadow home)", "Startargumenter",
-    "Variabler", "Modeller",
-  ], keywords: "agent codex claude antigravity innlogging chatgpt google miljø env acp cli" },
+  { id: "providers", group: "Agenter", label: "Leverandører", settings: [],
+    keywords: "agent codex claude antigravity innlogging chatgpt google miljø env acp cli instans konto" },
   { id: "tools", group: "Agenter", label: "Verktøy og MCP", settings: ["MCP-servere", "Ferdigheter"], keywords: "skills verktøy mcp server" },
-  { id: "threads", group: "Agenter", label: "Tråder", settings: ["Standardagent", "Reserveagent", "Taggkatalog", "Slumrealternativer"],
-    keywords: "fallback kvote feil" },
+  { id: "threads", group: "Agenter", label: "Tråder", settings: [],
+    keywords: "standardagent reserveagent fallback kvote feil slumre snooze tittel komprimering tagger" },
+  { id: "scheduled", group: "Agenter", label: "Planlagte oppgaver", settings: [],
+    keywords: "cron tidsplan automatisering gjentakende oppgave schedule" },
   { id: "archive", group: "Agenter", label: "Arkiv", settings: ["Arkiverte tråder"], keywords: "gjenopprett slett" },
-  { id: "projects", group: "Kode", label: "Prosjekter", settings: ["Prosjektliste", "Tillatelsesnivå per prosjekt"],
-    keywords: "mappe skript handlinger" },
-  { id: "source-control", group: "Kode", label: "Kildekontroll og Git", settings: ["Standard editor", "Standard flettemetode", "Git-leverandører"],
-    keywords: "github gitlab bitbucket gitea forgejo vs code cursor zed terminal editor selvhostet" },
-  { id: "worktrees", group: "Kode", label: "Arbeidstrær", settings: ["Gren-prefiks", "Mal for grennavn", "Automatisk opprydding", "Oppsettsskript"], keywords: "worktree gren branch" },
-  { id: "storage", group: "System", label: "Lagring og data", settings: [
-    "Databasestørrelse", "Eksporter tråder", "Rydd arkiverte tråder",
-  ], keywords: "eksport json markdown slett arkiv database" },
-  { id: "diagnostics", group: "System", label: "Diagnostikk", settings: ["Systemstatus", "Antigravity-kjøremiljø", "Kopier diagnoserapport"] },
-  { id: "labs", group: "System", label: "Eksperimenter", settings: ["Tråddetaljer"], keywords: "labs eksperimenter" },
+  { id: "projects", group: "Kode", label: "Prosjekter", settings: [], keywords: "mappe skript handlinger tillatelsesnivå" },
+  { id: "source-control", group: "Kode", label: "Kildekontroll og saker", settings: ["Git-leverandører"],
+    keywords: "github gitlab bitbucket gitea forgejo linear saker issues vs code cursor zed terminal editor selvhostet token flettemetode" },
+  { id: "worktrees", group: "Kode", label: "Arbeidstrær", settings: [], keywords: "worktree gren branch opprydding" },
+  { id: "maintenance", group: "System", label: "Vedlikehold", settings: [],
+    keywords: "lagring eksport json markdown slett arkiv database diagnostikk opprydding logger bakgrunn antigravity-kjøremiljø" },
+  { id: "labs", group: "System", label: "Eksperimenter", settings: [], keywords: "labs eksperimenter beta" },
   { id: "about", group: "System", label: "Om", settings: ["Versjon", "Lisens", "Helsesjekk"],
     keywords: "mit github kildekode verktøy installert" },
 ];
@@ -367,9 +374,31 @@ export const SETTINGS_GROUPS = ["App", "Agenter", "Kode", "System"] as const;
 
 /** Old tab IDs from earlier releases still open the right section. */
 export function normalizeSectionId(id: string | undefined): SettingsSectionId {
-  if (id === "agents") return "providers";
-  if (id === "git") return "source-control";
+  if (id && Object.hasOwn(LEGACY_SECTION_REDIRECTS, id)) return LEGACY_SECTION_REDIRECTS[id as LegacySettingsSectionId];
   return SETTINGS_SECTIONS.some((section) => section.id === id) ? id as SettingsSectionId : "general";
+}
+
+/** One searchable row from a Settings V2 page. */
+export interface SettingsSearchEntry {
+  label: string;
+  keywords?: string | readonly string[];
+  detail?: string;
+}
+
+/**
+ * Sections with extra searchable rows merged in: labels are appended once, and their keywords and details extend the
+ * section keywords so a search for any word on a row finds its page.
+ */
+export function withSearchItems(
+  sections: readonly SettingsSectionMeta[], items: Partial<Record<SettingsSectionId, readonly SettingsSearchEntry[]>>,
+): SettingsSectionMeta[] {
+  return sections.map((section) => {
+    const extra = items[section.id] ?? [];
+    if (!extra.length) return section;
+    const settings = [...new Set([...section.settings, ...extra.map(({ label }) => label)])];
+    const words = extra.flatMap(({ keywords }) => typeof keywords === "string" ? [keywords] : keywords ?? []);
+    return { ...section, settings, keywords: [section.keywords ?? "", ...words].filter(Boolean).join(" ") };
+  });
 }
 
 export function normalizeSearch(text: string) {
@@ -394,10 +423,10 @@ export interface SettingsSearchResult {
 }
 
 /** Sections whose name, group, keywords or settings match every term of the query. */
-export function searchSettings(query: string): SettingsSearchResult[] {
+export function searchSettings(query: string, sections: readonly SettingsSectionMeta[] = SETTINGS_SECTIONS): SettingsSearchResult[] {
   const terms = searchTerms(query);
-  if (!terms.length) return SETTINGS_SECTIONS.map((section) => ({ section, matches: [] }));
-  return SETTINGS_SECTIONS.flatMap((section) => {
+  if (!terms.length) return sections.map((section) => ({ section, matches: [] }));
+  return sections.flatMap((section) => {
     const haystack = normalizeSearch([section.group, section.label, section.keywords ?? "", ...section.settings].join(" "));
     if (!terms.every((term) => haystack.includes(term))) return [];
     return [{ section, matches: section.settings.filter((label) => textMatches(label, query)) }];
@@ -405,10 +434,10 @@ export function searchSettings(query: string): SettingsSearchResult[] {
 }
 
 
-export function rankSettings(query: string) {
+export function rankSettings(query: string, sections: readonly SettingsSectionMeta[] = SETTINGS_SECTIONS) {
   const needle = normalizeSearch(query).trim();
   if (!needle) return [];
-  return SETTINGS_SECTIONS.flatMap(section => [section.label, ...section.settings].flatMap(label => {
+  return sections.flatMap(section => [section.label, ...section.settings].flatMap(label => {
     const name = normalizeSearch(label);
     const command = section.id === "shortcuts" && COMMANDS.find(entry => entry.label === label);
     const rank = name === needle ? 0 : name.startsWith(needle) ? 1 : name.includes(needle) ? 2

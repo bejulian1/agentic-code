@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
 import {
-  ArrowUp, Bot, Check, ChevronUp, File as FileIcon, Folder, LoaderCircle, Lock,
+  ArrowUp, Bot, Check, ChevronUp, CornerDownRight, File as FileIcon, Folder, ListPlus, LoaderCircle, Lock,
   Paperclip, Pencil, Search, Shield, ShieldCheck, ShieldOff, Sparkles, Square, Star, Terminal, X,
 } from "lucide-react";
 import { DEFAULT_REASONING_EFFORT, REASONING_EFFORTS } from "../../../shared/protocol.ts";
@@ -362,11 +362,21 @@ function formatBytes(size: number) {
   return size < 1024 ? `${size} B` : size < 1024 * 1024 ? `${(size / 1024).toFixed(0)} kB` : `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
+/** «Visning av tenkeinnsats: Søyler» — five bars, filled up to the chosen effort. */
+function EffortBars({ effort }: { effort: ReasoningEffort }) {
+  const level = REASONING_EFFORTS.indexOf(effort) + 1;
+  return <span className="inline-flex h-3.5 shrink-0 items-end gap-[2px]" role="img" aria-label={`Tenkeinnsats ${EFFORT_LABELS[effort].toLocaleLowerCase("nb")}`}>
+    {REASONING_EFFORTS.map((entry, index) => <span key={entry} className={`w-[3px] rounded-sm ${index < level ? "bg-muted" : "bg-border"}`}
+      style={{ height: `${40 + index * 15}%`, backgroundColor: index < level ? "var(--muted)" : "var(--border)" }} />)}
+  </span>;
+}
+
 export function Composer({ className = "", autoFocus = false, onAddProject, onOpenSetup, onOpenGitPanel, onSlashCommand }: ComposerProps) {
   const {
     client, agentId, modelId, agents, settings, preferences, project, thread, draftText, setDraftText,
     planMode, permissionMode, reasoningEffort, changeTurnOptions, chooseModel, toggleFavorite, send, stop,
     running, submitting, stopping, canStop, pendingApproval, respondingToApproval, respondToApproval, error, clearError, reportError,
+    queue, steerQueuedTurn, removeQueuedTurn,
   } = useAppStore();
   const [caret, setCaret] = useState(0);
   const [dismissed, setDismissed] = useState<number | null>(null);
@@ -403,7 +413,10 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
       return next.length ? { ...rest, [key]: next } : rest;
     });
   const ready = attachments;
-  const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !locked);
+  // While a turn runs, a message goes into the queue or steers the turn («Oppfølgingsatferd» under Chat).
+  const followUp = running && !!thread && !pendingApproval;
+  const followUpMode = settings.followUpBehavior ?? "queue";
+  const canSend = Boolean((draftText.trim() || ready.length) && project && agent?.ready && agent.enabled && !submitting && (!running || followUp));
   const showProjectHint = needsProject && !project;
   const trigger$ = findTrigger(draftText, caret);
   const triggerOpen = trigger$ && trigger$.start !== dismissed ? trigger$ : null;
@@ -586,6 +599,8 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
   }
 
   function handleEditorKey(event: ReactKeyboardEvent<HTMLTextAreaElement>) {
+    // A workspace shortcut (for example «Styr/kø motsatt») already handled this key.
+    if (event.defaultPrevented) return;
     if (suggestOpen && !event.nativeEvent.isComposing) {
       if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); setDismissed(triggerOpen.start); return; }
       if (suggestions.length && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
@@ -668,6 +683,16 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
             : triggerOpen.char === "$" ? skills ? "Ingen ferdigheter passer." : "Henter ferdigheter …" : "Ingen kommandoer passer."}
         </p>}
       </div>}
+      {thread && queue.length > 0 && <ul className="t3-queue" aria-label="Meldinger i kø">
+        {queue.map((item) => <li key={item.id} className="t3-queue-item">
+          {item.mode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
+          <span className="t3-queue-text" title={item.text}>{item.text}</span>
+          {item.mode !== "steer" && running && <button type="button" className="t3-queue-action"
+            onClick={() => { void steerQueuedTurn(thread.id, item.id).catch(reportError); }}>Styr nå</button>}
+          <button type="button" className="t3-queue-action" aria-label="Fjern fra køen"
+            onClick={() => { void removeQueuedTurn(thread.id, item.id).catch(reportError); }}><X size={12} aria-hidden="true" /></button>
+        </li>)}
+      </ul>}
       <form className={`flex min-h-[6.5rem] flex-col rounded-2xl border border-border bg-surface shadow-float transition-[border-color,box-shadow] focus-within:border-border-strong focus-within:shadow-[var(--elev-float),0_0_0_3px_var(--hover)] ${dragging ? "t3-drop-target" : ""}`}
         onSubmit={(event) => { event.preventDefault(); submit(); }}
         onDragOver={(event) => { if (event.dataTransfer.types.includes("Files") && !locked) { event.preventDefault(); setDragging(true); } }}
@@ -726,9 +751,18 @@ export function Composer({ className = "", autoFocus = false, onAddProject, onOp
               className="inline-flex h-8 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-[0.8125rem] hover:bg-hover disabled:opacity-50 aria-expanded:bg-selected">
               {agent && <AgentBrandIcon brand={agent.brand} size={15} />}
               <span className="min-w-0 truncate font-medium text-foreground">{modelLabel}</span>
-              <span className="shrink-0 text-muted">{EFFORT_LABELS[reasoningEffort]}</span>
+              {settings.effortDisplay === "bars" ? <EffortBars effort={reasoningEffort} />
+                : <span className="shrink-0 text-muted">{EFFORT_LABELS[reasoningEffort]}</span>}
             </button>
             <AccessControl command="permissions" permissionMode={permissionMode} planMode={planMode} disabled={locked} onChange={changeAccess} />
+            {running && followUp && canSend && (
+              <button type="submit" title={followUpMode === "steer" ? `Styr turen (${sendKeys})` : `Legg i kø (${sendKeys})`}
+                aria-label={followUpMode === "steer" ? "Styr den kjørende turen" : "Legg meldingen i kø"}
+                className="ml-1 inline-flex h-8 shrink-0 items-center gap-1 rounded-full border border-border px-2.5 text-[0.75rem] font-medium hover:bg-hover">
+                {followUpMode === "steer" ? <CornerDownRight size={13} aria-hidden="true" /> : <ListPlus size={13} aria-hidden="true" />}
+                {followUpMode === "steer" ? "Styr" : "Kø"}
+              </button>
+            )}
             {running ? (
               <button type="button" disabled={!canStop || stopping} title={pendingApproval ? "Stopp" : "Stopp (Esc)"}
                 aria-label="Stopp" aria-keyshortcuts={pendingApproval ? undefined : "Escape"}
